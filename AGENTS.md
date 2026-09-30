@@ -10,7 +10,8 @@ when they conflict with the accepted architecture.
 - Implement a modular monolith in Python with narrow Protocol contracts and separate adapters.
 - Application/domain code must not import HTTP, SQL or vendor SDK implementations. Compose
   concrete adapters in `agent_platform/apps/bootstrap.py`.
-- PostgreSQL is the durable runtime, with a catalog and a separate database per workspace.
+- Owner revised the target for a 3–4 person team with no rented server. Use SQLite files on one
+  existing coordinator PC: a catalog file and a separate file per workspace. No Docker/DB service.
   Memory adapters are test fixtures, never a substitute for persistence acceptance tests.
 - Commit run/job/event changes in one workspace transaction. Persist submission intent before
   external launch. Never blindly retry an ambiguous launch or infer terminal status from absence
@@ -26,14 +27,15 @@ when they conflict with the accepted architecture.
   checklist. Skipped infrastructure tests do not count as passing.
 - At a checkpoint requiring a human action that cannot be automated in the authorized scope,
   stop dependent work and report the gate, the exact action and verification command. Finish
-  independently reviewable work first. Never bypass the gate with fake data or another DB engine.
+  independently reviewable work first. Never bypass a gate with fake data. Team-access setup must
+  not block independent local runner work; paid compute/hosting stays opt-in.
 - User authorization in this conversation covers implementation, tests, commits and pushing
   updates to the existing draft PR. Merge, paid rentals and external training need their own
   authorization/policy; no secret must be committed.
 
 ## Validation
 
-`python -m pytest agent_platform/tests -q` runs platform tests. PostgreSQL integration tests
-must use a dedicated local test cluster/database, never a user's existing database. Run
+`python -m pytest agent_platform/tests -q` runs platform tests. SQLite integration tests
+must use real temporary DB files, never a user's existing database. Run
 `python test_sessions.py` and `python test_proxy_pool.py` for legacy regression coverage when
 provider interfaces/lifecycle change. Build the React app when frontend code changes.

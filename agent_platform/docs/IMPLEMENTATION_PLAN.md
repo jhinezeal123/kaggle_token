@@ -1,140 +1,178 @@
-# Accepted architecture implementation checklist
+# Simplified platform implementation checklist
 
-Owner-approved target: [ARCHITECTURE_PROPOSAL.md](ARCHITECTURE_PROPOSAL.md), 2026-09-30.
-No calendar estimates. Complete the next dependency-ready task, validate it, record evidence,
-then continue. A partial checklist is not a completed checkpoint.
+Target: [ARCHITECTURE_PROPOSAL.md](ARCHITECTURE_PROPOSAL.md), revision 4, 2026-09-30.
+Owner chose Python, one coordinator PC, SQLite, no rented host, GUI and CLI.
+Revision 4 module structure is **PROPOSED / waiting for owner review**, not automatically accepted.
+No calendar estimates: complete the next dependency-ready slice, validate, record exact evidence.
+Do not implement pending architectural choices merely because they appear in this plan.
 
 ## M0 — shared target
 
-- [x] Architecture reviewed and accepted by the owner.
-- [x] Python contracts/adapters selected instead of C++ headers/implementations.
-- [x] Canonical architecture, root README and agent implementation rules established.
-- [x] Architecture/checklist published to [PR #1](https://github.com/jhinezeal123/kaggle_token/pull/1);
-      shared objective [issue #2](https://github.com/jhinezeal123/kaggle_token/issues/2).
+- [x] Record accepted economic constraints and GUI/CLI requirement.
+- [x] Draft four backend responsibilities, module tree, minimal storage and removable components.
+- [x] Refine project-scoped CLI, NotebookEnv, preflight/checkpoint/migration, agent CLI adapters,
+      SQLite/Notion/W&B field ownership and KRun source review in RUNTIME_AND_INTEGRATIONS.md.
+- [x] Record owner confirmation: Notion paid/education available.
+- [x] Replace active PostgreSQL/OAuth gates; retain historical evidence below.
+- [ ] Owner review of revision 4 structure.
+- [x] Publish revision 4 proposal/checklist/UI for review to existing [PR #1](https://github.com/jhinezeal123/kaggle_token/pull/1)
+      and shared objective [issue #2](https://github.com/jhinezeal123/kaggle_token/issues/2).
 
-## M1 — durable workspace foundation
+## M1 — durable SQLite and one app
 
-Implement persistence before a new run path. Preserve domain/application contracts where their
-semantics are correct; correct contract direction and transaction semantics where necessary.
+- [ ] Keep domain invariants/useful services; migrate callers before deleting speculative interfaces.
+- [ ] sqlite3 catalog + physical file per workspace; known-ID routing and generated path validation.
+- [ ] Minimal schema with app-managed version/migration; short transactions, foreign keys, busy timeout.
+- [ ] Run/job/event atomic creation; exception rolls back all changes.
+- [ ] Idempotency conflicts/races and stale monitor/cancel/snapshot version checks.
+- [ ] Real temporary SQLite integration: isolation, rollback, locks, claim tokens, restart, migrations.
+- [ ] Single scheduler lock, one startup command, orderly shutdown; no extra scheduler in CLI/MCP.
+- [ ] Resume pending/submitting work without blind external retry.
+- [ ] Serve GUI with API; GET reads snapshots and does not call compute/LLM.
+- [ ] Remove platform PostgreSQL/SQLAlchemy/Alembic setup/dependencies/CI after parity passes.
+- [ ] Preserve legacy Kaggle entrypoints; no implicit import of old PostgreSQL data.
 
-- [x] Move composition root outside application; contract DTOs must not depend on application.
-- [x] Configure PostgreSQL by environment, without committing secrets.
-- [x] Catalog migrations: workspace directory, provisioning state, identity/grants schema.
-- [x] Separate physical workspace DB provisioning; safe generated DB identifiers; bounded pools.
-- [x] Workspace migrations: experiments, runs, comments, events and durable jobs.
-- [x] Workspace-scoped repositories and UnitOfWork; unknown workspace fails before DB routing.
-- [x] Run/job/event enqueue is atomic; DB exception rolls the entire change back.
-- [x] Durable job claim/lease/ack/retry/dead-letter; stale claimant cannot acknowledge a new lease.
-- [x] Optimistic write checks reject stale updates; snapshot/freeze version mismatch rolls launch back.
-- [x] Idempotency keys return the same run and reject reuse with conflicting intent, including races.
-- [x] Active experiment specs freeze; rerun gets a new run ID.
-- [x] API reads/writes persist across runtime restart; tenant isolation is tested against two DBs.
-- [x] API startup does not launch a scheduler or call Kaggle/browser/provider SDKs.
-- [x] SSE history/reconnect cursor; authentication enforced before workspace access.
-- [x] Local single-user development identity is explicit and loopback-only.
-- [x] GitHub OAuth session/RBAC implementation and HTTP transport tests; server derives actor.
-- [ ] **G2:** validate real GitHub login on the chosen shared HTTPS origin with owner-created OAuth App.
-- [x] Real PostgreSQL integration suite, rollback/isolation/lease/restart tests pass locally.
+Acceptance: API workspace survives actual app restart and is isolated from another workspace;
+no external DB service required. Memory fixtures are not persistence acceptance.
 
-M1 remains **IN PROGRESS / WAITING_USER at G2**. Queue intent persistence does not imply execution.
-Dedicated worker dispatch belongs to the M2 execution slice; the draft worker/provider adapter
-must not be enabled before its submission/cancellation/collection semantics are corrected.
+## M2 — GUI, CLI and local execution
 
-Manual gates:
+- [ ] Three GUI sections with workspace/data/evaluation/run detail tabs.
+- [ ] Shared API client for CLI/MCP; argparse, exit codes, --json and local workspace/URL config.
+- [ ] Project venv/activation only, no global install/PATH/profile/service/autostart; command process exits.
+- [ ] Explicit serve/watch/follow/agent connector start/stop lifecycle and scope tests.
+- [ ] CLI workspace create/list/use, ask, runs list/watch, run show/logs/follow/cancel, notes/comments.
+- [ ] Durable request/stage progress and pending/error/waiting reasons in GUI/CLI.
+- [ ] Immutable source/notebook/script/config/input/output/evaluation bundle.
+- [ ] Renderer with protected CONFIG/INSTALL/RUN/RESULT cell IDs/hashes; agents edit allowed Python modules.
+- [ ] Training/ETC selector, subtype-specific schemas/resources, strict competition result validation.
+- [ ] Real bounded preflight on matching environment; failed preflight blocks main run, scope preserved.
+- [ ] Full recipe checkpoint save/restore, atomic write/hash/durable copy/retention; kill-recovery acceptance.
+- [ ] Local subprocess runner with timeout; processing without a metric is supported.
+- [ ] Agent jobs do not block monitor/cancel/API; bounded I/O tasks.
+- [ ] Incremental log/metrics, freshness, evidence-based ETA.
+- [ ] Validate collected outputs before success; missing/malformed manifests are errors.
+- [ ] Cancel ack distinct from termination; completion race and restart acceptance.
+- [ ] History/comments/code/diff/output/report available in both GUI and CLI.
+- [ ] Bounded poll/watch/tail, inactive-tab pause; remove SSE/event broadcast dependencies.
+- [ ] Measure feedback and local p95 response under team workload; record actual latency.
+- [ ] Real local end-to-end through API/CLI; frontend build and browser smoke pass.
 
-- **G1: PostgreSQL runtime.** If installed Docker/PostgreSQL cannot start in the authorized scope,
-  owner enables the local engine/virtualization or supplies a dedicated local PostgreSQL endpoint.
-  Do not switch to SQLite or declare persistence validated through memory tests.
-- **G2: shared login.** Owner creates OAuth client/callback and selects team access policy before
-  real shared login validation. Local development remains clearly identified as single-user.
-  Prepared instructions and live acceptance checklist: [TEAM_LOGIN_SETUP.md](TEAM_LOGIN_SETUP.md).
+Acceptance: CLI-created real local job appears in GUI, yields verified artifacts/report and survives
+restart. Also test malformed output/cancellation. Fixture agent text does not satisfy M4.
 
-## M2 — local execution vertical slice
+## M3 — Kaggle and accounts
 
-- [ ] Dedicated worker entrypoint uses the durable queue with bounded executors and lease renewal.
-- [ ] Versioned immutable RunBundle: source, entrypoint, environment, inputs, evaluation, outputs.
-- [ ] Local notebook/script runner uses a separate execution process and explicit timeout.
-- [ ] Run phases: queued/submitting/remote queued/running/collecting/terminal; freshness separate.
-- [ ] Telemetry spool/JSON-lines, progress and measured ETA; missing signal does not prove hung.
-- [ ] Executed notebook/log/result artifacts collected with hashes and retention metadata.
-- [ ] Cancellation verified; completion race and worker restart do not duplicate execution.
-- [ ] Missing/malformed outputs give explicit collection errors, never fabricated metrics.
-- [ ] Results/report generated from measured evidence; comparison checks evaluation compatibility.
-- [ ] Workspace creation, run launch/detail/history/comments and artifacts work in GUI.
-- [ ] Pending/error feedback and request dedup; upstream work is off the read path.
-- [ ] Local end-to-end run survives API/worker restart; frontend build + browser smoke pass.
+- [ ] Narrow execution/inventory contracts, actual Local/Kaggle adapters; no empty future providers.
+- [ ] Legacy account/auth/quota/session reuse; snapshot + async refresh and explicit errors.
+- [ ] Fixed account grant, pinned bundle, exact kernel/version/session handle.
+- [ ] Persist intent before launch; reconcile uncertain submission, never blindly retry.
+- [ ] Query exact/historical terminal state, never infer from active-list absence.
+- [ ] Verify cancel, collect logs/outputs/telemetry without requiring localhost callbacks.
+- [ ] Recover after offline coordinator without duplicate submission.
+- [ ] Account GUI parity and CLI list/refresh/recovery; no secrets in responses/errors.
+- [ ] Default MCP 7 tools; bounded cursor log section/get_log compatibility; legacy entrypoints until parity.
+- [ ] SQLite delta log ingestion, replay/repeated-lines/rotation/gap/restart/multi-reader/flood tests.
+- [ ] No 30-second log read or synchronous status on GET; bounded reusable upstream collector.
+- [ ] KRun-style project packaging, per-child account credentials, exact handle and outputs validated.
+- [ ] Measure refresh/submit/status latency before/after real upstream operations.
+- [ ] Contract suite plus authorized credentialed smoke run/cancel/collect.
+- [ ] Record legacy test_sessions.py and test_proxy_pool.py results.
 
-## M3 — Kaggle parity and recovery
+**G1 manual:** owner supplies credential, allowed data/competition/quota and smoke authorization/policy.
+Stop dependent external training if missing; continue independent local work. Never touch unrelated sessions.
 
-- [ ] Fast account/resource snapshot, auth/quota/session freshness and async refresh operations.
-- [ ] Fixed account grant per run, immutable bundle, exact kernel/version/session identity.
-- [ ] Exact terminal status query; historical versions are not hidden by active-list filtering.
-- [ ] Submission uncertainty reconciliation; no blind retry after lost response.
-- [ ] Cancel acknowledgement separate from verified termination.
-- [ ] Incremental logs/telemetry/output collection; no callback assumption to local API.
-- [ ] Legacy add/login/recovery/account UI parity and latency measurements.
-- [ ] Unit contract suite + credentialed smoke run/cancel/collect on allowed Kaggle resources.
+## M4 — research from a real request
 
-**G3 manual:** owner provides token/browser login, dataset/competition access and explicit quota
-allocation for a real smoke run. Tests must not cancel existing unrelated sessions.
+- [ ] One Research coordinator: validated plan, code prepare/check, evidence-based analysis.
+- [ ] AgentRuntime adapters for ACP/headless CLI/API; scope/capability/permission/timeout/session tests.
+- [ ] Two different actual agent CLIs tested; member-local connector accepts only authorized jobs.
+- [ ] Inject actual LLM/source/code tools via narrow contracts; separate checkout and diff/revision.
+- [ ] Persist context/stage progress; safely resume after app restart.
+- [ ] Pin baseline/data/evaluation/scope before launch.
+- [ ] Owner policy: provider/accounts, token, run count, timeout, bounded repairs.
+- [ ] WAITING_USER has missing item/action; no fake provider success or fabricated metric.
+- [ ] Report records code/data/evaluation/launcher/metric/notes; comparability verdict required.
+- [ ] Real ablation edits code, passes checks, runs within policy and produces measured report.
+- [ ] Processing-only request validates outputs without inventing a score.
 
-## M4 — natural-language research
+**G2 manual:** owner selects model endpoint/credentials, budget/autonomy, baseline/data/evaluation.
+LLM fixtures do not validate arbitrary ideas. G1 provider policy still applies.
 
-- [ ] Record the first competition's baseline repository, data and evaluation protocol.
-- [ ] Durable request/task records and async command acceptance, WAITING_USER with concrete reasons.
-- [ ] Coordinator returns validated plan/EvaluationSpec/resource budget.
-- [ ] Code agent works in isolated source checkout, stores diff/revision, runs meaningful checks.
-- [ ] Tool scopes, model/prompt versions, token accounting, bounded repair and safe resume.
-- [ ] Scheduler enforces capability/account grant and preallocated budget before launch.
-- [ ] Analyst uses result manifests and comparability verdict; observations distinguished from inference.
-- [ ] One real model ablation from baseline is reproducible and reported with artifacts.
+## M5 — team and maintenance
 
-**G4 manual:** owner selects LLM endpoint/credentials, baseline model/data/evaluation and approved
-budget/autonomy. A canned example is a fixture, not an implementation of arbitrary requests.
+- [ ] Shared Tailscale identity + owner/member/viewer/workspace/account grants, no owner fallback/actor spoof.
+- [ ] Tailnet only app TCP 443, no broader grant; shared local execution owner-only until OS policy gate.
+- [ ] Loopback-only bind, Host/Origin, missing/tagged-device identity cases tested.
+- [ ] GUI/CLI on second member device record that member as launcher/comment author.
+- [ ] Remove old OAuth/session/RBAC code after replacement auth passes.
+- [ ] Health view for scheduler/job/account failures and freshness, redacted logs.
+- [ ] Backup actual DB + artifact manifest with workspace writes/jobs quiesced.
+- [ ] Integrity/hash checks, restore into clean directory, real restart acceptance.
+- [ ] Markdown export works locally; optional GitHub push preserves evidence on outage/no grant.
+- [ ] Backend W&B history/summary/artifacts reader with cursor overlap/sparse metric/stale-cache tests.
+- [ ] Notion competition data source, same IDs/notes/comments/metadata and collapsed delta log batches.
+- [ ] Durable sync versions/cursors, author mapping/conflicts, offline/restart and ambiguous write recovery.
+- [ ] 429/plan/payload errors surfaced; Notion/W&B outage does not block execution/cancellation.
+- [ ] Authorized real Notion/W&B integration checks after owner grants; no secret in browser/exports.
+- [ ] Operator docs: setup/start/stop, CLI watch/follow, policy, troubleshooting, backup/restore.
 
-## M5 — teamwork and research integrations
+**G3 manual:** owner/team install/login Tailscale, enable Serve/HTTPS, choose member logins and verify
+free-plan eligibility. Gate blocks remote validation, not local runner work.
+**G4 manual:** Notion integration/data source/comment grants, W&B key/project/storage policy,
+installed agent CLI profiles/login. Owner confirmed paid/education Notion, verify actual space at setup.
+**G5 manual:** restricted Windows user/filesystem policy before running other members' code on coordinator;
+paid destination/rental cap before any migration that costs money. GitHub push grant if desired.
 
-- [ ] Git revisions/review links; remote outage does not discard source snapshots.
-- [ ] W&B curves/artifact links with platform identity and independent sync state.
-- [ ] Integration outbox/retries; Notion is optional completion/report export.
-- [ ] Shared comparison/comments/permissions; backup and workspace restore verified.
+## Optional expansion after baseline
 
-**G5 manual:** GitHub repository grants, W&B team/project authorization; Notion only if requested.
+- [ ] SSH only when a real team host/access exists.
+- [ ] Colab manual import/export first; unattended access only after supported access/terms verified.
+- [ ] Vast only with explicit budget/rental authorization; validate outputs before teardown.
+- [ ] Automatic resume chain between verified NotebookEnv targets: durable checkpoint, verified source stop,
+      compatibility/resume preflight, fixed account per attempt, budget and rollback window displayed.
+- [ ] Sweeps/historical ETA only for selected objective/resource limits and comparable workloads.
+- [ ] Further integration features/live transport upgrades only for measured need.
 
-## M6 — SSH/Vast compute
+No empty adapters, generic workflow framework/ResourceProvisioner/broker/outbox for speculative expansion.
 
-- [ ] SSH environment runner, allowed hosts, telemetry, checkpoints and resume.
-- [ ] ResourceProvisioner independent of execution contract; grant/cost limits and fair scheduling.
-- [ ] Export/verify outputs before instance destroy; cleanup failure and ongoing cost visible.
-- [ ] Provisioning/cancel/restart contract and real authorized smoke tests.
+## Validation and evidence
 
-**G6 manual:** SSH access; Vast billing, rental cap, image and storage policy before paid actions.
+Code slices record exact command, pass/fail/skip counts and observed behavior.
+Platform: `python -m pytest agent_platform/tests -q`.
+Provider change: also `python test_sessions.py` and `python test_proxy_pool.py`.
+Frontend: build React and browser smoke. CLI: actual CLI → API → temporary SQLite tests.
+Temporary DB files are mandatory; skips/memory fixtures are not passing persistence tests.
 
-## M7 — measured expansion
+Current revision 4 work is specification and a labelled UI prototype: SQLite runtime, simplified auth, CLI, execution/agent
+acceptance have **not been completed**. Existing code still uses the PostgreSQL adapter.
 
-- [ ] Bounded sweeps/multi-seed comparisons and objective/cost tradeoffs.
-- [ ] Historical ETA only for comparable workloads; confidence and age displayed.
-- [ ] Fairness/load/failure tests against measured team usage; add infrastructure only for demonstrated need.
+Revision 4 evidence, 2026-09-30:
 
-**G7 manual:** owner selects search objective and total resource envelope.
+- `python .runtime/design/check_prototype.py`: **37 checks passed** in Edge headless on the standalone
+  HTML prototype. Includes Training/ETC fields, default preflight, immediate pending/resolve feedback,
+  collapsed logs/demo delta, plain-text comment handling, keyboard/focus, light/dark and no document
+  overflow at 320/390/768/1024/1440 px. No browser script errors or external network requests.
+- Visual review: desktop, resources, request/run drawers, dark and mobile screenshots inspected.
+  Committed desktop/resources previews in docs/design use explicit illustrative data.
+- `git diff --check`: passed. No runtime/provider/React application changes in this revision;
+  existing platform/legacy suites and React build were not rerun for this docs/prototype slice.
+- KRun source inspected at `dc11a462152808e3e139c5f704b2bdb466835f5f`; no global installation
+  or Kaggle submission. Agent CLI compatibility, live Notion/W&B/Tailscale and Kaggle latency remain
+  unchecked until their actual adapters and human setup are available.
 
-## Evidence / current handoff
+Historical revision 1 evidence, 2026-09-30 — retained for traceability, not current acceptance:
 
-- Baseline before implementation: existing platform tests `4 passed` (2026-09-30).
-- G1 resolved automatically: Docker Desktop started; PostgreSQL 16 Compose service is healthy at local port 55432.
-- M1 integration checks use actual PostgreSQL and disposable UUID catalogs/workspace DBs; no skips.
-- Backend: `python -m pytest -q agent_platform/tests` — 22 passed (including concurrent idempotency
-  and snapshot/freeze race), 2026-09-30. One installed Starlette/httpx deprecation warning.
-- Frontend: `npm ci --include=optional` and `npm run build` — passed, Vite 8.3.1 / Node 24.15.0.
-  `npm audit --audit-level=high` — 0 reported vulnerabilities. Lockfile is committed.
-- Browser: real Edge + built UI + PostgreSQL + separate API process; workspace creation,
-  busy/error feedback, SSE updates, cancel acknowledgement, mobile layout and API restart passed.
-  Five MCP tools were exercised against the real local API; no provider operation occurred.
-  Repeat via `python -m agent_platform.tests.browser_smoke --browser-channel msedge` after setting test DB URL.
-- Legacy: `python test_sessions.py` — 30 assertions passed; `python test_proxy_pool.py` — passed.
-- CI now runs backend against PostgreSQL and builds frontend in a separate job.
-- Current API `/health`: `execution_enabled=false`, `worker_in_api=false`; local mode is single-user.
-- Next gate **G2**: owner chooses shared HTTPS origin, registers OAuth App and configures allowed
-  GitHub logins/credentials. Live OAuth validation is not counted as passed by fixture tests.
-- No checkpoint requiring real provider credentials or paid compute has been executed.
-- Do not close M1 or start dependent shared-team validation until G2 is actually verified.
+- Original platform baseline: 4 passed.
+- PostgreSQL suite: 22 passed, including rollback/isolation/idempotency/lease/restart cases;
+  one installed Starlette/httpx deprecation warning.
+- Frontend npm ci/build passed, Vite 8.3.1 / Node 24.15.0; high-level audit: zero vulnerabilities then.
+- Edge + built GUI + PostgreSQL smoke: workspace creation, busy/error feedback, SSE updates,
+  cancel ack, mobile layout and API restart. Provider execution was disabled.
+- Five MCP tools exercised with real API; no provider operation.
+- Legacy test_sessions.py: 30 assertions passed; test_proxy_pool.py: passed.
+- Real GitHub login and external provider/paid-compute gates were not completed.
+- Owner cleanup completed: ai-experiment-workspace-postgres-1 and postgres:16 removed;
+  old volume retained, other project's PostgreSQL unchanged.
+
+These historical passes do not validate SQLite, replacement auth, scheduler execution or new CLI.
