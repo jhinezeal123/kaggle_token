@@ -1,5 +1,14 @@
 # Credentials & private data
 *.txt
+!requirements*.txt
+.venv/
+.env*
+!.env.example
+node_modules/
+dist/
+*.tsbuildinfo
+.pytest_cache/
+.runtime/
 accounts.json
 profiles/
 rclone_token.json
@@ -10,3 +19,5 @@ __pycache__/
 .claude/
 .reasonix/
 *.upgraded.py
+# Personal agent instructions; keep the local file out of the repository.
+/AGENTS.md
