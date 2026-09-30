@@ -21,22 +21,32 @@ Settings
 
 Three top-level sections, shallow tabs/details and fixed discoverable search/filters.
 No duplicate Overview/Runs/Data/Team navigation. Common action buttons on their natural page.
-Light neutral canvas, ink sidebar, restrained purple action color; optional dark mode, consistent spacing.
-Integrated account cards with quota/auth/session freshness and per-action pending/error feedback.
+Desktop-first operational workspace for the team's developer workflow. Graphite canvas and a muted
+mint action color, with a complete light theme through the same tokens. Geist for interface text,
+Geist Mono for metrics, source revisions and identifiers. Official Primer controls, Phosphor icons
+and short GSAP feedback transitions; no pinned marketing sections or decorative background video.
+Main view pairs the selected run's chart with its execution context, then a compact searchable run
+list. Both active example runs remain visible at 1366 × 900. The sidebar stays accessible while
+scrolling. Integrated account records show quota/auth/session freshness and per-action feedback.
 Ask form: agent profile, Notebook Type Training/ETC, task subtype, preflight ON, budget, resume policy.
-UI prototype: [ui-prototype.html](design/ui-prototype.html), open directly in a browser.
+UI prototype: [ui-prototype.html](design/ui-prototype.html), open directly from the repository in a browser.
+Keep workbench.css, workbench.js and the vendor directory beside it; fonts, controls and motion assets
+are local, so the preview needs no CDN or development server. Design audit and asset provenance:
+[DESIGN_REVIEW.md](design/DESIGN_REVIEW.md).
 Explicit illustrative data; no production/API success simulation. Pending/demo interactions are local only.
-Verified in Edge headless: 37 checks for navigation, type-specific fields, immediate pending feedback,
-collapsed/delta log presentation, focus/keyboard, plain-text comments and responsive layouts.
-No external requests. Preview is a standalone proposal, not the running React application.
+Desktop verification covers 1366 × 900 and 1440 × 1000 in both themes. Navigation, metric switching,
+type-specific fields, immediate pending/error feedback, collapsed logs, keyboard/focus and comments
+are independently verified as prototype interactions. Exact current evidence is in IMPLEMENTATION_PLAN.md.
+Mobile implementation and acceptance are excluded at the owner's request. Earlier responsive evidence
+belongs to the preceding prototype. This preview is a proposal, not the running React application.
 
-![Desktop experiment view — illustrative data](design/desktop-preview.png)
+![Desktop experiment view with illustrative data](design/desktop-preview.png)
 
-![Integrated account view — illustrative data](design/resources-preview.png)
+![Integrated account view with illustrative data](design/resources-preview.png)
 
-## Cards, feedback and history
+## Run views, feedback and history
 
-Running card: idea/change, launcher, phase/progress, evidence-based ETA, metrics, account/provider,
+Selected run and list row: idea/change, launcher, phase/progress, evidence-based ETA, metrics, account/provider,
 scope/subset/full, synthetic-data/extra notes, last observation and error.
 Cancel ack/verified termination remain distinct. History retains source/notebook/diff, result,
 logs, report, comments and authors. Comparison gives evaluation-compatibility verdict.

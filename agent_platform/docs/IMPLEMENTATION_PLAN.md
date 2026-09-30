@@ -17,6 +17,8 @@ Do not implement pending architectural choices merely because they appear in thi
 - [ ] Owner review of revision 4 structure.
 - [x] Publish revision 4 proposal/checklist/UI for review to existing [PR #1](https://github.com/jhinezeal123/kaggle_token/pull/1)
       and shared objective [issue #2](https://github.com/jhinezeal123/kaggle_token/issues/2).
+- [x] Redesign the illustrative desktop UI using the owner-requested design skills; one subagent
+      completes polish and the parent independently verifies interactions, visual states and performance.
 
 ## M1 — durable SQLite and one app
 
@@ -147,7 +149,37 @@ Temporary DB files are mandatory; skips/memory fixtures are not passing persiste
 Current revision 4 work is specification and a labelled UI prototype: SQLite runtime, simplified auth, CLI, execution/agent
 acceptance have **not been completed**. Existing code still uses the PostgreSQL adapter.
 
-Revision 4 evidence, 2026-09-30:
+Desktop UI redesign evidence, 2026-09-30:
+
+- Scope: standalone proposal prototype only, desktop at the owner's request. Graphite/mint design,
+  local Geist fonts/Primer controls/Phosphor icons, compact chart/inspector/run list, integrated accounts
+  and consistent request/detail drawers. The two active rows fit the 1366 x 900 viewport.
+- Subagent: `python .runtime/design-v2/check_desktop_polish.py`: **70 assertions passed**, 0 failed.
+  Visual geometry, typography, both themes, accounts and drawers checked at 1366 x 900 and 1440 x 1000.
+- Independent parent: `python .runtime/design-v2/check_workbench.py`: **92 checks passed**, 0 failed,
+  no browser script errors, failed assets or external HTTP calls. Includes navigation, metric switching,
+  scope comparison guard, correct history details, Training/ETC request/run contracts, run-scoped
+  comments, text-safe rendering, collapsed/append-only delta logs, keyboard/focus/reduced motion,
+  request/account/backup pending feedback and explicit preview results. Desktop overflow/chart/select
+  checks at 1280/1366/1440/1920 px; both active rows visible before scrolling at 1366/1440 px.
+- `python .runtime/design-v2/check_contrast.py`: **8 desktop view/theme states passed**, no measured
+  direct-text contrast below 4.5:1. Minimum observed ratio 5.12:1. Checks main, request, resources and
+  compare in both themes; this does not replace manual accessibility review.
+- `python .runtime/design-v2/audit_performance.py`: Lighthouse 13.5.0 on a short-lived loopback HTTP
+  server with Edge, desktop 1366 x 900: **Performance 98 / Accessibility 100 / Best Practices 100**.
+  Final sample FCP 0.6s, LCP 0.8s, TBT 80ms, CLS 0.041, Speed Index 1.3s; no failed binary audits.
+  An initial CLI launch timed out and is not a pass. The verified rerun used an explicitly owned Edge
+  CDP session with automatic cleanup. These are lab results, not field INP or Kaggle/backend latency.
+- `node --check agent_platform/docs/design/workbench.js`: passed. `git diff --check`: passed.
+  Desktop, resources, auth-error, request, detail and light-theme screenshots independently inspected.
+  Committed desktop/resources previews were regenerated from the verified final state.
+- Exact state/check evidence: [VERIFICATION.json](design/VERIFICATION.json). Design rationale:
+  [DESIGN_REVIEW.md](design/DESIGN_REVIEW.md); asset versions/licenses: [VENDOR_NOTICE.md](design/VENDOR_NOTICE.md).
+  Scratch browser helpers are local to the current worktree. No global package, persistent preview
+  server, production React/provider/backend change or external run was introduced. Platform/legacy
+  suites and the React build were not rerun for this standalone prototype slice.
+
+Revision 4 first-prototype evidence, 2026-09-30, superseded by the desktop redesign above:
 
 - `python .runtime/design/check_prototype.py`: **37 checks passed** in Edge headless on the standalone
   HTML prototype. Includes Training/ETC fields, default preflight, immediate pending/resolve feedback,

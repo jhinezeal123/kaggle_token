@@ -314,8 +314,9 @@ account feature. Measure provider timings independently from fast cached UI read
 Integrated resource/account view inside one dashboard, no separate daily account-manager app.
 Three main pages: Experiments, Resources, Settings. Workspace selector, shallow run detail with
 metrics/chart/notebook/template/preflight/checkpoint/resume/notes, collapsed logs and team discussion.
-Light neutral canvas, ink sidebar, purple primary actions, restrained state colors, consistent type
-and spacing; dark mode toggle. Content density emphasizes table/card readability and evaluation scope.
+Desktop-first graphite canvas, muted mint primary actions, Geist/Geist Mono typography and a light
+theme toggle. Use a compact chart/inspector/list layout, a sticky sidebar and clear evaluation scope.
+Official control/icon assets stay local. Mobile polish is outside the current owner-requested slice.
 Every action pending immediately, duplicate disabled, retry/error inline; last-observed/sync status clear.
 Notebook Type and preflight visible before submit; ETC-specific fields shown only after selecting ETC.
 UI prototype uses labelled illustrative data, no claim of live provider/Notion/W&B success.

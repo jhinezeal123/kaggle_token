@@ -22,7 +22,12 @@ when they conflict with the accepted architecture.
   expose raw tokens/cookies, replace account identity after submission, or simulate external
   success in production adapters.
 - Use small concrete steps; no empty future adapters, generic workflow framework or unnecessary
-  base-class hierarchy. No subagent delegation is required by this file.
+  base-class hierarchy.
+- Repository development workflow: the primary agent writes task instructions and may read files,
+  inspect the browser and run independent verification, but does not implement or publish directly.
+  Exactly one Luna worker subagent performs implementation, test execution, commits and pushes; it
+  must not delegate recursively. This rule governs work on this repository only. It does not limit
+  the product's AgentRuntime or BYO-agent support and does not change global app settings.
 - Run meaningful local unit/integration checks and record exact results in the implementation
   checklist. Skipped infrastructure tests do not count as passing.
 - At a checkpoint requiring a human action that cannot be automated in the authorized scope,
