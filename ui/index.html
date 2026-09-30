@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kaggle Account Manager</title>
+<style>
+  :root{--bg:#0f1220;--card:#1a1f33;--line:#2a3150;--fg:#e8ecf8;--mut:#9aa3c0;
+        --ok:#2ecc71;--warn:#f1c40f;--bad:#e74c3c;--acc:#4f8cff;}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,Segoe UI,sans-serif;background:var(--bg);color:var(--fg)}
+  header{padding:16px 24px;background:var(--card);border-bottom:1px solid var(--line);
+         display:flex;align-items:center;gap:16px;flex-wrap:wrap;position:sticky;top:0;z-index:5}
+  header h1{font-size:18px;margin:0;flex:1}
+  main{padding:20px 24px;max-width:1200px;margin:0 auto}
+  .badge{display:inline-block;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600}
+  .ok{background:rgba(46,204,113,.15);color:var(--ok)}
+  .warn{background:rgba(241,196,15,.15);color:var(--warn)}
+  .bad{background:rgba(231,76,60,.15);color:var(--bad)}
+  .mut{color:var(--mut)}
+  button{cursor:pointer;border:1px solid var(--line);background:var(--card);color:var(--fg);
+         padding:6px 12px;border-radius:6px;font-size:13px}
+  button:hover{border-color:var(--acc)}
+  button.primary{background:var(--acc);border-color:var(--acc)}
+  button.danger{background:rgba(231,76,60,.15);border-color:var(--bad);color:var(--bad)}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  table{width:100%;border-collapse:collapse}
+  th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{color:var(--mut);font-size:12px;text-transform:uppercase;letter-spacing:.5px}
+  .bar{background:#0b0e1a;border-radius:4px;height:8px;width:120px;overflow:hidden;display:inline-block;vertical-align:middle}
+  .bar span{display:block;height:100%}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:20px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}
+  .row-expand{background:#141830}
+  input,select{background:#0b0e1a;border:1px solid var(--line);color:var(--fg);
+               padding:8px 10px;border-radius:6px;font-size:13px;width:100%}
+  form{display:grid;gap:10px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .alert{padding:8px 12px;border-radius:6px;margin:8px 0;font-size:13px}
+  .alert.err{background:rgba(231,76,60,.12);color:var(--bad)}
+  .alert.ok{background:rgba(46,204,113,.12);color:var(--ok)}
+  .sess{padding:6px 0;border-bottom:1px dotted var(--line);font-size:13px}
+  .sess b{color:var(--acc)}
+  .spin{display:inline-block;width:12px;height:12px;border:2px solid var(--line);border-top-color:var(--acc);
+        border-radius:50%;animation:sp .7s linear infinite}
+  @keyframes sp{to{transform:rotate(360deg)}}
+  .quota-txt{font-size:12px;color:var(--mut)}
+  .muted-sm{font-size:11px;color:var(--mut)}
+  .modal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:none;align-items:center;justify-content:center;z-index:20}
+  .modal.open{display:flex}
+  .modal .box{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px;max-width:420px;width:90%}
+  label.ck{display:flex;align-items:center;gap:8px;font-size:13px;margin:6px 0}
+  label.ck input{width:auto}
+</style>
+</head>
+<body>
+<header>
+  <h1>Kaggle Account Manager</h1>
+  <span id="proxyStatus" class="mut"></span>
+  <span id="lastUpdate" class="mut"></span>
+  <button id="refreshBtn">⟳ Refresh</button>
+  <button id="stopBtn" class="danger" title="Kill chính process ui_server này (proxy vẫn chạy)">⏻ Dừng server</button>
+</header>
+<main>
+  <div id="alert"></div>
+
+  <div class="card">
+    <h3 style="margin-top:0">Accounts &amp; Quota</h3>
+    <div id="quotaWrap"><div class="mut">Loading…</div></div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h3 style="margin-top:0">Thêm account</h3>
+      <form id="addForm">
+        <input id="token" placeholder="KGAT_... (token)" required>
+        <input id="alias" placeholder="alias (vd: acct1)" required>
+        <select id="browser">
+          <option value="coccoc">CocCoc</option>
+          <option value="chrome">Chrome</option>
+        </select>
+        <input id="kgUser" placeholder="username Kaggle (để auto-login)">
+        <input id="kgPass" type="password" placeholder="mật khẩu Kaggle">
+        <label class="ck"><input type="checkbox" id="openLogin" checked> Mở cửa sổ đăng nhập sau khi thêm</label>
+        <button type="submit" class="primary">+ Thêm account</button>
+      </form>
+      <div id="addMsg"></div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-top:0">Hướng dẫn</h3>
+      <ul class="muted-sm" style="line-height:1.7;padding-left:18px">
+        <li><b>Quota</b>: tự refresh mỗi 60s; bấm Refresh để ép.</li>
+        <li><b>Login</b>: mở cửa sổ headed để đăng nhập Kaggle 1 lần.</li>
+        <li><b>Refresh cookie</b>: extract web-session headless từ profile đã login.</li>
+        <li><b>Credentials</b>: điền username/password Kaggle để auto-login khi cookie hết hạn; nếu cần xác minh thêm, hoàn tất trong cửa sổ Login.</li>
+        <li><b>Cancel</b>: hủy session đang chạy (kernel_session_id).</li>
+        <li>Xóa account: tùy chọn xóa cả profile và/hoặc token file.</li>
+      </ul>
+    </div>
+  </div>
+</main>
+
+<div class="modal" id="delModal">
+  <div class="box">
+    <h3 id="delTitle" style="margin-top:0">Xóa account</h3>
+    <p class="mut" id="delDesc"></p>
+    <label class="ck"><input type="checkbox" id="delProfile"> Cũng xóa browser profile</label>
+    <label class="ck"><input type="checkbox" id="delToken"> Cũng xóa token file</label>
+    <div class="row" style="justify-content:flex-end;margin-top:12px">
+      <button id="delCancel">Hủy</button>
+      <button id="delConfirm" class="danger">Xóa account</button>
+    </div>
+    <div id="delMsg"></div>
+  </div>
+</div>
+
+<div class="modal" id="credModal">
+  <div class="box">
+    <h3 id="credTitle" style="margin-top:0">Credential auto-login</h3>
+    <p class="mut">username/password Kaggle để tự đăng nhập khi cookie hết hạn. Nếu Kaggle yêu cầu xác minh thêm, hãy hoàn tất trong cửa sổ Login.</p>
+    <form id="credForm" style="display:grid;gap:10px">
+      <input id="credUser" placeholder="username Kaggle">
+      <input id="credPass" type="password" placeholder="mật khẩu Kaggle">
+      <div class="row" style="justify-content:flex-end">
+        <button type="button" id="credCancel">Hủy</button>
+        <button type="submit" class="primary">Lưu credential</button>
+      </div>
+    </form>
+    <div id="credMsg"></div>
+  </div>
+</div>
+
+<script>
+const $=s=>document.querySelector(s);
+let state={accounts:[],quota:null,proxyDown:false};
+let delKey=null;
+
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+function fmtH(h){if(h==null)return '–';return h.toFixed(2)+'h';}
+function barPct(used,total){return total>0?Math.min(100,(used/total)*100):0;}
+
+function cookieBadge(a){
+  if(a.cookie_revoked)return '<span class="badge bad">bị thu hồi</span>';
+  if(a.cookie_expired)return '<span class="badge bad">hết hạn</span>';
+  if(a.cookie_valid_for_hours==null)return '<span class="badge warn">không rõ</span>';
+  if(a.cookie_valid_for_hours<=24)return '<span class="badge warn">còn '+a.cookie_valid_for_hours+'h</span>';
+  return '<span class="badge ok">còn '+a.cookie_valid_for_hours+'h</span>';
+}
+
+function setAlert(msg,cls){const el=$('#alert');el.innerHTML=msg?'<div class="alert '+cls+'">'+esc(msg)+'</div>':'';}
+function toast(msg,cls){setAlert(msg,cls);if(msg)setTimeout(()=>setAlert(''),4000);}
+
+// ---- persistent cookie warning banner + recovery polling ----
+let recoveryPoll=null;
+function stopRecoveryPoll(){if(recoveryPoll){clearInterval(recoveryPoll);recoveryPoll=null;}}
+function startRecoveryPoll(){
+  if(recoveryPoll)return;
+  recoveryPoll=setInterval(async()=>{
+    try{
+      await api('/api/quota?refresh=1');  // cập nhật liveness (COOKIE_HEALTH) qua cookie thật
+      await loadAll(false);
+      const still=state.accounts.some(a=>a.cookie_revoked||a.cookie_expired);
+      if(!still)stopRecoveryPoll();
+    }catch(e){/* giữ poll */}
+  },10000);
+}
+function renderBanner(){
+  const bad=state.accounts.filter(a=>a.cookie_revoked||a.cookie_expired);
+  let html='';
+  if(bad.length){
+    const names=bad.map(a=>esc(a.alias||a.account)).join(', ');
+    html+='<div class="alert err"><b>⚠ Cookie cần đăng nhập lại:</b> '+names+
+      ' <button id="bannerRecover" class="primary">Recovery</button></div>';
+  }else if(state.proxyDown){
+    html+='<div class="alert err"><b>● proxy DOWN</b> — chạy <code>python proxy.py</code> hoặc bấm shortcut Kaggle UI.</div>';
+  }
+  $('#alert').innerHTML=html;
+  const btn=$('#bannerRecover');
+  if(btn)btn.onclick=()=>bad.forEach(a=>act('recover',a.account));
+  if(bad.length)startRecoveryPoll(); else stopRecoveryPoll();
+}
+
+async function api(path,opts){
+  const r=await fetch(path,opts);
+  const data=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(data.error||('HTTP '+r.status));
+  return data;
+}
+
+async function loadAll(refreshQuota){
+  $('#lastUpdate').textContent='Đang tải…';
+  try{
+    const acct=await api('/api/accounts');
+    const quota=await api('/api/quota'+(refreshQuota?'?refresh=1':''));
+    state.accounts=acct.accounts;state.quota=quota;
+    state.proxyDown=!acct.proxy_up;
+    $('#proxyStatus').textContent=acct.proxy_up?'● proxy OK':'● proxy DOWN';
+    $('#proxyStatus').style.color=acct.proxy_up?'var(--ok)':'var(--bad)';
+    renderQuota();
+    renderBanner();
+    $('#lastUpdate').textContent=new Date().toLocaleTimeString();
+  }catch(e){setAlert(e.message,'err');}
+}
+
+function renderQuota(){
+  const wrap=$('#quotaWrap');
+  let html='<table><tr><th>Alias</th><th>Username</th><th>Cookie</th><th>Profile</th><th>GPU (used/rem/total)</th><th>TPU</th><th></th></tr>';
+  for(const a of state.accounts){
+    if(a.error){html+='<tr><td colspan="7" class="bad">'+esc(a.account)+': '+esc(a.error)+'</td></tr>';continue;}
+    const q=state.quota.accounts.find(x=>x.account===a.account)||{};
+    const gpu=q.gpu, tpu=q.tpu;
+    const gbar=gpu?`<span class="bar"><span style="width:${barPct(gpu.used_h,gpu.total_h)}%;background:${gpu.used_h/gpu.total_h>.7?'var(--bad)':'var(--acc)'}"></span></span>
+      <div class="quota-txt">${fmtH(gpu.used_h)} / ${fmtH(gpu.total_h-gpu.used_h)} / ${fmtH(gpu.total_h)}</div>`:'<span class="mut">–</span>';
+    const tbar=tpu?`<span class="bar"><span style="width:${barPct(tpu.used_h,tpu.total_h)}%;background:var(--ok)"></span></span>
+      <div class="quota-txt">${fmtH(tpu.used_h)} / ${fmtH(tpu.total_h-tpu.used_h)} / ${fmtH(tpu.total_h)}</div>`:'<span class="mut">–</span>';
+    html+=`<tr>
+      <td><b>${esc(a.alias)}</b><div class="muted-sm">${esc(a.account)}</div></td>
+      <td>${esc(a.username||'–')}</td>
+      <td>${cookieBadge(a)}</td>
+      <td>${a.has_profile?'<span class="badge ok">có</span>':'<span class="badge warn">không</span>'}</td>
+      <td>${gbar}</td><td>${tbar}</td>
+      <td><div class="row">
+        <button data-act="sessions" data-key="${esc(a.account)}">Sessions</button>
+        ${(a.cookie_revoked||a.cookie_expired)?'<button data-act="recover" data-key="'+esc(a.account)+'" class="primary">Recovery</button>':''}
+        <button data-act="login" data-key="${esc(a.account)}">Login</button>
+        <button data-act="cookie" data-key="${esc(a.account)}">Refresh cookie</button>
+        <button data-act="creds" data-key="${esc(a.account)}">Credentials</button>
+        <button data-act="delete" data-key="${esc(a.account)}" class="danger">Xóa</button>
+      </div>
+      <div class="sesswrap" id="sess-${esc(a.account)}"></div></td>
+    </tr>`;
+  }
+  html+='</table>';
+  wrap.innerHTML=html;
+  wrap.querySelectorAll('[data-act]').forEach(b=>b.onclick=()=>act(b.dataset.act,b.dataset.key,b));
+}
+
+async function act(action,key,btn){
+  try{
+    if(action==='delete'){openDelete(key);return;}
+    if(action==='sessions'){await loadSessions(key);return;}
+    if(action==='login'){const r=await api('/api/accounts/'+encodeURIComponent(key)+'/login',{method:'POST'});toast('Đã mở cửa sổ login cho '+key,'ok');}
+    if(action==='cookie'){const r=await api('/api/accounts/'+encodeURIComponent(key)+'/refresh-cookie',{method:'POST'});toast('Đã refresh cookie '+key+(r.expires_iso?' (hết hạn '+r.expires_iso+')':''),'ok');}
+    if(action==='creds'){openCreds(key);return;}
+    if(action==='recover'){
+      if(btn)btn.disabled=true;
+      try{
+        const r=await api('/api/accounts/'+encodeURIComponent(key)+'/recover',{method:'POST'});
+        if(r.stage==='auto_login'){
+          toast('Đã tự điền username/mật khẩu và recovery thành công cho '+key,'ok');
+        }else if(r.stage==='refreshed'){
+          toast('Cookie '+key+' đã hồi phục từ browser profile.','ok');
+        }else if(r.stage==='login_window_opened'){
+          const autoErr=r.auto_login&&(r.auto_login.error||r.auto_login.note||r.auto_login.raw);
+          const msg=autoErr
+            ? ('Auto-login chưa hoàn tất: '+autoErr+' Đã mở cửa sổ đăng nhập cho '+key+'.')
+            : ('Đã mở cửa sổ đăng nhập cho '+key+' — đăng nhập xong banner sẽ tự tắt.');
+          toast(msg,autoErr?'err':'ok');
+        }else{
+          toast(r.note||('Recovery chưa hoàn tất cho '+key),'err');
+        }
+        await loadAll(true);
+      }catch(e){toast(e.message,'err');}
+      finally{if(btn)btn.disabled=false;}
+    }
+  }catch(e){toast(e.message,'err');}
+}
+
+async function loadSessions(key){
+  const box=$('#sess-'+CSS.escape(key));
+  box.innerHTML='<span class="spin"></span> Đang tải…';
+  try{
+    const d=await api('/api/sessions?account='+encodeURIComponent(key));
+    if(!d.sessions.length){box.innerHTML='<div class="mut">Không có session nào đang chạy.</div>';return;}
+    const rel=t=>{if(!t)return'?';const m=(Date.now()-new Date(t).getTime())/60000;
+      if(m<1)return'vừa xong';if(m<60)return Math.round(m)+' phút trước';return Math.round(m/60)+' giờ trước';};
+    box.innerHTML=d.sessions.map(s=>{
+      const isRun=s.status==='RUNNING'||s.status==='QUEUED';
+      const badge=s.status==='RUNNING'?'<span class="badge ok">RUNNING</span>'
+        :s.status==='QUEUED'?'<span class="badge warn">QUEUED</span>'
+        :'<span class="badge">'+esc(s.status||'?')+'</span>';
+      const cancel=isRun?` <button data-cancel="${esc(s.ref)}" data-sid="${esc(s.kernel_session_id||'')}">Cancel</button>`:'';
+      const note=s.note?`<div class="muted-sm">${esc(s.note)}</div>`:'';
+      return `<div class="sess"><b>${esc(s.ref)}</b> <span class="mut">v${esc(s.kernel_version_number||'?')}</span> ${badge}
+      <div class="muted-sm">${esc(s.title||'')} · sid ${esc(s.kernel_session_id||'?')} · chạy lúc ${rel(s.last_run_time)}${note}</div>${cancel}</div>`;
+    }).join('');
+    box.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=async()=>{
+      try{const payload={account:key};
+        if(b.dataset.sid)payload.kernel_session_id=parseInt(b.dataset.sid,10);
+        else payload.kernel_ref=b.dataset.cancel;
+        const r=await api('/api/sessions/cancel',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify(payload)});
+        toast('Đã gửi cancel '+b.dataset.cancel+(r.via?' ('+r.via+')':''),'ok');loadSessions(key,true);}
+      catch(e){toast(e.message,'err');}
+    });
+  }catch(e){box.innerHTML='<div class="bad">'+esc(e.message)+'</div>';}
+}
+
+function openDelete(key){
+  delKey=key;
+  const a=state.accounts.find(x=>x.account===key);
+  $('#delTitle').textContent='Xóa account: '+key;
+  $('#delDesc').textContent=(a&&a.username?('username '+a.username+' · '):'')+'Token sẽ được gỡ khỏi registry.';
+  $('#delProfile').checked=false;$('#delToken').checked=false;$('#delMsg').textContent='';
+  $('#delModal').classList.add('open');
+}
+$('#delCancel').onclick=()=>{$('#delModal').classList.remove('open');};
+$('#delConfirm').onclick=async()=>{
+  if(!delKey)return;
+  const qp='?delete_profile='+($('#delProfile').checked?1:0)+'&delete_token='+($('#delToken').checked?1:0);
+  try{
+    const r=await api('/api/accounts/'+encodeURIComponent(delKey)+qp,{method:'DELETE'});
+    $('#delMsg').innerHTML='<div class="alert ok">Đã xóa.</div>';
+    $('#delModal').classList.remove('open');
+    toast('Đã gỡ '+delKey,'ok');loadAll();
+  }catch(e){$('#delMsg').innerHTML='<div class="alert err">'+esc(e.message)+'</div>';}
+};
+
+let credKey=null;
+function openCreds(key){
+  credKey=key;
+  const a=state.accounts.find(x=>x.account===key);
+  $('#credTitle').textContent='Credential auto-login: '+key;
+  $('#credMsg').textContent='';
+  $('#credUser').value=(a&&a.username)||'';
+  $('#credPass').value='';
+  $('#credModal').classList.add('open');
+}
+$('#credCancel').onclick=()=>{$('#credModal').classList.remove('open');};
+$('#credForm').onsubmit=async(ev)=>{ev.preventDefault();
+  $('#credMsg').innerHTML='<span class="spin"></span>';
+  try{
+    const r=await api('/api/accounts/'+encodeURIComponent(credKey)+'/credentials',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({kaggle_username:$('#credUser').value.trim(),kaggle_password:$('#credPass').value})});
+    $('#credMsg').innerHTML='<div class="alert ok">Đã lưu: '+esc(r.stored.join(', '))+'</div>';
+    setTimeout(()=>$('#credModal').classList.remove('open'),1200);
+    loadAll();
+  }catch(e){$('#credMsg').innerHTML='<div class="alert err">'+esc(e.message)+'</div>';}
+};
+
+$('#addForm').onsubmit=async(ev)=>{
+  ev.preventDefault();
+  $('#addMsg').innerHTML='<span class="spin"></span> Đang thêm…';
+  try{
+    const r=await api('/api/accounts',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({token:$('#token').value.trim(),alias:$('#alias').value.trim(),
+        browser:$('#browser').value,open_login:$('#openLogin').checked,
+        kaggle_username:$('#kgUser').value.trim(),kaggle_password:$('#kgPass').value})});
+    $('#addMsg').innerHTML='<div class="alert ok">Đã thêm '+esc(r.account)+'.</div>';
+    $('#token').value='';$('#alias').value='';
+    $('#kgUser').value='';$('#kgPass').value='';
+    loadAll();
+  }catch(e){$('#addMsg').innerHTML='<div class="alert err">'+esc(e.message)+'</div>';}
+};
+
+$('#refreshBtn').onclick=()=>{loadAll();};
+
+$('#stopBtn').onclick=async()=>{
+  if(!confirm('Dừng UI server? Trang này sẽ không truy cập được nữa.\n(proxy port 80 vẫn chạy — khởi động lại bằng shortcut desktop)'))return;
+  try{
+    const r=await fetch('/api/shutdown',{method:'POST'});
+    await r.json().catch(()=>{});
+  }catch(e){/* server đã chết — coi như xong */}
+  document.body.innerHTML='<div style="padding:40px;text-align:center;font-family:system-ui">'+
+    '<h2>⏻ UI server đã dừng</h2><p class="mut">Bạn có thể đóng tab này. Khởi động lại bằng shortcut "Kaggle UI" trên Desktop.</p></div>';
+};
+
+loadAll();
+setInterval(loadAll,60000);
+</script>
+</body>
+</html>

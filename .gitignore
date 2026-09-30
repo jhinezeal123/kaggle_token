@@ -1,0 +1,12 @@
+# Credentials & private data
+*.txt
+accounts.json
+profiles/
+rclone_token.json
+local_rclone.conf
+logs/
+__pycache__/
+*.pyc
+.claude/
+.reasonix/
+*.upgraded.py
