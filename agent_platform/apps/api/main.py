@@ -11,7 +11,10 @@ from agent_platform.application.contracts import UserRequest
 from agent_platform.application.errors import ApplicationError, NotFoundError
 from agent_platform.application.runtime import build_inmemory_runtime
 from agent_platform.domain.enums import RunStatus
-from .schemas import CancelRequest, CommandRequest, ExperimentCreate, RunCreate, WorkspaceCreate
+from .schemas import (
+    CancelRequest, CommandRequest, CommentCreate, ExperimentCreate,
+    HeartbeatRequest, RunCreate, WorkspaceCreate,
+)
 
 
 runtime = build_inmemory_runtime(include_kaggle=True)
@@ -35,7 +38,6 @@ async def _worker_loop() -> None:
         try:
             await asyncio.to_thread(runtime.worker.tick)
         except Exception:
-            # Per-run/provider errors are emitted as events by the executor.
             pass
         await asyncio.sleep(3)
 
@@ -63,22 +65,12 @@ async def application_error(_, exc: ApplicationError):
 
 @app.get("/health")
 def health():
-    return {
-        "status": "ok",
-        "mode": "in-memory-draft",
-        "providers": runtime.providers.names(),
-        "warnings": runtime.startup_warnings,
-    }
+    return {"status": "ok", "mode": "in-memory-draft", "providers": runtime.providers.names(), "warnings": runtime.startup_warnings}
 
 
 @app.post("/v1/workspaces")
 def create_workspace(body: WorkspaceCreate):
-    return enc(runtime.workspaces.create(
-        name=body.name,
-        slug=body.slug,
-        actor_id=body.actor_id,
-        description=body.description,
-    ))
+    return enc(runtime.workspaces.create(name=body.name, slug=body.slug, actor_id=body.actor_id, description=body.description))
 
 
 @app.get("/v1/workspaces")
@@ -103,10 +95,7 @@ def create_experiment(body: ExperimentCreate):
     )
     if body.code_ref or body.notebook_path:
         experiment = runtime.experiments.attach_code(
-            experiment.id,
-            code_ref=body.code_ref,
-            notebook_path=body.notebook_path,
-            actor_id=body.actor_id,
+            experiment.id, code_ref=body.code_ref, notebook_path=body.notebook_path, actor_id=body.actor_id
         )
     return enc(experiment)
 
@@ -134,11 +123,7 @@ def launch_run(experiment_id: str, body: RunCreate):
 
 
 @app.get("/v1/runs")
-def list_runs(
-    workspace_id: str | None = None,
-    status: RunStatus | None = None,
-    limit: int = Query(100, ge=1, le=500),
-):
+def list_runs(workspace_id: str | None = None, status: RunStatus | None = None, limit: int = Query(100, ge=1, le=500)):
     return enc(runtime.runs.list(workspace_id=workspace_id, status=status, limit=limit))
 
 
@@ -152,6 +137,19 @@ def cancel_run(run_id: str, body: CancelRequest):
     return enc(runtime.runs.request_cancel(run_id, actor_id=body.actor_id))
 
 
+@app.post("/v1/runs/{run_id}/heartbeat")
+def heartbeat(run_id: str, body: HeartbeatRequest):
+    return enc(runtime.runs.heartbeat(
+        run_id,
+        actor_id=body.actor_id,
+        progress=body.progress,
+        eta_seconds=body.eta_seconds,
+        metrics=body.metrics,
+        primary_metric=body.primary_metric,
+        notes=body.notes,
+    ))
+
+
 @app.get("/v1/runs/{run_id}/logs")
 def run_logs(run_id: str, tail: int = Query(400, ge=1, le=5000)):
     try:
@@ -160,17 +158,25 @@ def run_logs(run_id: str, tail: int = Query(400, ge=1, le=5000)):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.post("/v1/runs/{run_id}/comments")
+def create_comment(run_id: str, body: CommentCreate):
+    return enc(runtime.collaboration.comment_on_run(run_id, author_id=body.author_id, body=body.body))
+
+
+@app.get("/v1/runs/{run_id}/comments")
+def list_comments(run_id: str):
+    return enc(runtime.collaboration.list_run_comments(run_id))
+
+
 @app.get("/v1/compute/providers")
 def compute_providers():
     result = []
     for name in runtime.providers.names():
         provider = runtime.providers.get(name)
         try:
-            accounts = enc(provider.list_accounts())
-            error = None
+            accounts, error = enc(provider.list_accounts()), None
         except Exception as exc:
-            accounts = []
-            error = str(exc)
+            accounts, error = [], str(exc)
         result.append({"name": name, "accounts": accounts, "error": error})
     return result
 
@@ -200,15 +206,8 @@ def command(body: CommandRequest):
     if runtime.orchestrator is None:
         raise HTTPException(
             status_code=503,
-            detail=(
-                "No agent implementation configured yet. The CoordinatorAgent and CodeAgent "
-                "ports are ready; configure an LLM/code agent adapter before enabling natural-language execution."
-            ),
+            detail="CoordinatorAgent/CodeAgent contracts are ready but no LLM/code adapter is configured yet.",
         )
-    result = runtime.orchestrator.handle(UserRequest(
-        workspace_id=body.workspace_id,
-        actor_id=body.actor_id,
-        text=body.text,
-        context=body.context,
-    ))
-    return enc(result)
+    return enc(runtime.orchestrator.handle(UserRequest(
+        workspace_id=body.workspace_id, actor_id=body.actor_id, text=body.text, context=body.context
+    )))

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from agent_platform.application.collaboration_service import CollaborationService
 from agent_platform.application.experiment_service import ExperimentService
 from agent_platform.application.provider_registry import ProviderRegistry
 from agent_platform.application.run_execution import RunExecutor
@@ -9,6 +10,7 @@ from agent_platform.application.run_service import RunService
 from agent_platform.application.worker import WorkerService
 from agent_platform.application.workspace_service import WorkspaceService
 from agent_platform.infrastructure.memory import (
+    InMemoryCommentRepository,
     InMemoryEventStore,
     InMemoryExperimentRepository,
     InMemoryJobQueue,
@@ -22,6 +24,7 @@ class Runtime:
     workspaces: WorkspaceService
     experiments: ExperimentService
     runs: RunService
+    collaboration: CollaborationService
     providers: ProviderRegistry
     executor: RunExecutor
     worker: WorkerService
@@ -32,20 +35,17 @@ class Runtime:
 
 
 def build_inmemory_runtime(*, include_kaggle: bool = True) -> Runtime:
-    """Development composition root.
-
-    Production will swap only infrastructure adapters (Postgres queue/repos,
-    durable event store). Domain/application services remain unchanged.
-    """
     events = InMemoryEventStore()
     jobs = InMemoryJobQueue()
     workspace_repo = InMemoryWorkspaceRepository()
     experiment_repo = InMemoryExperimentRepository()
     run_repo = InMemoryRunRepository()
+    comment_repo = InMemoryCommentRepository()
 
     workspaces = WorkspaceService(workspace_repo, events)
     experiments = ExperimentService(experiment_repo, events)
     runs = RunService(run_repo, experiments, jobs, events)
+    collaboration = CollaborationService(comment_repo, runs, events)
     providers = ProviderRegistry()
     warnings: list[str] = []
 
@@ -63,6 +63,7 @@ def build_inmemory_runtime(*, include_kaggle: bool = True) -> Runtime:
         workspaces=workspaces,
         experiments=experiments,
         runs=runs,
+        collaboration=collaboration,
         providers=providers,
         executor=executor,
         worker=worker,

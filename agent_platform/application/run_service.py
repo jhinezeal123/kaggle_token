@@ -61,6 +61,33 @@ class RunService:
             self._emit(run, "run.cancel_requested", actor_id)
         return run
 
+    def heartbeat(
+        self,
+        run_id: str,
+        *,
+        progress: float | None = None,
+        eta_seconds: int | None = None,
+        metrics: dict[str, float] | None = None,
+        primary_metric: str | None = None,
+        notes: str | None = None,
+        actor_id: str | None = None,
+    ) -> Run:
+        """Accept notebook-side telemetry without coupling notebooks to W&B/Kaggle internals."""
+        run = self.require(run_id)
+        if run.status.terminal:
+            return run
+        if run.status in {RunStatus.QUEUED, RunStatus.STARTING}:
+            run.transition(RunStatus.RUNNING)
+        if progress is not None or eta_seconds is not None:
+            run.update_progress(progress, eta_seconds)
+        for name, value in (metrics or {}).items():
+            run.record_metric(name, value, primary=(name == primary_metric))
+        if notes:
+            run.notes = (run.notes + "\n" + notes).strip()
+        self._runs.save(run)
+        self._emit(run, "run.heartbeat", actor_id)
+        return run
+
     def require(self, run_id: str) -> Run:
         run = self._runs.get(run_id)
         if run is None:
@@ -84,5 +111,7 @@ class RunService:
                 "progress": run.progress,
                 "eta_seconds": run.eta_seconds,
                 "metrics": dict(run.metrics),
+                "primary_metric_name": run.primary_metric_name,
+                "primary_metric_value": run.primary_metric_value,
             },
         ))

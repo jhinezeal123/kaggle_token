@@ -38,6 +38,20 @@ class CancelRequest(BaseModel):
     actor_id: str
 
 
+class HeartbeatRequest(BaseModel):
+    actor_id: str | None = None
+    progress: float | None = Field(default=None, ge=0.0, le=1.0)
+    eta_seconds: int | None = Field(default=None, ge=0)
+    metrics: dict[str, float] = Field(default_factory=dict)
+    primary_metric: str | None = None
+    notes: str | None = None
+
+
+class CommentCreate(BaseModel):
+    author_id: str
+    body: str
+
+
 class CommandRequest(BaseModel):
     workspace_id: str
     actor_id: str
