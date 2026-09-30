@@ -6,8 +6,6 @@ The accepted implementation target is
 [ARCHITECTURE_PROPOSAL.md](agent_platform/docs/ARCHITECTURE_PROPOSAL.md).
 The executable checkpoint checklist is
 [IMPLEMENTATION_PLAN.md](agent_platform/docs/IMPLEMENTATION_PLAN.md).
-Contributor/agent rules are in [AGENTS.md](AGENTS.md).
-
 The platform is developed in [PR #1](https://github.com/jhinezeal123/kaggle_token/pull/1).
 Current implementation and setup instructions are in [agent_platform/README.md](agent_platform/README.md).
 Legacy Kaggle account management instructions remain in [PERFORMANCE_REPORT.md](PERFORMANCE_REPORT.md).
