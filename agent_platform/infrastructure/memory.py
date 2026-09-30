@@ -7,6 +7,7 @@ from threading import Lock
 from agent_platform.domain.enums import RunStatus
 from agent_platform.domain.events import DomainEvent
 from agent_platform.ports.jobs import Job
+from agent_platform.ports.errors import ConflictError
 
 
 class _Repo:
@@ -46,6 +47,9 @@ class InMemoryExperimentRepository(_Repo):
 
 
 class InMemoryRunRepository(_Repo):
+    def find_by_request_key(self, request_key):
+        return next((x for x in self._values() if x.request_key == request_key), None)
+
     def list(self, *, workspace_id=None, status: RunStatus | None = None, limit: int = 100):
         rows = self._values()
         if workspace_id is not None:
@@ -97,11 +101,19 @@ class InMemoryJobQueue:
     def __init__(self) -> None:
         self._pending = deque()
         self._inflight: dict[str, Job] = {}
+        self._deduplicated: dict[str, Job] = {}
         self._lock = Lock()
 
-    def enqueue(self, kind: str, payload: dict) -> Job:
+    def enqueue(self, kind: str, payload: dict, *, dedup_key: str | None = None) -> Job:
         job = Job(kind=kind, payload=deepcopy(payload))
         with self._lock:
+            if dedup_key is not None:
+                prior = self._deduplicated.get(dedup_key)
+                if prior:
+                    if prior.kind != kind or prior.payload != payload:
+                        raise ConflictError("Job deduplication key used for a different operation")
+                    return deepcopy(prior)
+                self._deduplicated[dedup_key] = deepcopy(job)
             self._pending.append(job)
         return job
 

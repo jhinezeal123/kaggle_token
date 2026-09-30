@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+# Test-only composition. Production API must use apps.bootstrap.Platform.
+
 from dataclasses import dataclass, field
 
 from agent_platform.application.collaboration_service import CollaborationService

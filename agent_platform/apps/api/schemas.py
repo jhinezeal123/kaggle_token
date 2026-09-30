@@ -1,21 +1,22 @@
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
-
-
-class WorkspaceCreate(BaseModel):
-    name: str
-    slug: str
-    actor_id: str
-    description: str = ""
+from pydantic import BaseModel, ConfigDict, Field
 
 
-class ExperimentCreate(BaseModel):
-    workspace_id: str
-    name: str
-    objective: str
-    actor_id: str
-    change_summary: str = ""
+class Payload(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False)
+
+
+class WorkspaceCreate(Payload):
+    name: str = Field(min_length=1, max_length=160)
+    slug: str = Field(pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$", max_length=80)
+    description: str = Field(default="", max_length=4000)
+
+
+class ExperimentCreate(Payload):
+    name: str = Field(min_length=1, max_length=160)
+    objective: str = Field(min_length=1, max_length=8000)
+    change_summary: str = Field(default="", max_length=8000)
     base_experiment_id: str | None = None
     dataset_version: str | None = None
     validation_scope: str = "unspecified"
@@ -26,34 +27,22 @@ class ExperimentCreate(BaseModel):
     notebook_path: str | None = None
 
 
-class RunCreate(BaseModel):
-    actor_id: str
-    provider: str = "kaggle"
+class RunCreate(Payload):
+    provider: str = Field(default="local", min_length=1, max_length=40)
     account_ref: str | None = None
     accelerator: str | None = None
-    notes: str = ""
+    notes: str = Field(default="", max_length=8000)
 
 
-class CancelRequest(BaseModel):
-    actor_id: str
+class CommentCreate(Payload):
+    body: str = Field(min_length=1, max_length=8000)
 
 
-class HeartbeatRequest(BaseModel):
-    actor_id: str | None = None
-    progress: float | None = Field(default=None, ge=0.0, le=1.0)
-    eta_seconds: int | None = Field(default=None, ge=0)
-    metrics: dict[str, float] = Field(default_factory=dict)
-    primary_metric: str | None = None
-    notes: str | None = None
+class MemberGrant(Payload):
+    user_id: str = Field(min_length=1, max_length=100)
+    role: Literal["member", "viewer"]
 
 
-class CommentCreate(BaseModel):
-    author_id: str
-    body: str
-
-
-class CommandRequest(BaseModel):
-    workspace_id: str
-    actor_id: str
-    text: str
+class CommandRequest(Payload):
+    text: str = Field(min_length=1, max_length=16000)
     context: dict[str, Any] = Field(default_factory=dict)

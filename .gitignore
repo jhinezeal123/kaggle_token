@@ -1,5 +1,14 @@
 # Credentials & private data
 *.txt
+!requirements*.txt
+.venv/
+.env*
+!.env.example
+node_modules/
+dist/
+*.tsbuildinfo
+.pytest_cache/
+.runtime/
 accounts.json
 profiles/
 rclone_token.json

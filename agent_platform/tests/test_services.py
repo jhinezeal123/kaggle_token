@@ -3,6 +3,8 @@ from agent_platform.application.experiment_service import ExperimentService
 from agent_platform.application.run_service import RunService
 from agent_platform.application.workspace_service import WorkspaceService
 from agent_platform.domain.enums import RunStatus
+from agent_platform.ports.errors import ConflictError
+import pytest
 from agent_platform.infrastructure.memory import (
     InMemoryCommentRepository, InMemoryEventStore, InMemoryExperimentRepository,
     InMemoryJobQueue, InMemoryRunRepository, InMemoryWorkspaceRepository,
@@ -56,3 +58,14 @@ def test_heartbeat_and_comment_are_recorded():
     assert run.primary_metric_value == 0.82
     assert comment.body == "validating full fold"
     assert any(e.event_type == "comment.created" for e in events.list(ws.id))
+
+
+def test_memory_queue_preserves_the_deduplication_contract():
+    queue = InMemoryJobQueue()
+    first = queue.enqueue("run.submit", {"run_id": "one"}, dedup_key="one")
+    assert queue.enqueue("run.submit", {"run_id": "one"}, dedup_key="one").id == first.id
+    with pytest.raises(ConflictError):
+        queue.enqueue("run.submit", {"run_id": "two"}, dedup_key="one")
+    queue.ack(queue.dequeue())
+    assert queue.dequeue() is None
+    assert queue.enqueue("run.submit", {"run_id": "one"}, dedup_key="one").id == first.id

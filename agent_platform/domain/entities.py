@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
+import math
 from uuid import uuid4
 
 from .enums import AgentTaskStatus, ArtifactKind, ExperimentStatus, RunStatus
@@ -61,6 +62,8 @@ class Experiment:
     notes: str = ""
     created_at: datetime = field(default_factory=utcnow)
     updated_at: datetime = field(default_factory=utcnow)
+    version: int = 0
+    frozen: bool = False
 
     def mark_ready(self) -> None:
         if not self.code_ref and not self.notebook_path:
@@ -115,6 +118,10 @@ class Run:
     started_at: datetime | None = None
     finished_at: datetime | None = None
     updated_at: datetime = field(default_factory=utcnow)
+    version: int = 0
+    request_key: str | None = None
+    intent_hash: str | None = None
+    spec_snapshot: dict[str, Any] = field(default_factory=dict)
 
     def transition(self, target: RunStatus, *, error: str | None = None) -> None:
         if target == self.status:
@@ -135,11 +142,17 @@ class Run:
     def update_progress(self, progress: float | None, eta_seconds: int | None = None) -> None:
         if progress is not None and not 0.0 <= progress <= 1.0:
             raise ValueError("progress must be between 0 and 1")
-        self.progress = progress
-        self.eta_seconds = eta_seconds
+        if eta_seconds is not None and eta_seconds < 0:
+            raise ValueError("eta_seconds must be non-negative")
+        if progress is not None:
+            self.progress = progress
+        if eta_seconds is not None:
+            self.eta_seconds = eta_seconds
         self.updated_at = utcnow()
 
     def record_metric(self, name: str, value: float, *, primary: bool = False) -> None:
+        if not name.strip() or not math.isfinite(value):
+            raise ValueError("metrics require a name and a finite value")
         self.metrics[name] = float(value)
         if primary:
             self.primary_metric_name = name

@@ -1,6 +1,6 @@
--- Draft PostgreSQL schema for the modular-monolith phase.
--- Production may provision one database/schema per competition workspace.
--- Keeping workspace_id on every record also supports a single-DB development mode.
+-- HISTORICAL DRAFT: not used by the accepted architecture or current runtime.
+-- Apply the versioned migrations in infrastructure/persistence/migrations instead.
+-- The active runtime provisions a catalog and a separate physical DB per workspace.
 
 CREATE TABLE IF NOT EXISTS workspaces (
     id TEXT PRIMARY KEY,

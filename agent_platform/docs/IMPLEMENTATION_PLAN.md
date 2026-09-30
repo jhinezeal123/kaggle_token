@@ -9,31 +9,36 @@ then continue. A partial checklist is not a completed checkpoint.
 - [x] Architecture reviewed and accepted by the owner.
 - [x] Python contracts/adapters selected instead of C++ headers/implementations.
 - [x] Canonical architecture, root README and agent implementation rules established.
-- [ ] Architecture/checklist published to the existing PR; tracking issue linked.
-- [ ] Record the first competition's baseline repository, data and evaluation protocol (needed M4).
+- [x] Architecture/checklist published to [PR #1](https://github.com/jhinezeal123/kaggle_token/pull/1);
+      shared objective [issue #2](https://github.com/jhinezeal123/kaggle_token/issues/2).
 
 ## M1 — durable workspace foundation
 
 Implement persistence before a new run path. Preserve domain/application contracts where their
 semantics are correct; correct contract direction and transaction semantics where necessary.
 
-- [ ] Move composition root outside application; contract DTOs must not depend on application.
-- [ ] Configure PostgreSQL by environment, without committing secrets.
-- [ ] Catalog migrations: workspace directory, provisioning state, identity/grants schema.
-- [ ] Separate physical workspace DB provisioning; safe generated DB identifiers; bounded pools.
-- [ ] Workspace migrations: experiments, runs, comments, events and durable jobs.
-- [ ] Workspace-scoped repositories and UnitOfWork; unknown workspace fails before DB routing.
-- [ ] Run/job/event enqueue is atomic; DB exception rolls the entire change back.
-- [ ] Durable job claim/lease/ack/retry/dead-letter; stale claimant cannot acknowledge a new lease.
-- [ ] Optimistic write checks/row locks prevent poll/heartbeat/cancel lost updates.
-- [ ] Idempotency keys return the same run and reject reuse with conflicting intent.
-- [ ] Active experiment specs freeze; rerun gets a new run ID.
-- [ ] API reads/writes persist across runtime restart; tenant isolation is tested against two DBs.
-- [ ] Dedicated worker entrypoint; API startup does not launch the scheduler.
-- [ ] SSE history/reconnect cursor; authentication enforced before workspace access.
-- [ ] Local single-user development identity is explicit and loopback-only.
-- [ ] Team GitHub OAuth sessions/RBAC, actor derived from identity and not client payload.
-- [ ] Real PostgreSQL integration suite, rollback/isolation/lease/restart tests pass locally.
+- [x] Move composition root outside application; contract DTOs must not depend on application.
+- [x] Configure PostgreSQL by environment, without committing secrets.
+- [x] Catalog migrations: workspace directory, provisioning state, identity/grants schema.
+- [x] Separate physical workspace DB provisioning; safe generated DB identifiers; bounded pools.
+- [x] Workspace migrations: experiments, runs, comments, events and durable jobs.
+- [x] Workspace-scoped repositories and UnitOfWork; unknown workspace fails before DB routing.
+- [x] Run/job/event enqueue is atomic; DB exception rolls the entire change back.
+- [x] Durable job claim/lease/ack/retry/dead-letter; stale claimant cannot acknowledge a new lease.
+- [x] Optimistic write checks reject stale updates; snapshot/freeze version mismatch rolls launch back.
+- [x] Idempotency keys return the same run and reject reuse with conflicting intent, including races.
+- [x] Active experiment specs freeze; rerun gets a new run ID.
+- [x] API reads/writes persist across runtime restart; tenant isolation is tested against two DBs.
+- [x] API startup does not launch a scheduler or call Kaggle/browser/provider SDKs.
+- [x] SSE history/reconnect cursor; authentication enforced before workspace access.
+- [x] Local single-user development identity is explicit and loopback-only.
+- [x] GitHub OAuth session/RBAC implementation and HTTP transport tests; server derives actor.
+- [ ] **G2:** validate real GitHub login on the chosen shared HTTPS origin with owner-created OAuth App.
+- [x] Real PostgreSQL integration suite, rollback/isolation/lease/restart tests pass locally.
+
+M1 remains **IN PROGRESS / WAITING_USER at G2**. Queue intent persistence does not imply execution.
+Dedicated worker dispatch belongs to the M2 execution slice; the draft worker/provider adapter
+must not be enabled before its submission/cancellation/collection semantics are corrected.
 
 Manual gates:
 
@@ -42,9 +47,11 @@ Manual gates:
   Do not switch to SQLite or declare persistence validated through memory tests.
 - **G2: shared login.** Owner creates OAuth client/callback and selects team access policy before
   real shared login validation. Local development remains clearly identified as single-user.
+  Prepared instructions and live acceptance checklist: [TEAM_LOGIN_SETUP.md](TEAM_LOGIN_SETUP.md).
 
 ## M2 — local execution vertical slice
 
+- [ ] Dedicated worker entrypoint uses the durable queue with bounded executors and lease renewal.
 - [ ] Versioned immutable RunBundle: source, entrypoint, environment, inputs, evaluation, outputs.
 - [ ] Local notebook/script runner uses a separate execution process and explicit timeout.
 - [ ] Run phases: queued/submitting/remote queued/running/collecting/terminal; freshness separate.
@@ -73,6 +80,7 @@ allocation for a real smoke run. Tests must not cancel existing unrelated sessio
 
 ## M4 — natural-language research
 
+- [ ] Record the first competition's baseline repository, data and evaluation protocol.
 - [ ] Durable request/task records and async command acceptance, WAITING_USER with concrete reasons.
 - [ ] Coordinator returns validated plan/EvaluationSpec/resource budget.
 - [ ] Code agent works in isolated source checkout, stores diff/revision, runs meaningful checks.
@@ -113,6 +121,20 @@ budget/autonomy. A canned example is a fixture, not an implementation of arbitra
 ## Evidence / current handoff
 
 - Baseline before implementation: existing platform tests `4 passed` (2026-09-30).
-- Initial infrastructure inspection: Docker CLI installed; Linux engine pipe unavailable.
+- G1 resolved automatically: Docker Desktop started; PostgreSQL 16 Compose service is healthy at local port 55432.
+- M1 integration checks use actual PostgreSQL and disposable UUID catalogs/workspace DBs; no skips.
+- Backend: `python -m pytest -q agent_platform/tests` — 22 passed (including concurrent idempotency
+  and snapshot/freeze race), 2026-09-30. One installed Starlette/httpx deprecation warning.
+- Frontend: `npm ci --include=optional` and `npm run build` — passed, Vite 8.3.1 / Node 24.15.0.
+  `npm audit --audit-level=high` — 0 reported vulnerabilities. Lockfile is committed.
+- Browser: real Edge + built UI + PostgreSQL + separate API process; workspace creation,
+  busy/error feedback, SSE updates, cancel acknowledgement, mobile layout and API restart passed.
+  Five MCP tools were exercised against the real local API; no provider operation occurred.
+  Repeat via `python -m agent_platform.tests.browser_smoke --browser-channel msedge` after setting test DB URL.
+- Legacy: `python test_sessions.py` — 30 assertions passed; `python test_proxy_pool.py` — passed.
+- CI now runs backend against PostgreSQL and builds frontend in a separate job.
+- Current API `/health`: `execution_enabled=false`, `worker_in_api=false`; local mode is single-user.
+- Next gate **G2**: owner chooses shared HTTPS origin, registers OAuth App and configures allowed
+  GitHub logins/credentials. Live OAuth validation is not counted as passed by fixture tests.
 - No checkpoint requiring real provider credentials or paid compute has been executed.
-- Update this section after each verified slice with commands/results and the next blocking gate.
+- Do not close M1 or start dependent shared-team validation until G2 is actually verified.

@@ -1,15 +1,18 @@
-from agent_platform.application.errors import NotFoundError
+from contextlib import nullcontext
+from agent_platform.application.errors import ConflictError, NotFoundError
 from agent_platform.domain.entities import Experiment
 from agent_platform.domain.enums import ExperimentStatus
 from agent_platform.domain.events import DomainEvent
 from agent_platform.ports.events import EventPublisher
 from agent_platform.ports.repositories import ExperimentRepository
+from agent_platform.ports.transactions import UnitOfWork
 
 
 class ExperimentService:
-    def __init__(self, repo: ExperimentRepository, events: EventPublisher) -> None:
+    def __init__(self, repo: ExperimentRepository, events: EventPublisher, uow: UnitOfWork | None = None) -> None:
         self._repo = repo
         self._events = events
+        self._transaction = uow.transaction if uow else nullcontext
 
     def create(
         self,
@@ -39,8 +42,9 @@ class ExperimentService:
             target_metrics=list(target_metrics or []),
             tags=list(tags or []),
         )
-        self._repo.save(experiment)
-        self._emit(experiment, "experiment.created", actor_id)
+        with self._transaction():
+            self._repo.save(experiment)
+            self._emit(experiment, "experiment.created", actor_id)
         return experiment
 
     def attach_code(
@@ -52,22 +56,29 @@ class ExperimentService:
         notes: str = "",
         actor_id: str | None = None,
     ) -> Experiment:
-        experiment = self.require(experiment_id)
-        experiment.code_ref = code_ref
-        experiment.notebook_path = notebook_path
-        if notes:
-            experiment.notes = (experiment.notes + "\n" + notes).strip()
-        experiment.mark_ready()
-        self._repo.save(experiment)
-        self._emit(experiment, "experiment.code_prepared", actor_id)
+        with self._transaction():
+            experiment = self.require(experiment_id)
+            if experiment.frozen:
+                raise ConflictError("Launched experiment is immutable; create a new variant")
+            experiment.code_ref = code_ref
+            experiment.notebook_path = notebook_path
+            if notes:
+                experiment.notes = (experiment.notes + "\n" + notes).strip()
+            experiment.mark_ready()
+            self._repo.save(experiment)
+            self._emit(experiment, "experiment.code_prepared", actor_id)
         return experiment
 
-    def mark_active(self, experiment_id: str, actor_id: str | None = None) -> Experiment:
-        experiment = self.require(experiment_id)
-        if experiment.status in {ExperimentStatus.DRAFT, ExperimentStatus.READY}:
-            experiment.status = ExperimentStatus.ACTIVE
-            self._repo.save(experiment)
-            self._emit(experiment, "experiment.activated", actor_id)
+    def mark_active(self, experiment_id: str, actor_id: str | None = None, *, expected_version: int | None = None) -> Experiment:
+        with self._transaction():
+            experiment = self.require(experiment_id)
+            if expected_version is not None and experiment.version != expected_version:
+                raise ConflictError("Experiment changed while launching; reload its specification before retrying")
+            if not experiment.frozen:
+                experiment.frozen = True
+                experiment.status = ExperimentStatus.ACTIVE
+                self._repo.save(experiment)
+                self._emit(experiment, "experiment.activated", actor_id)
         return experiment
 
     def require(self, experiment_id: str) -> Experiment:

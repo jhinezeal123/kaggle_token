@@ -1,14 +1,4 @@
-class ApplicationError(RuntimeError):
-    pass
-
-
-class NotFoundError(ApplicationError):
-    pass
-
-
-class ConflictError(ApplicationError):
-    pass
-
-
-class ProviderNotFoundError(ApplicationError):
-    pass
+"""Compatibility imports; errors are shared contracts."""
+from agent_platform.ports.errors import (
+    ApplicationError, ConflictError, NotFoundError, PermissionDeniedError, ProviderNotFoundError,
+)

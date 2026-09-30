@@ -1,213 +1,242 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
+from contextlib import asynccontextmanager
+import json
+import logging
+from pathlib import Path
+from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy.exc import SQLAlchemyError
 
-from agent_platform.application.contracts import UserRequest
-from agent_platform.application.errors import ApplicationError, NotFoundError
-from agent_platform.application.runtime import build_inmemory_runtime
+from agent_platform.apps.bootstrap import Platform
+from agent_platform.apps.settings import Settings
 from agent_platform.domain.enums import RunStatus
-from .schemas import (
-    CancelRequest, CommandRequest, CommentCreate, ExperimentCreate,
-    HeartbeatRequest, RunCreate, WorkspaceCreate,
-)
+from agent_platform.ports.errors import ApplicationError, ConflictError, NotFoundError, PermissionDeniedError
+from .auth import Actor, GitHubIdentity, actor, router as auth_router
+from .schemas import CommandRequest, CommentCreate, ExperimentCreate, MemberGrant, RunCreate, WorkspaceCreate
+
+logger = logging.getLogger(__name__)
 
 
-runtime = build_inmemory_runtime(include_kaggle=True)
-app = FastAPI(title="AI Lab Agent Platform", version="0.1.0-draft")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-_worker_task: asyncio.Task | None = None
+def event_frame(event):
+    return f"id: {event.sequence}\nevent: update\ndata: {json.dumps(jsonable_encoder(event), ensure_ascii=False)}\n\n"
 
 
-def enc(value):
-    return jsonable_encoder(value)
+def create_app(*, platform=None, settings=None, github_identity=None):
+    @asynccontextmanager
+    async def lifespan(app):
+        owns_platform = platform is None
+        current = platform or Platform(settings or Settings.from_env())
+        current.initialize()
+        app.state.platform = current
+        app.state.github_identity = github_identity or GitHubIdentity(current.settings)
+        yield
+        if owns_platform:
+            current.close()
 
+    app = FastAPI(title="AI Experiment Workspace", version="0.2.0", lifespan=lifespan)
+    if platform is not None:
+        current_settings = platform.settings
+    else:
+        current_settings = settings
+        if current_settings is None:
+            from agent_platform.apps.settings import environment
+            if environment().get("AGENT_CATALOG_URL"):
+                current_settings = Settings.from_env()
+    public_host = urlsplit(current_settings.public_url).hostname if current_settings else None
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=[
+        "127.0.0.1", "localhost", "::1", *([public_host] if public_host else []),
+    ])
+    origins = [current_settings.public_url] if current_settings else []
+    if current_settings is None or current_settings.auth_mode == "local":
+        origins += ["http://127.0.0.1:8780", "http://127.0.0.1:5173", "http://localhost:5173"]
+    app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=True,
+                       allow_methods=["GET", "POST"], allow_headers=["Content-Type", "X-AI-Lab-CSRF", "Idempotency-Key"])
+    app.include_router(auth_router())
+    frontend = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    if (frontend / "assets").is_dir():
+        app.mount("/assets", StaticFiles(directory=frontend / "assets"), name="ui-assets")
 
-async def _worker_loop() -> None:
-    while True:
+    def scoped(request, workspace_id, who, *, write=False, owner=False):
+        current = request.app.state.platform
+        role = current.catalog.authorize(workspace_id, who.id, write=write, owner=owner)
+        return current.workspace(workspace_id), role
+
+    @app.exception_handler(ApplicationError)
+    async def application_error(_, exc):
+        if isinstance(exc, NotFoundError):
+            status, category = 404, "NOT_FOUND"
+        elif isinstance(exc, PermissionDeniedError):
+            status, category = 403, "PERMISSION_DENIED"
+        elif isinstance(exc, ConflictError):
+            status, category = 409, "CONFLICT"
+        else:
+            status, category = 400, "APPLICATION_ERROR"
+        return JSONResponse(status_code=status, content={"error": str(exc), "category": category})
+
+    @app.exception_handler(ValueError)
+    async def validation_error(_, exc):
+        return JSONResponse(status_code=400, content={"error": str(exc), "category": "VALIDATION"})
+
+    @app.exception_handler(SQLAlchemyError)
+    async def database_error(_, exc):
+        logger.error("Database operation failed", exc_info=exc)
+        return JSONResponse(status_code=503, content={
+            "error": "Database unavailable; retry after checking service health", "category": "DATABASE_UNAVAILABLE",
+        })
+
+    @app.get("/")
+    def root():
+        if (frontend / "index.html").is_file():
+            return FileResponse(frontend / "index.html", headers={"Cache-Control": "no-cache"})
+        return {"service": "AI Experiment Workspace", "docs": "/docs", "checkpoint": "M1"}
+
+    @app.get("/health")
+    def health(request: Request):
+        current = request.app.state.platform
+        from sqlalchemy import text
+        with current.catalog.engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return {"status": "ok", "persistence": "postgresql", "auth_mode": current.settings.auth_mode,
+                "worker_in_api": False, "execution_enabled": False,
+                "next_checkpoint": "M2 local execution", "team_login_needs_live_validation": True}
+
+    @app.get("/v1/me")
+    def me(request: Request, who: Actor = Depends(actor)):
+        return {"id": who.id, "csrf_token": who.csrf_token, "mode": request.app.state.platform.settings.auth_mode}
+
+    @app.get("/v1/workspaces")
+    def list_workspaces(request: Request, who: Actor = Depends(actor)):
+        return jsonable_encoder(request.app.state.platform.catalog.visible_workspaces(who.id))
+
+    @app.post("/v1/workspaces", status_code=201)
+    def create_workspace(body: WorkspaceCreate, request: Request, who: Actor = Depends(actor)):
+        return jsonable_encoder(request.app.state.platform.workspaces.create(
+            name=body.name, slug=body.slug, description=body.description, actor_id=who.id,
+        ))
+
+    @app.post("/v1/workspaces/{workspace_id}/provision")
+    def recover_provision(workspace_id: str, request: Request, who: Actor = Depends(actor)):
+        current = request.app.state.platform
+        current.catalog.authorize(workspace_id, who.id, owner=True)
+        current.catalog.provision(workspace_id)
+        return {"workspace_id": workspace_id, "state": "READY"}
+
+    @app.post("/v1/workspaces/{workspace_id}/members", status_code=201)
+    def grant_member(workspace_id: str, body: MemberGrant, request: Request, who: Actor = Depends(actor)):
+        current = request.app.state.platform
+        current.catalog.grant(workspace_id, who.id, body.user_id, body.role)
+        return {"user_id": body.user_id, "role": body.role}
+
+    @app.post("/v1/workspaces/{workspace_id}/experiments", status_code=201)
+    def create_experiment(workspace_id: str, body: ExperimentCreate, request: Request, who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who, write=True)
+        if body.base_experiment_id:
+            rt.experiments.require(body.base_experiment_id)
+        values = body.model_dump(exclude={"code_ref", "notebook_path"})
+        with rt.session.transaction():
+            experiment = rt.experiments.create(workspace_id=workspace_id, actor_id=who.id, **values)
+            if body.code_ref or body.notebook_path:
+                experiment = rt.experiments.attach_code(
+                    experiment.id, code_ref=body.code_ref, notebook_path=body.notebook_path, actor_id=who.id,
+                )
+        return jsonable_encoder(experiment)
+
+    @app.get("/v1/workspaces/{workspace_id}/experiments")
+    def list_experiments(workspace_id: str, request: Request, limit: int = Query(100, ge=1, le=500), who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who)
+        return jsonable_encoder(rt.experiments.list(workspace_id, limit=limit))
+
+    @app.get("/v1/workspaces/{workspace_id}/experiments/{experiment_id}")
+    def get_experiment(workspace_id: str, experiment_id: str, request: Request, who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who)
+        return jsonable_encoder(rt.experiments.require(experiment_id))
+
+    @app.post("/v1/workspaces/{workspace_id}/experiments/{experiment_id}/runs", status_code=202)
+    def launch_run(workspace_id: str, experiment_id: str, body: RunCreate, request: Request,
+                   idempotency_key: str | None = Header(default=None, max_length=160), who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who, write=True)
+        return jsonable_encoder(rt.runs.launch(experiment_id, actor_id=who.id, request_key=idempotency_key, **body.model_dump()))
+
+    @app.get("/v1/workspaces/{workspace_id}/runs")
+    def list_runs(workspace_id: str, request: Request, status: RunStatus | None = None,
+                  limit: int = Query(100, ge=1, le=500), who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who)
+        return jsonable_encoder(rt.runs.list(status=status, limit=limit))
+
+    @app.get("/v1/workspaces/{workspace_id}/runs/{run_id}")
+    def get_run(workspace_id: str, run_id: str, request: Request, who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who)
+        return jsonable_encoder(rt.runs.require(run_id))
+
+    @app.post("/v1/workspaces/{workspace_id}/runs/{run_id}/cancel", status_code=202)
+    def cancel_run(workspace_id: str, run_id: str, request: Request, who: Actor = Depends(actor)):
+        rt, role = scoped(request, workspace_id, who, write=True)
+        run = rt.runs.require(run_id)
+        if role != "owner" and run.requested_by != who.id:
+            raise PermissionDeniedError("Only the launcher or workspace owner can cancel this run")
+        return jsonable_encoder(rt.runs.request_cancel(run_id, actor_id=who.id))
+
+    @app.get("/v1/workspaces/{workspace_id}/runs/{run_id}/comments")
+    def list_comments(workspace_id: str, run_id: str, request: Request, who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who)
+        return jsonable_encoder(rt.collaboration.list_run_comments(run_id))
+
+    @app.post("/v1/workspaces/{workspace_id}/runs/{run_id}/comments", status_code=201)
+    def create_comment(workspace_id: str, run_id: str, body: CommentCreate, request: Request, who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who, write=True)
+        return jsonable_encoder(rt.collaboration.comment_on_run(run_id, author_id=who.id, body=body.body))
+
+    @app.get("/v1/workspaces/{workspace_id}/events")
+    def events(workspace_id: str, request: Request, after_sequence: int = Query(0, ge=0),
+               limit: int = Query(200, ge=1, le=1000), who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who)
+        return jsonable_encoder(rt.events.list(workspace_id, after_sequence=after_sequence, limit=limit))
+
+    @app.get("/v1/workspaces/{workspace_id}/events/stream")
+    async def stream(workspace_id: str, request: Request, after_sequence: int = Query(0, ge=0),
+                     last_event_id: str | None = Header(default=None), who: Actor = Depends(actor)):
+        current = request.app.state.platform
+        await asyncio.to_thread(current.catalog.authorize, workspace_id, who.id)
         try:
-            await asyncio.to_thread(runtime.worker.tick)
-        except Exception:
-            pass
-        await asyncio.sleep(3)
+            cursor = max(after_sequence, int(last_event_id or 0))
+        except ValueError:
+            raise HTTPException(400, "Invalid Last-Event-ID cursor")
+
+        async def feed():
+            nonlocal cursor
+            while not await request.is_disconnected():
+                # Re-check revoked sessions/membership on the stream; no permanent authorization snapshot.
+                try:
+                    await asyncio.to_thread(actor, request)
+                    await asyncio.to_thread(current.catalog.authorize, workspace_id, who.id)
+                except (HTTPException, ApplicationError):
+                    return
+                rt = await asyncio.to_thread(current.workspace, workspace_id)
+                rows = await asyncio.to_thread(rt.events.list, workspace_id, after_sequence=cursor, limit=200)
+                for event in rows:
+                    yield event_frame(event)
+                    cursor = event.sequence
+                if not rows:
+                    yield ": keepalive\n\n"
+                    await asyncio.sleep(1)
+        return StreamingResponse(feed(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @app.post("/v1/workspaces/{workspace_id}/commands")
+    def command(workspace_id: str, body: CommandRequest, request: Request, who: Actor = Depends(actor)):
+        scoped(request, workspace_id, who, write=True)
+        raise HTTPException(503, "Natural-language agents are not configured yet; checkpoint M4 and its setup gate remain open")
+
+    return app
 
 
-@app.on_event("startup")
-async def startup() -> None:
-    global _worker_task
-    _worker_task = asyncio.create_task(_worker_loop())
-
-
-@app.on_event("shutdown")
-async def shutdown() -> None:
-    if _worker_task:
-        _worker_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await _worker_task
-
-
-@app.exception_handler(ApplicationError)
-async def application_error(_, exc: ApplicationError):
-    from fastapi.responses import JSONResponse
-    code = 404 if isinstance(exc, NotFoundError) else 400
-    return JSONResponse(status_code=code, content={"error": str(exc)})
-
-
-@app.get("/health")
-def health():
-    return {"status": "ok", "mode": "in-memory-draft", "providers": runtime.providers.names(), "warnings": runtime.startup_warnings}
-
-
-@app.post("/v1/workspaces")
-def create_workspace(body: WorkspaceCreate):
-    return enc(runtime.workspaces.create(name=body.name, slug=body.slug, actor_id=body.actor_id, description=body.description))
-
-
-@app.get("/v1/workspaces")
-def list_workspaces():
-    return enc(runtime.workspaces.list())
-
-
-@app.post("/v1/experiments")
-def create_experiment(body: ExperimentCreate):
-    experiment = runtime.experiments.create(
-        workspace_id=body.workspace_id,
-        name=body.name,
-        objective=body.objective,
-        actor_id=body.actor_id,
-        change_summary=body.change_summary,
-        base_experiment_id=body.base_experiment_id,
-        dataset_version=body.dataset_version,
-        validation_scope=body.validation_scope,
-        config=body.config,
-        target_metrics=body.target_metrics,
-        tags=body.tags,
-    )
-    if body.code_ref or body.notebook_path:
-        experiment = runtime.experiments.attach_code(
-            experiment.id, code_ref=body.code_ref, notebook_path=body.notebook_path, actor_id=body.actor_id
-        )
-    return enc(experiment)
-
-
-@app.get("/v1/experiments")
-def list_experiments(workspace_id: str, limit: int = Query(100, ge=1, le=500)):
-    return enc(runtime.experiments.list(workspace_id, limit=limit))
-
-
-@app.get("/v1/experiments/{experiment_id}")
-def get_experiment(experiment_id: str):
-    return enc(runtime.experiments.require(experiment_id))
-
-
-@app.post("/v1/experiments/{experiment_id}/runs")
-def launch_run(experiment_id: str, body: RunCreate):
-    return enc(runtime.runs.launch(
-        experiment_id,
-        provider=body.provider,
-        actor_id=body.actor_id,
-        account_ref=body.account_ref,
-        accelerator=body.accelerator,
-        notes=body.notes,
-    ))
-
-
-@app.get("/v1/runs")
-def list_runs(workspace_id: str | None = None, status: RunStatus | None = None, limit: int = Query(100, ge=1, le=500)):
-    return enc(runtime.runs.list(workspace_id=workspace_id, status=status, limit=limit))
-
-
-@app.get("/v1/runs/{run_id}")
-def get_run(run_id: str):
-    return enc(runtime.runs.require(run_id))
-
-
-@app.post("/v1/runs/{run_id}/cancel")
-def cancel_run(run_id: str, body: CancelRequest):
-    return enc(runtime.runs.request_cancel(run_id, actor_id=body.actor_id))
-
-
-@app.post("/v1/runs/{run_id}/heartbeat")
-def heartbeat(run_id: str, body: HeartbeatRequest):
-    return enc(runtime.runs.heartbeat(
-        run_id,
-        actor_id=body.actor_id,
-        progress=body.progress,
-        eta_seconds=body.eta_seconds,
-        metrics=body.metrics,
-        primary_metric=body.primary_metric,
-        notes=body.notes,
-    ))
-
-
-@app.get("/v1/runs/{run_id}/logs")
-def run_logs(run_id: str, tail: int = Query(400, ge=1, le=5000)):
-    try:
-        return {"run_id": run_id, "logs": runtime.executor.logs(run_id, tail=tail)}
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@app.post("/v1/runs/{run_id}/comments")
-def create_comment(run_id: str, body: CommentCreate):
-    return enc(runtime.collaboration.comment_on_run(run_id, author_id=body.author_id, body=body.body))
-
-
-@app.get("/v1/runs/{run_id}/comments")
-def list_comments(run_id: str):
-    return enc(runtime.collaboration.list_run_comments(run_id))
-
-
-@app.get("/v1/compute/providers")
-def compute_providers():
-    result = []
-    for name in runtime.providers.names():
-        provider = runtime.providers.get(name)
-        try:
-            accounts, error = enc(provider.list_accounts()), None
-        except Exception as exc:
-            accounts, error = [], str(exc)
-        result.append({"name": name, "accounts": accounts, "error": error})
-    return result
-
-
-@app.get("/v1/events")
-def events(workspace_id: str, after_sequence: int = 0, limit: int = Query(200, ge=1, le=1000)):
-    return enc(runtime.events.list(workspace_id, after_sequence=after_sequence, limit=limit))
-
-
-@app.websocket("/v1/events/ws")
-async def events_ws(websocket: WebSocket, workspace_id: str, after_sequence: int = 0):
-    await websocket.accept()
-    cursor = after_sequence
-    try:
-        while True:
-            rows = runtime.events.list(workspace_id, after_sequence=cursor, limit=200)
-            for event in rows:
-                await websocket.send_json(enc(event))
-                cursor = max(cursor, event.sequence or cursor)
-            await asyncio.sleep(0.75)
-    except WebSocketDisconnect:
-        return
-
-
-@app.post("/v1/commands")
-def command(body: CommandRequest):
-    if runtime.orchestrator is None:
-        raise HTTPException(
-            status_code=503,
-            detail="CoordinatorAgent/CodeAgent contracts are ready but no LLM/code adapter is configured yet.",
-        )
-    return enc(runtime.orchestrator.handle(UserRequest(
-        workspace_id=body.workspace_id, actor_id=body.actor_id, text=body.text, context=body.context
-    )))
+# Module import does not open a DB, start a worker, launch a browser or contact Kaggle.
+app = create_app()

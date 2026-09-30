@@ -1,6 +1,6 @@
 from typing import Protocol
 
-from agent_platform.application.contracts import AnalysisResult, CodePreparationResult, ExperimentPlan, UserRequest
+from agent_platform.ports.research import AnalysisResult, CodePreparationResult, ExperimentPlan, UserRequest
 from agent_platform.domain.entities import Experiment, Run
 
 
