@@ -1,77 +1,135 @@
-"""SQLAlchemy Core table mappings; DDL lives in versioned Alembic revisions."""
-from sqlalchemy import (
-    BigInteger, Boolean, CheckConstraint, Column, DateTime, ForeignKey, Index,
-    Integer, MetaData, String, Table, Text,
-)
-from sqlalchemy.dialects.postgresql import JSONB
+"""Small, app-managed SQLite migrations using only Python's sqlite3 module."""
 
-catalog_metadata = MetaData()
-workspaces = Table(
-    "workspaces", catalog_metadata,
-    Column("id", Text, primary_key=True), Column("slug", Text, nullable=False, unique=True),
-    Column("name", Text, nullable=False), Column("created_by", Text, nullable=False),
-    Column("description", Text, nullable=False), Column("created_at", DateTime(timezone=True), nullable=False),
-    Column("archived", Boolean, nullable=False), Column("metadata", JSONB, nullable=False),
-    Column("database_name", Text, nullable=False, unique=True),
-    Column("provisioning_state", Text, nullable=False), Column("schema_version", Text),
-)
-users = Table(
-    "users", catalog_metadata, Column("id", Text, primary_key=True),
-    Column("display_name", Text, nullable=False), Column("created_at", DateTime(timezone=True), nullable=False),
-)
-members = Table(
-    "workspace_members", catalog_metadata,
-    Column("workspace_id", Text, ForeignKey("workspaces.id"), primary_key=True),
-    Column("user_id", Text, ForeignKey("users.id"), primary_key=True),
-    Column("role", Text, nullable=False), CheckConstraint("role IN ('owner','member','viewer')"),
-)
-sessions = Table(
-    "sessions", catalog_metadata, Column("token_hash", String(64), primary_key=True),
-    Column("user_id", Text, ForeignKey("users.id"), nullable=False),
-    Column("csrf_token", Text, nullable=False), Column("expires_at", DateTime(timezone=True), nullable=False),
-)
-oauth_flows = Table(
-    "oauth_flows", catalog_metadata, Column("state_hash", String(64), primary_key=True),
-    Column("verifier", Text, nullable=False), Column("expires_at", DateTime(timezone=True), nullable=False),
-)
+CATALOG_VERSION = 2
+WORKSPACE_VERSION = 2
 
-workspace_metadata = MetaData()
-experiments = Table(
-    "experiments", workspace_metadata, Column("id", Text, primary_key=True),
-    Column("workspace_id", Text, nullable=False), Column("status", Text, nullable=False),
-    Column("created_at", DateTime(timezone=True), nullable=False), Column("version", Integer, nullable=False),
-    Column("payload", JSONB, nullable=False),
-)
-runs = Table(
-    "runs", workspace_metadata, Column("id", Text, primary_key=True),
-    Column("workspace_id", Text, nullable=False),
-    Column("experiment_id", Text, ForeignKey("experiments.id"), nullable=False),
-    Column("status", Text, nullable=False), Column("created_at", DateTime(timezone=True), nullable=False),
-    Column("version", Integer, nullable=False), Column("request_key", Text, unique=True),
-    Column("payload", JSONB, nullable=False),
-)
-comments = Table(
-    "comments", workspace_metadata, Column("id", Text, primary_key=True),
-    Column("workspace_id", Text, nullable=False), Column("run_id", Text, ForeignKey("runs.id"), nullable=False),
-    Column("created_at", DateTime(timezone=True), nullable=False), Column("payload", JSONB, nullable=False),
-)
-events = Table(
-    "events", workspace_metadata, Column("sequence", BigInteger, primary_key=True, autoincrement=True),
-    Column("id", Text, unique=True, nullable=False), Column("workspace_id", Text, nullable=False),
-    Column("event_type", Text, nullable=False), Column("aggregate_type", Text, nullable=False),
-    Column("aggregate_id", Text, nullable=False), Column("actor_id", Text),
-    Column("created_at", DateTime(timezone=True), nullable=False), Column("payload", JSONB, nullable=False),
-)
-jobs = Table(
-    "jobs", workspace_metadata, Column("id", Text, primary_key=True),
-    Column("kind", Text, nullable=False), Column("payload", JSONB, nullable=False),
-    Column("state", Text, nullable=False), Column("attempts", Integer, nullable=False),
-    Column("available_at", DateTime(timezone=True), nullable=False), Column("last_error", Text),
-    Column("lease_token", Text), Column("leased_until", DateTime(timezone=True)),
-    Column("dedup_key", Text, unique=True),
-    CheckConstraint("state IN ('pending','running','done','failed')"),
-)
-Index("runs_state_created", runs.c.status, runs.c.created_at)
-Index("experiments_created", experiments.c.created_at)
-Index("comments_run_created", comments.c.run_id, comments.c.created_at)
-Index("jobs_claim", jobs.c.state, jobs.c.available_at)
+
+def _migrate(connection, steps, target_version: int) -> None:
+    if target_version < 0:
+        raise ValueError("Migration target must be non-negative")
+    if target_version > len(steps):
+        raise ValueError("Migration target is newer than this application")
+    while True:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if version > len(steps):
+                raise RuntimeError(f"Database schema {version} is newer than this app supports")
+            if version >= target_version:
+                connection.commit()
+                return
+            for statement in steps[version]:
+                connection.execute(statement)
+            connection.execute(f"PRAGMA user_version = {version + 1}")
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+
+
+CATALOG_MIGRATIONS = [
+    [
+        "CREATE TABLE users (id TEXT PRIMARY KEY, display_name TEXT NOT NULL, created_at TEXT NOT NULL)",
+        """CREATE TABLE workspaces (
+            id TEXT PRIMARY KEY,
+            slug TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            created_by TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0,1)),
+            metadata TEXT NOT NULL DEFAULT '{}',
+            database_name TEXT NOT NULL UNIQUE,
+            provisioning_state TEXT NOT NULL CHECK (provisioning_state IN ('CREATING','READY','FAILED')),
+            schema_version INTEGER
+        )""",
+        """CREATE TABLE workspace_members (
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            role TEXT NOT NULL CHECK (role IN ('owner','member','viewer')),
+            PRIMARY KEY (workspace_id, user_id)
+        )""",
+        "CREATE INDEX members_by_user ON workspace_members(user_id, workspace_id)",
+    ],
+    [
+        """CREATE TABLE sessions (
+            token_hash TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            csrf_token TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        )""",
+        "CREATE INDEX sessions_expiry ON sessions(expires_at)",
+        "CREATE TABLE oauth_flows (state_hash TEXT PRIMARY KEY, verifier TEXT NOT NULL, expires_at TEXT NOT NULL)",
+        "CREATE INDEX oauth_expiry ON oauth_flows(expires_at)",
+    ],
+]
+
+WORKSPACE_MIGRATIONS = [
+    [
+        """CREATE TABLE experiments (
+            id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            version INTEGER NOT NULL CHECK (version > 0),
+            payload TEXT NOT NULL CHECK (json_valid(payload))
+        )""",
+        """CREATE TABLE runs (
+            id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            experiment_id TEXT NOT NULL REFERENCES experiments(id),
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            version INTEGER NOT NULL CHECK (version > 0),
+            request_key TEXT UNIQUE,
+            payload TEXT NOT NULL CHECK (json_valid(payload))
+        )""",
+        "CREATE INDEX runs_state_created ON runs(status, created_at)",
+        "CREATE INDEX runs_experiment_created ON runs(experiment_id, created_at)",
+        """CREATE TABLE comments (
+            id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+            created_at TEXT NOT NULL,
+            payload TEXT NOT NULL CHECK (json_valid(payload))
+        )""",
+        "CREATE INDEX comments_run_created ON comments(run_id, created_at)",
+        """CREATE TABLE events (
+            sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+            id TEXT NOT NULL UNIQUE,
+            workspace_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            aggregate_type TEXT NOT NULL,
+            aggregate_id TEXT NOT NULL,
+            actor_id TEXT,
+            created_at TEXT NOT NULL,
+            payload TEXT NOT NULL CHECK (json_valid(payload))
+        )""",
+        "CREATE INDEX events_cursor ON events(workspace_id, sequence)",
+        """CREATE TABLE jobs (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            payload TEXT NOT NULL CHECK (json_valid(payload)),
+            state TEXT NOT NULL CHECK (state IN ('pending','running','done','failed')),
+            attempts INTEGER NOT NULL DEFAULT 0,
+            available_at TEXT NOT NULL,
+            last_error TEXT
+        )""",
+        "CREATE INDEX jobs_claim ON jobs(state, available_at)",
+    ],
+    [
+        "ALTER TABLE jobs ADD COLUMN lease_token TEXT",
+        "ALTER TABLE jobs ADD COLUMN leased_until TEXT",
+        "ALTER TABLE jobs ADD COLUMN dedup_key TEXT",
+        "CREATE UNIQUE INDEX jobs_dedup ON jobs(dedup_key) WHERE dedup_key IS NOT NULL",
+        "CREATE INDEX jobs_lease ON jobs(state, leased_until, available_at)",
+    ],
+]
+
+
+def migrate_catalog(connection, target_version: int = CATALOG_VERSION) -> None:
+    _migrate(connection, CATALOG_MIGRATIONS, target_version)
+
+
+def migrate_workspace(connection, target_version: int = WORKSPACE_VERSION) -> None:
+    _migrate(connection, WORKSPACE_MIGRATIONS, target_version)

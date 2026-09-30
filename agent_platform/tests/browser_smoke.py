@@ -1,11 +1,10 @@
-"""Optional real-browser M1 acceptance check using disposable PostgreSQL databases.
+"""Optional real-browser M1 acceptance check using disposable SQLite files.
 
-Build the frontend first; set AGENT_TEST_DATABASE_URL as for test_postgres.py.
+Build the frontend first. All state is kept in a disposable temporary directory.
 Run: python -m agent_platform.tests.browser_smoke --browser-channel msedge
 Test records represent queued intents only; no notebook/provider is executed.
 """
 import argparse
-from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -13,12 +12,12 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 import httpx
 from playwright.sync_api import expect, sync_playwright
 
-from .test_postgres import platform as database_fixture
 from agent_platform.apps.mcp import server as mcp_client
 
 
@@ -26,21 +25,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--browser-channel", default=None)
     options = parser.parse_args()
-    if not os.environ.get("AGENT_TEST_DATABASE_URL"):
-        raise SystemExit("Set a dedicated local AGENT_TEST_DATABASE_URL before running the browser check")
     if not Path("agent_platform/frontend/dist/index.html").is_file():
         raise SystemExit("Build agent_platform/frontend before running the browser check")
     artifacts = Path(".runtime/browser-smoke")
     artifacts.mkdir(parents=True, exist_ok=True)
-    fixture = database_fixture.__wrapped__()
-    platform = next(fixture)
+    temporary = tempfile.TemporaryDirectory(prefix="agent-platform-browser-")
     process = None
     with socket.socket() as bound:
         bound.bind(("127.0.0.1", 0))
         port = bound.getsockname()[1]
     origin = f"http://127.0.0.1:{port}"
-    platform.settings = replace(platform.settings, public_url=origin)
-    env = {**os.environ, "AGENT_CATALOG_URL": platform.settings.catalog_url,
+    env = {**os.environ, "AGENT_CATALOG_PATH": str(Path(temporary.name) / "catalog.sqlite3"),
            "AGENT_AUTH_MODE": "local", "AGENT_LOCAL_USER": "local-user", "AGENT_PUBLIC_URL": origin}
     with (artifacts / "api.log").open("w", encoding="utf-8") as log:
         def start():
@@ -138,7 +133,7 @@ def main():
         finally:
             if process and process.poll() is None:
                 stop(process)
-            fixture.close()
+            temporary.cleanup()
 
 
 if __name__ == "__main__":

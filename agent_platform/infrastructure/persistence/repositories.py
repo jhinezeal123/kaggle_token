@@ -1,63 +1,83 @@
-from sqlalchemy import select, update
-from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.exc import IntegrityError
+"""Concrete sqlite3 repositories behind the application Protocols."""
+
+from datetime import datetime
+import json
+import sqlite3
 
 from agent_platform.domain.entities import Comment, Experiment, Run
 from agent_platform.domain.enums import RunStatus
 from agent_platform.domain.events import DomainEvent
 from agent_platform.ports.errors import ConflictError, PermissionDeniedError
-from . import schema
 from .serialization import decode, encode
 
 
+def _json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
 class _VersionedRepository:
-    """Shared SQL mechanics, not a public generic repository contract."""
+    """Shared local mechanics for the two records with optimistic versions."""
+
     def __init__(self, session, table, cls):
         self.session, self.table, self.cls = session, table, cls
 
     def get(self, key):
-        with self.session.connection() as conn:
-            payload = conn.execute(select(self.table.c.payload).where(
-                self.table.c.id == key, self.table.c.workspace_id == self.session.workspace_id,
-            )).scalar_one_or_none()
-        return decode(self.cls, payload) if payload is not None else None
+        with self.session.connection() as connection:
+            row = connection.execute(
+                f"SELECT payload FROM {self.table} WHERE id=? AND workspace_id=?",
+                (key, self.session.workspace_id),
+            ).fetchone()
+        return decode(self.cls, row["payload"]) if row else None
 
     def save(self, value):
         if value.workspace_id != self.session.workspace_id:
             raise PermissionDeniedError("Cross-workspace write rejected")
-        version = value.version + 1
-        payload = {**encode(value), "version": version}
-        values = dict(status=value.status.value, version=version, payload=payload)
-        if isinstance(value, Run):
-            values.update(experiment_id=value.experiment_id, request_key=value.request_key)
+        next_version = value.version + 1
+        payload = {**encode(value), "version": next_version}
         try:
-            with self.session.transaction(), self.session.connection() as conn:
+            with self.session.transaction(), self.session.connection() as connection:
                 if value.version == 0:
-                    conn.execute(insert(self.table).values(
-                        id=value.id, workspace_id=value.workspace_id, created_at=value.created_at, **values,
-                    ))
+                    extra_columns, extra_values = "", ()
+                    if isinstance(value, Run):
+                        extra_columns = ",experiment_id,request_key"
+                        extra_values = (value.experiment_id, value.request_key)
+                    parameters = (value.id, value.workspace_id, value.status.value, value.created_at.isoformat(),
+                                  next_version, _json(payload), *extra_values)
+                    placeholders = ",".join("?" for _ in parameters)
+                    connection.execute(
+                        f"INSERT INTO {self.table} (id,workspace_id,status,created_at,version,payload{extra_columns}) "
+                        f"VALUES ({placeholders})", parameters,
+                    )
                 else:
-                    result = conn.execute(update(self.table).where(
-                        self.table.c.id == value.id, self.table.c.workspace_id == value.workspace_id,
-                        self.table.c.version == value.version,
-                    ).values(**values))
-                    if result.rowcount != 1:
+                    identity_sql, identity_values = "", ()
+                    if isinstance(value, Run):
+                        identity_sql = " AND experiment_id=? AND request_key IS ?"
+                        identity_values = (value.experiment_id, value.request_key)
+                    cursor = connection.execute(
+                        f"""UPDATE {self.table} SET status=?,version=?,payload=?
+                            WHERE id=? AND workspace_id=? AND version=?{identity_sql}""",
+                        (value.status.value, next_version, _json(payload), value.id,
+                         value.workspace_id, value.version, *identity_values),
+                    )
+                    if cursor.rowcount != 1:
                         raise ConflictError("Record changed concurrently; reload before retrying")
-        except IntegrityError as exc:
+        except sqlite3.IntegrityError as exc:
             raise ConflictError("Record identity, request key or experiment reference conflicts") from exc
-        value.version = version
+        value.version = next_version
         return value
 
 
 class ExperimentRepository(_VersionedRepository):
     def __init__(self, session):
-        super().__init__(session, schema.experiments, Experiment)
+        super().__init__(session, "experiments", Experiment)
 
     def save(self, value):
         current = self.get(value.id)
         if current and current.frozen:
-            immutable = ("name", "objective", "change_summary", "code_ref", "notebook_path", "dataset_version",
-                         "validation_scope", "config", "target_metrics", "tags", "base_experiment_id", "idea_id")
+            immutable = (
+                "name", "objective", "change_summary", "code_ref", "notebook_path", "dataset_version",
+                "validation_scope", "config", "target_metrics", "tags", "base_experiment_id", "idea_id",
+            )
             if not value.frozen or any(getattr(current, key) != getattr(value, key) for key in immutable):
                 raise ConflictError("Launched experiment specification is immutable; create a new variant")
         return super().save(value)
@@ -65,33 +85,39 @@ class ExperimentRepository(_VersionedRepository):
     def list(self, workspace_id, *, limit=100):
         if workspace_id != self.session.workspace_id:
             return []
-        with self.session.connection() as conn:
-            return [decode(Experiment, row) for row in conn.execute(select(schema.experiments.c.payload).where(
-                schema.experiments.c.workspace_id == workspace_id
-            ).order_by(schema.experiments.c.created_at.desc()).limit(limit)).scalars()]
+        with self.session.connection() as connection:
+            rows = connection.execute(
+                "SELECT payload FROM experiments WHERE workspace_id=? ORDER BY created_at DESC LIMIT ?",
+                (workspace_id, limit),
+            ).fetchall()
+        return [decode(Experiment, row["payload"]) for row in rows]
 
 
 class RunRepository(_VersionedRepository):
     def __init__(self, session):
-        super().__init__(session, schema.runs, Run)
+        super().__init__(session, "runs", Run)
 
     def find_by_request_key(self, request_key):
-        with self.session.connection() as conn:
-            row = conn.execute(select(schema.runs.c.payload).where(
-                schema.runs.c.request_key == request_key, schema.runs.c.workspace_id == self.session.workspace_id,
-            )).scalar_one_or_none()
-        return decode(Run, row) if row is not None else None
+        with self.session.connection() as connection:
+            row = connection.execute(
+                "SELECT payload FROM runs WHERE request_key=? AND workspace_id=?",
+                (request_key, self.session.workspace_id),
+            ).fetchone()
+        return decode(Run, row["payload"]) if row else None
 
     def list(self, *, workspace_id=None, status: RunStatus | None = None, limit=100):
         if workspace_id and workspace_id != self.session.workspace_id:
             return []
-        statement = select(schema.runs.c.payload).where(schema.runs.c.workspace_id == self.session.workspace_id)
+        sql = "SELECT payload FROM runs WHERE workspace_id=?"
+        values: tuple = (self.session.workspace_id,)
         if status is not None:
-            statement = statement.where(schema.runs.c.status == status.value)
-        with self.session.connection() as conn:
-            return [decode(Run, row) for row in conn.execute(
-                statement.order_by(schema.runs.c.created_at.desc()).limit(limit)
-            ).scalars()]
+            sql += " AND status=?"
+            values += (status.value,)
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        values += (limit,)
+        with self.session.connection() as connection:
+            rows = connection.execute(sql, values).fetchall()
+        return [decode(Run, row["payload"]) for row in rows]
 
 
 class CommentRepository:
@@ -101,18 +127,23 @@ class CommentRepository:
     def save(self, value):
         if value.workspace_id != self.session.workspace_id:
             raise PermissionDeniedError("Cross-workspace comment rejected")
-        with self.session.transaction(), self.session.connection() as conn:
-            conn.execute(insert(schema.comments).values(
-                id=value.id, workspace_id=value.workspace_id, run_id=value.run_id,
-                created_at=value.created_at, payload=encode(value),
-            ))
+        try:
+            with self.session.transaction(), self.session.connection() as connection:
+                connection.execute(
+                    "INSERT INTO comments(id,workspace_id,run_id,created_at,payload) VALUES(?,?,?,?,?)",
+                    (value.id, value.workspace_id, value.run_id, value.created_at.isoformat(), _json(encode(value))),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise ConflictError("Comment identity or run reference conflicts") from exc
         return value
 
     def list_for_run(self, run_id):
-        with self.session.connection() as conn:
-            return [decode(Comment, row) for row in conn.execute(select(schema.comments.c.payload).where(
-                schema.comments.c.run_id == run_id, schema.comments.c.workspace_id == self.session.workspace_id,
-            ).order_by(schema.comments.c.created_at)).scalars()]
+        with self.session.connection() as connection:
+            rows = connection.execute(
+                "SELECT payload FROM comments WHERE run_id=? AND workspace_id=? ORDER BY created_at,id",
+                (run_id, self.session.workspace_id),
+            ).fetchall()
+        return [decode(Comment, row["payload"]) for row in rows]
 
 
 class EventStore:
@@ -122,18 +153,35 @@ class EventStore:
     def publish(self, event):
         if event.workspace_id != self.session.workspace_id:
             raise PermissionDeniedError("Cross-workspace event rejected")
-        with self.session.transaction(), self.session.connection() as conn:
-            event.sequence = conn.execute(insert(schema.events).values(
-                id=event.id, workspace_id=event.workspace_id, event_type=event.event_type,
-                aggregate_type=event.aggregate_type, aggregate_id=event.aggregate_id,
-                actor_id=event.actor_id, created_at=event.created_at, payload=event.payload,
-            ).returning(schema.events.c.sequence)).scalar_one()
+        try:
+            with self.session.transaction(), self.session.connection() as connection:
+                cursor = connection.execute(
+                    """INSERT INTO events
+                       (id,workspace_id,event_type,aggregate_type,aggregate_id,actor_id,created_at,payload)
+                       VALUES(?,?,?,?,?,?,?,?)""",
+                    (event.id, event.workspace_id, event.event_type, event.aggregate_type, event.aggregate_id,
+                     event.actor_id, event.created_at.isoformat(), _json(event.payload)),
+                )
+                event.sequence = cursor.lastrowid
+        except sqlite3.IntegrityError as exc:
+            raise ConflictError("Event identity conflicts") from exc
         return event
 
     def list(self, workspace_id, *, after_sequence=0, limit=200):
         if workspace_id != self.session.workspace_id:
             return []
-        with self.session.connection() as conn:
-            return [DomainEvent(**dict(row)) for row in conn.execute(select(schema.events).where(
-                schema.events.c.workspace_id == workspace_id, schema.events.c.sequence > after_sequence,
-            ).order_by(schema.events.c.sequence).limit(limit)).mappings()]
+        with self.session.connection() as connection:
+            rows = connection.execute(
+                """SELECT sequence,id,workspace_id,event_type,aggregate_type,aggregate_id,actor_id,created_at,payload
+                   FROM events WHERE workspace_id=? AND sequence>? ORDER BY sequence LIMIT ?""",
+                (workspace_id, after_sequence, limit),
+            ).fetchall()
+        result = []
+        for row in rows:
+            result.append(DomainEvent(
+                sequence=row["sequence"], id=row["id"], workspace_id=row["workspace_id"],
+                event_type=row["event_type"], aggregate_type=row["aggregate_type"],
+                aggregate_id=row["aggregate_id"], actor_id=row["actor_id"],
+                created_at=datetime.fromisoformat(row["created_at"]), payload=json.loads(row["payload"]),
+            ))
+        return result

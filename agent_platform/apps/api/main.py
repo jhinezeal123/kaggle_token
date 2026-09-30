@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 import json
 import logging
 from pathlib import Path
+import sqlite3
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
@@ -13,7 +14,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy.exc import SQLAlchemyError
 
 from agent_platform.apps.bootstrap import Platform
 from agent_platform.apps.settings import Settings
@@ -34,12 +34,14 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     async def lifespan(app):
         owns_platform = platform is None
         current = platform or Platform(settings or Settings.from_env())
-        current.initialize()
-        app.state.platform = current
-        app.state.github_identity = github_identity or GitHubIdentity(current.settings)
-        yield
-        if owns_platform:
-            current.close()
+        try:
+            current.initialize()
+            app.state.platform = current
+            app.state.github_identity = github_identity or GitHubIdentity(current.settings)
+            yield
+        finally:
+            if owns_platform:
+                current.close()
 
     app = FastAPI(title="AI Experiment Workspace", version="0.2.0", lifespan=lifespan)
     if platform is not None:
@@ -47,9 +49,7 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     else:
         current_settings = settings
         if current_settings is None:
-            from agent_platform.apps.settings import environment
-            if environment().get("AGENT_CATALOG_URL"):
-                current_settings = Settings.from_env()
+            current_settings = Settings.from_env()
     public_host = urlsplit(current_settings.public_url).hostname if current_settings else None
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=[
         "127.0.0.1", "localhost", "::1", *([public_host] if public_host else []),
@@ -85,11 +85,12 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     async def validation_error(_, exc):
         return JSONResponse(status_code=400, content={"error": str(exc), "category": "VALIDATION"})
 
-    @app.exception_handler(SQLAlchemyError)
+    @app.exception_handler(sqlite3.Error)
     async def database_error(_, exc):
         logger.error("Database operation failed", exc_info=exc)
         return JSONResponse(status_code=503, content={
-            "error": "Database unavailable; retry after checking service health", "category": "DATABASE_UNAVAILABLE",
+            "error": "Local database is busy or unavailable; retry after checking coordinator health",
+            "category": "DATABASE_UNAVAILABLE",
         })
 
     @app.get("/")
@@ -101,12 +102,11 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     @app.get("/health")
     def health(request: Request):
         current = request.app.state.platform
-        from sqlalchemy import text
-        with current.catalog.engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
-        return {"status": "ok", "persistence": "postgresql", "auth_mode": current.settings.auth_mode,
-                "worker_in_api": False, "execution_enabled": False,
-                "next_checkpoint": "M2 local execution", "team_login_needs_live_validation": True}
+        current.catalog.ping()
+        return {"status": "ok", "persistence": "sqlite3", "auth_mode": current.settings.auth_mode,
+                "coordinator_lock": "held", "scheduler_running": current.scheduler.running,
+                "execution_enabled": False, "next_checkpoint": "M2 local execution",
+                "team_access_needs_live_validation": True}
 
     @app.get("/v1/me")
     def me(request: Request, who: Actor = Depends(actor)):

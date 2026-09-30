@@ -12,7 +12,7 @@ xin lại quyền code/push. Phần implementation có thể review và kiểm t
 - Allowlist GitHub login để vào deployment; grant owner/member/viewer riêng ở từng workspace.
 - GUI có link đăng nhập khi API trả 401 và dùng cookie/CSRF để gọi API.
 - API phục vụ frontend build cùng origin, phù hợp callback trở về GUI.
-- Test đã kiểm tra OAuth qua HTTP transport fixture, session expiry, CSRF và RBAC trên PostgreSQL thật.
+- Tests verify OAuth through an HTTP transport fixture, session expiry, CSRF and RBAC with temporary SQLite files.
 
 Các test này chưa xác minh OAuth App hoặc phiên đăng nhập trên GitHub thật.
 
@@ -38,7 +38,7 @@ AGENT_GITHUB_CLIENT_SECRET=<OAuth App client secret>
 AGENT_GITHUB_ALLOWED_LOGINS=<owner-login,member-login>
 ```
 
-Giữ `AGENT_CATALOG_URL` trỏ tới catalog của deployment. Chuyển local mode sang team mode
+Giữ `AGENT_CATALOG_PATH` trỏ tới catalog file của deployment. Chuyển local mode sang team mode
 không đổi danh tính `local-user` thành owner GitHub: workspace thử local vẫn thuộc local-user.
 Tạo workspace team bằng tài khoản GitHub sau khi đăng nhập; migration quyền lịch sử phải có
 thao tác chuyển quyền riêng, không tự chiếm dữ liệu của local user.

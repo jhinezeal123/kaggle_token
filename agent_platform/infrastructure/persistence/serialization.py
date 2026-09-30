@@ -17,7 +17,7 @@ def encode(value):
 
 
 def decode(cls, payload):
-    data = dict(payload)
+    data = json.loads(payload) if isinstance(payload, (str, bytes, bytearray)) else dict(payload)
     for key in ("created_at", "updated_at", "started_at", "finished_at"):
         if data.get(key):
             data[key] = datetime.fromisoformat(data[key])

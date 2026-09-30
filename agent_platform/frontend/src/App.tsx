@@ -1,6 +1,8 @@
 import {FormEvent, useEffect, useMemo, useRef, useState} from "react";
 import {API, ApiError, eventStream, Experiment, request, Run, setCSRF, Workspace, workspacePath} from "./api";
 
+const ACTIVE_RUN_STATUSES = ["QUEUED", "STARTING", "SUBMISSION_UNCERTAIN", "RUNNING", "CANCEL_REQUESTED"];
+
 function eta(seconds?: number | null) {
   if (seconds == null) return "ETA —";
   const m = Math.ceil(seconds / 60);
@@ -10,7 +12,7 @@ function eta(seconds?: number | null) {
 function RunCard({run, experiment, refresh}: {run: Run; experiment?: Experiment; refresh: () => void}) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const active = ["QUEUED", "STARTING", "RUNNING", "CANCEL_REQUESTED"].includes(run.status);
+  const active = ACTIVE_RUN_STATUSES.includes(run.status);
   async function cancel() {
     setBusy(true); setError("");
     try {
@@ -41,8 +43,11 @@ function RunCard({run, experiment, refresh}: {run: Run; experiment?: Experiment;
     </div>
     {run.notes && <div className="note">{run.notes}</div>}
     {run.error_message && <div className="error-inline">{run.error_message}</div>}
+    {run.status === "SUBMISSION_UNCERTAIN" && <div className="warning-inline" role="status">
+      Check this exact provider submission before retrying or requesting cancellation.
+    </div>}
     {error && <div className="error-inline" role="alert">{error}</div>}
-    {active && <button className="secondary danger" disabled={busy || run.status === "CANCEL_REQUESTED"} onClick={cancel}>{busy ? "Requesting…" : run.status === "CANCEL_REQUESTED" ? "Awaiting confirmation" : "Cancel"}</button>}
+    {active && run.status !== "SUBMISSION_UNCERTAIN" && <button className="secondary danger" disabled={busy || run.status === "CANCEL_REQUESTED"} onClick={cancel}>{busy ? "Requesting…" : run.status === "CANCEL_REQUESTED" ? "Awaiting confirmation" : "Cancel"}</button>}
   </article>;
 }
 
@@ -123,7 +128,7 @@ export default function App() {
     return () => {stream.close(); clearTimeout(timer); clearInterval(fallback);};
   }, [workspaceId]);
 
-  const active = runs.filter(r => ["QUEUED", "STARTING", "RUNNING", "CANCEL_REQUESTED"].includes(r.status));
+  const active = runs.filter(r => ACTIVE_RUN_STATUSES.includes(r.status));
   const history = runs.filter(r => !active.includes(r));
 
   return <div className="shell">
@@ -164,7 +169,7 @@ export default function App() {
 
       {!workspaces.length && !refreshing && !signInRequired && !error && <section className="empty">
         <h2>No workspace yet</h2>
-        <p>Create a workspace above. Its history is stored in a separate PostgreSQL database.</p>
+        <p>Create a workspace above. Its history is stored in a separate local SQLite file.</p>
       </section>}
 
       {page === "experiments" ? <section><h2>Experiments</h2><div className="cards">{experiments.map(exp => <article className="run-card" key={exp.id}><h3>{exp.name}</h3><p>{exp.change_summary}</p><p className="meta">{exp.validation_scope} · {exp.dataset_version || "dataset unspecified"} · {exp.status}</p></article>)}</div>{!experiments.length && <div className="empty-line">No experiments in this workspace.</div>}</section> : <><section>

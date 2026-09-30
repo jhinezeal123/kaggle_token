@@ -1,35 +1,24 @@
-# AI Experiment Workspace — M1 foundation
+# AI Experiment Workspace — M1 SQLite foundation
 
-Mục tiêu chung: [kiến trúc đã chấp nhận](docs/ARCHITECTURE_PROPOSAL.md),
-[checklist cho agent](docs/IMPLEMENTATION_PLAN.md) và [tracking issue #2](https://github.com/jhinezeal123/kaggle_token/issues/2).
-Tiến độ hiện tại là **M1 chưa hoàn tất**; checkpoint G2 cần kiểm chứng đăng nhập GitHub thật.
+M1 implements durable local SQLite storage and the single-app coordinator lifecycle. The accepted target is in [ARCHITECTURE_PROPOSAL.md](docs/ARCHITECTURE_PROPOSAL.md); exact checkpoints and evidence are in [IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md). Local notebook execution, CLI and provider submission remain later work.
 
-## Chức năng đã kiểm chứng
+## Current behavior
 
-- PostgreSQL catalog và database vật lý riêng cho mỗi workspace; migration Alembic.
-- Lịch sử experiment/run/comment/event giữ được khi restart API.
-- Enqueue run/job/event trong một transaction; idempotency và optimistic concurrency.
-- Queue có lease, fencing token, backoff và lưu job thất bại; chưa có worker chạy notebook.
-- API phân quyền owner/member/viewer và suy ra actor từ phiên đăng nhập.
-- Local mode chỉ cho client loopback; GitHub OAuth có PKCE, state một lần, session cookie và CSRF.
-- GUI tạo/chọn workspace, xem experiment/run, hiển thị pending/error và nhận cập nhật SSE.
-- MCP mỏng với năm tool đọc workspace/experiment/run và yêu cầu cancel.
+- SQLite catalog plus one generated database file per workspace; app-managed `PRAGMA user_version` migrations.
+- Run, job and event intent commits atomically, with idempotency and optimistic concurrency.
+- One OS-held coordinator lock and one scheduler lifecycle per running app. Interrupted/ambiguous submissions remain visible and are never blindly retried.
+- API serves the built GUI from the same origin. Launch stores a `QUEUED` intent; no provider or notebook is executed.
+- Local identity is restricted to loopback. Optional team OAuth remains available but still needs live deployment validation.
+- Existing Kaggle entrypoints remain in the repository; production execution is disabled pending M2/M3.
 
-**Chưa bật execution:** API launch nhận và lưu intent `QUEUED`; không gọi provider.
-Cancel lưu `CANCEL_REQUESTED` và chờ worker xác minh ở M2.
-Agent ngôn ngữ tự nhiên trả lỗi cấu hình rõ ràng; Kaggle parity, W&B/Notion và SSH/Vast còn trong roadmap.
-Các executor/provider/SDK của draft cũ chưa được nối vào production runtime.
+## Run locally on Windows
 
-## Chạy local trên Windows
-
-Cần Python 3.12+, Docker Desktop đang chạy và Node 20.19+ hoặc 22.12+.
-Từ thư mục root của repository:
+Requires Python 3.12+ and Node 20.19+ or 22.12+. SQLite ships with Python; no database service is needed. From the repository root:
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-platform.txt
 .\.venv\Scripts\python.exe -m agent_platform.apps.setup_local
-docker compose --project-name ai-experiment-workspace --env-file .env.platform -f compose.platform.yml up -d --wait
 Push-Location agent_platform/frontend
 npm.cmd ci --include=optional
 npm.cmd run build
@@ -37,20 +26,13 @@ Pop-Location
 .\.venv\Scripts\python.exe -m agent_platform.apps.api
 ```
 
-Mở http://127.0.0.1:8780 để dùng GUI; API docs ở /docs, health ở /health.
-API phục vụ build GUI cùng origin. Sau khi build lần đầu hãy restart API để mount assets.
-Trong phát triển UI, chạy `npm.cmd run dev` tại frontend; Vite bind 127.0.0.1:5173.
+Open http://127.0.0.1:8780. The app stores its catalog and workspace files under `.runtime/platform`; back these up together to retain history. `.env.platform` contains local settings, not credentials, and is ignored by Git. Team mode must not use the loopback local identity behind a shared reverse proxy.
 
-Setup tạo password ngẫu nhiên trong `.env.platform`, không ghi đè file đã tồn tại.
-File này và PostgreSQL volume cần được giữ khi restart. Không commit secrets hoặc dùng
-`docker compose down -v` để restart; thao tác đó xóa lịch sử.
-Local mode dùng danh tính `local-user`; không đưa mode này sau reverse proxy dùng chung cho team.
+For frontend development, run `npm.cmd run dev` in `agent_platform/frontend`; Vite binds to loopback port 5173.
 
-## API và MCP
+## API and MCP
 
-Mọi route experiment/run/comment/event thuộc
-`/v1/workspaces/{workspace_id}/...`. Client không gửi actor_id để chọn danh tính.
-Launch nhận header `Idempotency-Key`; dùng cùng key khi kiểm tra/retry cùng một intent.
+Workspace routes use `/v1/workspaces/{workspace_id}/...`. The API derives the actor from the local connection or authenticated session. Launch accepts `Idempotency-Key`; reuse the same key only for the same launch intent.
 
 ```powershell
 $body = @{name="Competition A"; slug="competition-a"} | ConvertTo-Json
@@ -58,34 +40,26 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8780/v1/workspaces -Content
 .\.venv\Scripts\python.exe -m agent_platform.apps.mcp.server
 ```
 
-MCP mặc định gọi API local trên cổng 8780. Đăng nhập team của MCP chưa có flow riêng;
-server hiện nhận session/CSRF từ environment nếu client đã có phiên hợp lệ.
-Không chia sẻ cookie team hoặc ghi chúng vào configuration được commit.
+MCP calls the local API on port 8780 by default. Team login for MCP has no separate flow; a client must provide a valid session and CSRF token. Do not share session cookies or commit them.
 
-## Kiểm thử
+## Validation
 
-Bộ PostgreSQL tạo catalog test UUID và workspace DB riêng, rồi chỉ xóa các DB của fixture.
-Không dùng endpoint chứa dữ liệu cá nhân/production.
+Platform tests use real temporary SQLite files and never open a user's database:
 
 ```powershell
-$env:AGENT_TEST_DATABASE_URL = (.\.venv\Scripts\python.exe -c "from agent_platform.apps.settings import Settings; from sqlalchemy.engine import make_url; print(make_url(Settings.from_env().catalog_url).set(database='ailab_test_acceptance').render_as_string(hide_password=False))")
 .\.venv\Scripts\python.exe -m pytest -q agent_platform/tests
 .\.venv\Scripts\python.exe -m compileall -q agent_platform
 ```
 
-Browser acceptance (optional dependency) kiểm tra với PostgreSQL thật và API process riêng:
+Optional browser acceptance starts a separate API process backed by a disposable SQLite directory:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install "playwright>=1.51,<2"
 .\.venv\Scripts\python.exe -m agent_platform.tests.browser_smoke --browser-channel msedge
 ```
 
-Máy không có Edge: `python -m playwright install chromium`, rồi bỏ `--browser-channel`.
-Screenshot/log test nằm trong `.runtime/browser-smoke` và được ignore.
-Fixture chỉ lưu intent chạy; không thực hiện training hoặc dùng account Kaggle.
+If Edge is unavailable, install Playwright Chromium and omit `--browser-channel`. Logs and screenshots are written under `.runtime/browser-smoke`.
 
-## Tiếp tục triển khai
+## Next checkpoints
 
-[G2 — hướng dẫn đăng nhập team](docs/TEAM_LOGIN_SETUP.md) ghi thao tác owner cần làm,
-cấu hình cụ thể và checklist kiểm chứng thật. Sau đó tiếp tục M1 còn mở và M2 theo
-[IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md). Các entrypoint Kaggle ở root còn dùng được trong thời gian migration.
+[TEAM_LOGIN_SETUP.md](docs/TEAM_LOGIN_SETUP.md) records live team-access setup. M2 adds local execution and CLI; later checkpoints add provider integrations. No external training or provider success is simulated by this M1 app.

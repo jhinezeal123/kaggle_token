@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import deque
 from copy import deepcopy
 from threading import Lock
+from uuid import uuid4
 
 from agent_platform.domain.enums import RunStatus
 from agent_platform.domain.events import DomainEvent
@@ -123,16 +124,35 @@ class InMemoryJobQueue:
                 return None
             job = self._pending.popleft()
             job.attempts += 1
-            self._inflight[job.id] = job
-            return job
+            job.lease_token = uuid4().hex
+            self._inflight[job.id] = deepcopy(job)
+            return deepcopy(job)
 
     def ack(self, job: Job) -> None:
         with self._lock:
-            self._inflight.pop(job.id, None)
+            active = self._inflight.get(job.id)
+            if active is None or active.lease_token != job.lease_token:
+                raise ConflictError("Job lease expired or was reclaimed by another worker")
+            self._inflight.pop(job.id)
 
     def fail(self, job: Job, error: str, *, retry: bool = True) -> None:
         with self._lock:
-            self._inflight.pop(job.id, None)
-            job.last_error = error
-            if retry:
-                self._pending.append(job)
+            active = self._inflight.get(job.id)
+            if active is None or active.lease_token != job.lease_token:
+                raise ConflictError("Job lease expired or was reclaimed by another worker")
+            active.last_error = error
+            self._inflight.pop(job.id)
+            if retry and job.kind != "run.submit":
+                active.lease_token = None
+                self._pending.append(active)
+
+    def quarantine_submission(self, run_id: str, reason: str) -> None:
+        with self._lock:
+            self._pending = deque(
+                job for job in self._pending
+                if not (job.kind == "run.submit" and job.payload.get("run_id") == run_id)
+            )
+            for job_id, job in list(self._inflight.items()):
+                if job.kind == "run.submit" and job.payload.get("run_id") == run_id:
+                    job.last_error = reason
+                    self._inflight.pop(job_id, None)

@@ -5,7 +5,7 @@ from pathlib import Path
 
 def test_core_dependency_direction():
     root = Path(__file__).parents[1]
-    forbidden = {"fastapi", "httpx", "sqlalchemy", "psycopg", "kaggle", "kaggle_pool", "wandb"}
+    forbidden = {"fastapi", "httpx", "sqlite3", "sqlalchemy", "psycopg", "kaggle", "kaggle_pool", "wandb"}
     for directory in ("domain", "ports", "application"):
         for path in (root / directory).glob("*.py"):
             for node in ast.walk(ast.parse(path.read_text(encoding="utf-8-sig"))):

@@ -47,6 +47,7 @@ section { margin-top: 28px; }
 .run-head h3 { font-size: 15px; margin: 4px 0 0; }
 .status { font-size: 10px; font-weight: 800; padding: 5px 7px; height: fit-content; border-radius: 999px; background: #252e3f; color: #afbdd3; }
 .status-running { color: #7cf2a2; background: #143221; }
+.status-submission_uncertain { color: #ffd27a; background: #382b13; }
 .status-failed { color: #ff93a4; background: #351822; }
 .status-succeeded { color: #8eb6ff; background: #162640; }
 .idea { color: #a9b4c6; min-height: 38px; font-size: 13px; line-height: 1.45; }
@@ -56,6 +57,7 @@ section { margin-top: 28px; }
 .meta { display: grid; gap: 4px; color: #74839b; font-size: 11px; }
 .note { margin-top: 10px; padding: 9px; border-radius: 7px; background: #171e2a; color: #aab6c9; font-size: 12px; white-space: pre-wrap; }
 .error-inline { margin-top: 8px; color: #ff93a4; font-size: 12px; }
+.warning-inline { margin-top: 8px; color: #ffd27a; font-size: 12px; line-height: 1.4; }
 .run-card > button { margin-top: 12px; }
 .empty, .empty-line { border: 1px dashed #29344a; color: #7d8ba2; border-radius: 10px; padding: 22px; }
 .compact .run-card { opacity: .92; }

@@ -1,4 +1,7 @@
-# Architecture
+# Historical architecture draft
+
+This document describes the earlier provider/PostgreSQL draft and is retained as history.
+The accepted current target is [ARCHITECTURE_PROPOSAL.md](ARCHITECTURE_PROPOSAL.md).
 
 ## Decision: modular monolith first
 

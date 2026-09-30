@@ -69,3 +69,32 @@ def test_memory_queue_preserves_the_deduplication_contract():
     queue.ack(queue.dequeue())
     assert queue.dequeue() is None
     assert queue.enqueue("run.submit", {"run_id": "one"}, dedup_key="one").id == first.id
+
+
+def test_memory_queue_contract_quarantines_uncertain_submission():
+    _, workspaces, experiments, runs, _, jobs = build_services()
+    ws = workspaces.create(name="Comp", slug="comp", actor_id="alice")
+    exp = experiments.create(workspace_id=ws.id, name="e", objective="score", actor_id="alice")
+    experiments.attach_code(exp.id, code_ref="abc", notebook_path="fixture.ipynb", actor_id="alice")
+    run = runs.launch(exp.id, provider="local", actor_id="alice")
+    assert jobs.dequeue().payload["run_id"] == run.id
+    runs.mark_submission_uncertain(run.id, reason="possible external launch")
+    assert jobs.dequeue() is None
+
+
+def test_memory_queue_stale_claim_cannot_revive_quarantined_submit():
+    queue = InMemoryJobQueue()
+    queue.enqueue("run.submit", {"run_id": "run-1"})
+    stale_claim = queue.dequeue()
+    queue.quarantine_submission("run-1", "submission may have reached provider")
+    with pytest.raises(ConflictError, match="lease"):
+        queue.fail(stale_claim, "late worker exception", retry=True)
+    assert queue.dequeue() is None
+
+
+def test_memory_queue_generic_submit_failure_is_not_retried():
+    queue = InMemoryJobQueue()
+    queue.enqueue("run.submit", {"run_id": "run-2"})
+    claim = queue.dequeue()
+    queue.fail(claim, "ambiguous external response", retry=True)
+    assert queue.dequeue() is None

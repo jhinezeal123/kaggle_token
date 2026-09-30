@@ -15,16 +15,18 @@ def environment(path: str = ".env.platform") -> dict[str, str]:
 
 @dataclass(frozen=True)
 class Settings:
-    catalog_url: str = field(repr=False)
+    catalog_path: Path = field(default=Path(".runtime/platform/catalog.sqlite3"), repr=False)
+    busy_timeout_ms: int = 5000
     auth_mode: str = "local"
     local_user: str = "local-user"
-    max_workspace_pools: int = 8
     github_client_id: str = ""
     github_client_secret: str = field(default="", repr=False)
     github_allowed_logins: tuple[str, ...] = ()
     public_url: str = "http://127.0.0.1:8780"
 
     def __post_init__(self):
+        if self.busy_timeout_ms < 100 or self.busy_timeout_ms > 30000:
+            raise ValueError("AGENT_SQLITE_BUSY_TIMEOUT_MS must be between 100 and 30000")
         if self.auth_mode not in {"local", "github"}:
             raise ValueError("AGENT_AUTH_MODE must be local or github")
         if self.auth_mode == "github" and (
@@ -36,11 +38,10 @@ class Settings:
     @classmethod
     def from_env(cls):
         env = environment()
-        url = env.get("AGENT_CATALOG_URL", "")
-        if not url:
-            raise ValueError("Set AGENT_CATALOG_URL or run python -m agent_platform.apps.setup_local")
         return cls(
-            catalog_url=url, auth_mode=env.get("AGENT_AUTH_MODE", "local"),
+            catalog_path=Path(env.get("AGENT_CATALOG_PATH", ".runtime/platform/catalog.sqlite3")),
+            busy_timeout_ms=int(env.get("AGENT_SQLITE_BUSY_TIMEOUT_MS", "5000")),
+            auth_mode=env.get("AGENT_AUTH_MODE", "local"),
             local_user=env.get("AGENT_LOCAL_USER", "local-user"),
             github_client_id=env.get("AGENT_GITHUB_CLIENT_ID", ""),
             github_client_secret=env.get("AGENT_GITHUB_CLIENT_SECRET", ""),

@@ -1,1 +1,1 @@
-"""Durable PostgreSQL adapters, composed at the application boundary."""
+"""Durable SQLite adapters, composed at the application boundary."""

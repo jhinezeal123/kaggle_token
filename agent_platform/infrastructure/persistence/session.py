@@ -1,60 +1,73 @@
+"""Short-lived stdlib SQLite connections with explicit durable write settings."""
+
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-
-from alembic import command
-from alembic.config import Config
-from sqlalchemy import create_engine, text
+import sqlite3
 
 
-def engine_for(url):
-    return create_engine(
-        url, pool_pre_ping=True, pool_size=2, max_overflow=2, pool_timeout=10,
-        connect_args={"connect_timeout": 5, "options": "-c statement_timeout=10000 -c lock_timeout=5000"},
-        hide_parameters=True,
+def connect(path: str | Path, *, busy_timeout_ms: int = 5000) -> sqlite3.Connection:
+    database = Path(path)
+    database.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(
+        database, timeout=busy_timeout_ms / 1000, isolation_level=None,
     )
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("PRAGMA synchronous = FULL")
+    connection.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
+    return connection
 
 
-def migrate(engine, kind: str) -> None:
-    """Migrate under a DB-scoped session lock; API/worker startup can race safely."""
-    config = Config()
-    config.set_main_option("script_location", str(Path(__file__).parent / "migrations" / kind))
-    with engine.connect() as connection:
-        connection.execute(text("SELECT pg_advisory_lock(416173)"))
+@contextmanager
+def transaction(connection: sqlite3.Connection):
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        yield connection
         connection.commit()
-        try:
-            config.attributes["connection"] = connection
-            command.upgrade(config, "head")
-            connection.commit()
-        finally:
-            connection.rollback()
-            connection.execute(text("SELECT pg_advisory_unlock(416173)"))
-            connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
 
 
-class WorkspaceSession:
-    def __init__(self, engine, workspace_id):
-        self.engine = engine
+class SQLiteSession:
+    """Workspace transaction boundary; a service call owns its connection."""
+
+    def __init__(self, path: str | Path, workspace_id: str, *, busy_timeout_ms: int = 5000):
+        self.path = Path(path)
         self.workspace_id = workspace_id
-        self._connection = ContextVar(f"workspace_connection_{id(self)}", default=None)
+        self.busy_timeout_ms = busy_timeout_ms
+        self._connection: ContextVar[sqlite3.Connection | None] = ContextVar(
+            f"workspace_connection_{id(self)}", default=None
+        )
 
     @contextmanager
     def transaction(self):
-        if self._connection.get() is not None:
+        current = self._connection.get()
+        if current is not None:
             yield
             return
-        with self.engine.begin() as connection:
-            token = self._connection.set(connection)
-            try:
-                yield
-            finally:
-                self._connection.reset(token)
+        connection = connect(self.path, busy_timeout_ms=self.busy_timeout_ms)
+        token = self._connection.set(connection)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            yield
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        finally:
+            self._connection.reset(token)
+            connection.close()
 
     @contextmanager
     def connection(self):
         current = self._connection.get()
         if current is not None:
             yield current
-        else:
-            with self.engine.connect() as connection:
-                yield connection
+            return
+        connection = connect(self.path, busy_timeout_ms=self.busy_timeout_ms)
+        try:
+            yield connection
+        finally:
+            connection.close()

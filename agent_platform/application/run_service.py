@@ -71,6 +71,10 @@ class RunService:
             run = self.require(run_id)
             if run.status.terminal or run.status == RunStatus.CANCEL_REQUESTED:
                 return run
+            if run.status == RunStatus.SUBMISSION_UNCERTAIN:
+                raise ConflictError(
+                    "The provider may have accepted this submission; reconcile its exact status before cancelling or retrying."
+                )
             if run.status == RunStatus.PENDING:
                 run.transition(RunStatus.CANCELLED)
                 event_type = "run.cancelled"
@@ -99,6 +103,30 @@ class RunService:
             self._runs.save(run)
             self._emit(run, "run.heartbeat", actor_id)
         return run
+
+    def mark_submission_uncertain(self, run_id, *, reason: str) -> bool:
+        """Record an ambiguous interrupted submit; this deliberately never requeues it."""
+        with self._transaction():
+            run = self.require(run_id)
+            if run.status not in {RunStatus.QUEUED, RunStatus.STARTING}:
+                return False
+            run.transition(RunStatus.SUBMISSION_UNCERTAIN, error=reason)
+            self._runs.save(run)
+            self._jobs.quarantine_submission(run.id, reason)
+            self._emit(run, "run.submission_uncertain")
+        return True
+
+    def reconcile_interrupted_submissions(self, expired_run_ids=(), *, include_starting=True) -> int:
+        candidates = {run.id for run in self._runs.list(status=RunStatus.STARTING)} if include_starting else set()
+        candidates.update(expired_run_ids)
+        updated = 0
+        for run_id in candidates:
+            if self.mark_submission_uncertain(
+                run_id,
+                reason="Submission may have reached the provider before the coordinator stopped; reconcile explicitly.",
+            ):
+                updated += 1
+        return updated
 
     def require(self, run_id):
         run = self._runs.get(run_id)

@@ -10,7 +10,8 @@ The platform is developed in [PR #1](https://github.com/jhinezeal123/kaggle_toke
 Current implementation and setup instructions are in [agent_platform/README.md](agent_platform/README.md).
 Legacy Kaggle account management instructions remain in [PERFORMANCE_REPORT.md](PERFORMANCE_REPORT.md).
 
-The target is Python + FastAPI, React, PostgreSQL per workspace, a separate deterministic worker,
-and Coordinator/Code/Analyst agents. Training providers and integrations are added after their
-real lifecycle semantics have contract/integration coverage. Check the implementation checklist
-for completed work and manual setup gates; the design is not a claim of production readiness.
+The accepted target is a Python modular monolith with FastAPI, React, one SQLite catalog plus a
+file per workspace, and a single in-app scheduler on one existing coordinator PC. Runtime
+adapters for notebook execution, research agents and external integrations are later checkpoints.
+Check the implementation checklist for completed work and manual setup gates; the target is not a
+claim that those future features are already implemented.

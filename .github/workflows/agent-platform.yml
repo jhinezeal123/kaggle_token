@@ -10,24 +10,12 @@ on:
     branches: ["main"]
     paths:
       - "agent_platform/**"
+      - "requirements-platform.txt"
+      - ".github/workflows/agent-platform.yml"
 
 jobs:
   backend:
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: ailab
-          POSTGRES_PASSWORD: ci-test-only
-          POSTGRES_DB: ailab_test_ci
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U ailab -d ailab_test_ci"
-          --health-interval 3s --health-timeout 3s --health-retries 20
-    env:
-      AGENT_CATALOG_URL: postgresql+psycopg://ailab:ci-test-only@127.0.0.1:5432/ailab_test_ci
-      AGENT_TEST_DATABASE_URL: postgresql+psycopg://ailab:ci-test-only@127.0.0.1:5432/ailab_test_ci
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

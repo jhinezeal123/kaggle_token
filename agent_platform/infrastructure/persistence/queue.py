@@ -1,81 +1,129 @@
-from datetime import timedelta
-from uuid import uuid4
+"""Durable SQLite job intents with transactionally fenced claims."""
 
-from sqlalchemy import and_, case, or_, select, update
-from sqlalchemy.dialects.postgresql import insert
+from datetime import datetime, timedelta
+import json
+import uuid
 
 from agent_platform.domain.entities import utcnow
 from agent_platform.ports.errors import ConflictError
 from agent_platform.ports.jobs import Job
-from .schema import jobs
+
+
+def _stamp(value):
+    return value.isoformat(timespec="microseconds")
+
+
+def _job(row):
+    return Job(
+        id=row["id"], kind=row["kind"], payload=json.loads(row["payload"]),
+        attempts=row["attempts"], available_at=datetime.fromisoformat(row["available_at"]),
+        last_error=row["last_error"], lease_token=row["lease_token"],
+    )
 
 
 class JobQueue:
     def __init__(self, session, *, lease_seconds=60, max_attempts=3):
-        self.session, self.lease_seconds, self.max_attempts = session, lease_seconds, max_attempts
-
-    @staticmethod
-    def _job(row):
-        return Job(**{key: row[key] for key in (
-            "id", "kind", "payload", "attempts", "available_at", "last_error", "lease_token",
-        )})
+        self.session = session
+        self.lease_seconds = lease_seconds
+        self.max_attempts = max_attempts
 
     def enqueue(self, kind, payload, *, dedup_key=None):
         job = Job(kind=kind, payload=payload)
-        with self.session.transaction(), self.session.connection() as conn:
-            statement = insert(jobs).values(
-                id=job.id, kind=kind, payload=payload, state="pending", attempts=0,
-                available_at=job.available_at, dedup_key=dedup_key,
-            ).on_conflict_do_nothing(index_elements=[jobs.c.dedup_key]).returning(jobs)
-            row = conn.execute(statement).mappings().first()
-            if row is None:
-                row = conn.execute(select(jobs).where(jobs.c.dedup_key == dedup_key)).mappings().one()
-                if row["kind"] != kind or row["payload"] != payload:
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        with self.session.transaction(), self.session.connection() as connection:
+            cursor = connection.execute(
+                """INSERT INTO jobs(id,kind,payload,state,attempts,available_at,dedup_key)
+                   VALUES(?,?,?,'pending',0,?,?)
+                   ON CONFLICT(dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING""",
+                (job.id, kind, encoded, _stamp(job.available_at), dedup_key),
+            )
+            if cursor.rowcount == 0:
+                row = connection.execute("SELECT * FROM jobs WHERE dedup_key=?", (dedup_key,)).fetchone()
+                if row is None or row["kind"] != kind or row["payload"] != encoded:
                     raise ConflictError("Job deduplication key used for a different operation")
-        return self._job(row)
+                job = _job(row)
+        return job
 
     def dequeue(self):
         now = utcnow()
-        with self.session.transaction(), self.session.connection() as conn:
-            # Exhausted crashed jobs are retained as failed, never silently dropped.
-            conn.execute(update(jobs).where(
-                jobs.c.state == "running", jobs.c.leased_until <= now, jobs.c.attempts >= self.max_attempts,
-            ).values(state="failed", lease_token=None, leased_until=None, last_error="Worker lease expired at retry limit"))
-            row = conn.execute(select(jobs).where(
-                jobs.c.attempts < self.max_attempts,
-                or_(and_(jobs.c.state == "pending", jobs.c.available_at <= now),
-                    and_(jobs.c.state == "running", jobs.c.leased_until <= now)),
-            ).order_by(case((jobs.c.kind == "run.cancel", 0), else_=1), jobs.c.available_at)
-                .with_for_update(skip_locked=True).limit(1)).mappings().first()
-            if not row:
+        with self.session.transaction(), self.session.connection() as connection:
+            connection.execute(
+                """UPDATE jobs SET state='failed',lease_token=NULL,leased_until=NULL,
+                     last_error='Worker lease expired at retry limit'
+                   WHERE state='running' AND kind!='run.submit' AND leased_until<=? AND attempts>=?""",
+                (_stamp(now), self.max_attempts),
+            )
+            row = connection.execute(
+                """SELECT * FROM jobs WHERE attempts<? AND
+                     ((state='pending' AND available_at<=?) OR
+                      (state='running' AND kind!='run.submit' AND leased_until<=?))
+                   ORDER BY CASE WHEN kind='run.cancel' THEN 0 ELSE 1 END, available_at, id LIMIT 1""",
+                (self.max_attempts, _stamp(now), _stamp(now)),
+            ).fetchone()
+            if row is None:
                 return None
-            row = conn.execute(update(jobs).where(jobs.c.id == row["id"]).values(
-                state="running", attempts=row["attempts"] + 1, lease_token=uuid4().hex,
-                leased_until=now + timedelta(seconds=self.lease_seconds),
-            ).returning(jobs)).mappings().one()
-        return self._job(row)
+            token = uuid.uuid4().hex
+            attempts = row["attempts"] + 1
+            leased_until = _stamp(now + timedelta(seconds=self.lease_seconds))
+            connection.execute(
+                """UPDATE jobs SET state='running',attempts=?,lease_token=?,leased_until=? WHERE id=?""",
+                (attempts, token, leased_until, row["id"]),
+            )
+            row = connection.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
+            return _job(row)
 
-    def _complete(self, job, **values):
+    def expired_submission_run_ids(self):
+        """List ambiguous expired submit claims without making them runnable again."""
+        with self.session.connection() as connection:
+            rows = connection.execute(
+                """SELECT payload FROM jobs WHERE kind='run.submit' AND state='running' AND leased_until<=?""",
+                (_stamp(utcnow()),),
+            ).fetchall()
+        return [json.loads(row["payload"]).get("run_id") for row in rows
+                if json.loads(row["payload"]).get("run_id")]
+
+    def quarantine_submission(self, run_id, reason):
+        """Remove a possibly submitted intent from all future worker claims."""
+        with self.session.transaction(), self.session.connection() as connection:
+            connection.execute(
+                """UPDATE jobs SET state='failed',last_error=?,lease_token=NULL,leased_until=NULL
+                   WHERE kind='run.submit' AND json_extract(payload,'$.run_id')=?
+                     AND state IN ('pending','running')""",
+                (reason, run_id),
+            )
+
+    def _complete(self, job, *, state, error=None, available_at=None, renew_until=None):
         if not job.lease_token:
             raise ConflictError("Job has no active lease")
-        with self.session.transaction(), self.session.connection() as conn:
-            result = conn.execute(update(jobs).where(
-                jobs.c.id == job.id, jobs.c.state == "running", jobs.c.lease_token == job.lease_token,
-                jobs.c.leased_until > utcnow(),
-            ).values(**values))
-            if result.rowcount != 1:
+        with self.session.transaction(), self.session.connection() as connection:
+            if renew_until is not None:
+                cursor = connection.execute(
+                    """UPDATE jobs SET leased_until=? WHERE id=? AND state='running'
+                       AND lease_token=? AND leased_until>?""",
+                    (_stamp(renew_until), job.id, job.lease_token, _stamp(utcnow())),
+                )
+            else:
+                cursor = connection.execute(
+                    """UPDATE jobs SET state=?,last_error=?,available_at=COALESCE(?,available_at),
+                       lease_token=NULL,leased_until=NULL WHERE id=? AND state='running'
+                       AND lease_token=? AND leased_until>?""",
+                    (state, error, _stamp(available_at) if available_at else None,
+                     job.id, job.lease_token, _stamp(utcnow())),
+                )
+            if cursor.rowcount != 1:
                 raise ConflictError("Job lease expired or was reclaimed by another worker")
 
     def ack(self, job):
-        self._complete(job, state="done", lease_token=None, leased_until=None)
+        self._complete(job, state="done")
 
     def renew(self, job):
-        self._complete(job, leased_until=utcnow() + timedelta(seconds=self.lease_seconds))
+        self._complete(job, state="running", renew_until=utcnow() + timedelta(seconds=self.lease_seconds))
 
     def fail(self, job, error, *, retry=True):
+        # A submit may have reached an external provider before the worker
+        # failed or lost its lease. Retrying here could create a duplicate run.
+        if job.kind == "run.submit":
+            retry = False
         retry = retry and job.attempts < self.max_attempts
-        self._complete(
-            job, state="pending" if retry else "failed", last_error=error,
-            available_at=utcnow() + timedelta(seconds=min(2 ** job.attempts, 60)),
-            lease_token=None, leased_until=None,
-        )
+        available = utcnow() + timedelta(seconds=min(2 ** job.attempts, 60)) if retry else None
+        self._complete(job, state="pending" if retry else "failed", error=error, available_at=available)

@@ -1,11 +1,12 @@
 # AI Experiment Workspace — proposal tối giản cho team 3–4 người
 
-Trạng thái: **REVISION 4 — đề xuất module để owner review, 2026-09-30**.
+Trạng thái: **REVISION 4 — accepted target, 2026-09-30**.
 Owner đã chọn Python, SQLite, một máy cá nhân làm điều phối, không thuê server, GUI và CLI.
 Cấu trúc revision 4 bổ sung CLI scoped, NotebookEnv, preflight/checkpoint/resume, multi-agent CLI,
-Notion sync và W&B trong GUI. Owner xác nhận Notion paid/education. Đây là proposal, không phải code đã hoàn thành.
+Notion sync và W&B trong GUI. Owner xác nhận Notion paid/education. This is the accepted target;
+acceptance of the target does not claim that all proposed features are implemented.
 Chi tiết hợp đồng, giới hạn nền tảng và KRun review: [RUNTIME_AND_INTEGRATIONS.md](RUNTIME_AND_INTEGRATIONS.md).
-Revision này thay thế PostgreSQL và các phần dư của thiết kế trước sau khi được duyệt.
+Revision này thay thế PostgreSQL và các phần dư của thiết kế trước theo owner acceptance.
 Tiến độ và bằng chứng thực tế: IMPLEMENTATION_PLAN.md.
 
 ## 1. Quyết định chính
@@ -278,7 +279,7 @@ output validation, pinned code/data/evaluation, secrets hygiene, restart/backup,
 
 ## 9. Checkpoints và manual gates
 
-M0: owner review/publish revision 4. M1: SQLite + một app + persistence/restart thật.
+M0: owner accepts revision 4 target. M1: SQLite + one app + verified persistence/restart.
 M2: GUI/CLI + local notebook/script/output/report. M3: Kaggle parity/latency/recovery.
 M4: real agent request từ baseline. M5: shared access, backup/restore, GitHub export.
 SSH/Colab/Vast/sweeps là opt-in sau baseline đủ dùng.

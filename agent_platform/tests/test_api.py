@@ -4,13 +4,12 @@ from urllib.parse import parse_qs, urlsplit
 from fastapi.testclient import TestClient
 import httpx
 import pytest
-from sqlalchemy import select, update
 
 from agent_platform.apps.api.auth import GitHubIdentity, SESSION_COOKIE
 from agent_platform.apps.api.main import create_app, event_frame
 from agent_platform.domain.entities import utcnow
-from agent_platform.infrastructure.persistence import schema
-from .test_postgres import platform, setup_experiment
+from agent_platform.tests.conftest import platform
+from .test_sqlite import setup_experiment
 
 
 def client_for(platform, **kwargs):
@@ -19,7 +18,9 @@ def client_for(platform, **kwargs):
 
 def test_api_workspace_scope_identity_and_restart(platform):
     with client_for(platform) as client:
-        assert client.get("/health").json()["worker_in_api"] is False
+        health = client.get("/health").json()
+        assert health["scheduler_running"] is True
+        assert health["execution_enabled"] is False
         assert client.get("/v1/me").json()["id"] == "local-user"
         # Client-supplied identity cannot spoof ownership.
         assert client.post("/v1/workspaces", json={"name": "A", "slug": "a", "actor_id": "admin"}).status_code == 422
@@ -122,11 +123,13 @@ def test_oauth_pkce_one_use_state_secure_cookie_and_access_policy(platform):
 
 def test_expired_team_session_and_oauth_state_are_rejected(platform):
     from datetime import timedelta
+    from contextlib import closing
+    from agent_platform.infrastructure.persistence.session import connect, transaction
     platform.catalog.create_oauth_flow("expired-flow", "verifier")
     token = platform.catalog.create_session("local-user")
-    with platform.catalog.engine.begin() as conn:
-        conn.execute(update(schema.oauth_flows).values(expires_at=utcnow() - timedelta(seconds=1)))
-        conn.execute(update(schema.sessions).values(expires_at=utcnow() - timedelta(seconds=1)))
+    with closing(connect(platform.catalog.path)) as conn, transaction(conn):
+        conn.execute("UPDATE oauth_flows SET expires_at=?", ((utcnow() - timedelta(seconds=1)).isoformat(),))
+        conn.execute("UPDATE sessions SET expires_at=?", ((utcnow() - timedelta(seconds=1)).isoformat(),))
     assert platform.catalog.consume_oauth_flow("expired-flow") is None
     assert platform.catalog.session(token) is None
 
