@@ -14,6 +14,7 @@ from agent_platform.application.experiment_service import ExperimentService
 from agent_platform.application.run_service import RunService
 from agent_platform.application.run_execution_service import RunExecutionService
 from agent_platform.application.workspace_service import WorkspaceService
+from agent_platform.application.research_service import ResearchService
 from agent_platform.domain.events import DomainEvent
 from agent_platform.domain.enums import RunStatus
 from agent_platform.infrastructure.kaggle_account_inventory import LocalKaggleAccountInventory
@@ -102,6 +103,7 @@ class WorkspaceRuntime:
     run_repository: RunRepository
     workbench: WorkbenchStore
     execution: RunExecutionService
+    research: ResearchService
 
 
 class _WorkspaceEvents:
@@ -169,6 +171,8 @@ class Platform:
             self.catalog.initialize()
             self.catalog.reset_account_refresh_claims()
             self.accounts.discover_local()
+            for workspace_id in self.catalog.ready_workspace_ids():
+                self.workspace(workspace_id).research.recover_interrupted()
             if self.settings.auth_mode == "local":
                 self.catalog.ensure_user(self.settings.local_user, self.settings.local_user)
             self.scheduler.start()
@@ -193,7 +197,8 @@ class Platform:
         workbench = WorkbenchStore(session)
         bundles = LocalBundleStore(self.project_root, self.catalog.data_dir / "artifacts")
         execution = RunExecutionService(run_repo, jobs, events, session, workbench, bundles, self.notebook_env)
-        return WorkspaceRuntime(session, experiments, runs, collaboration, events, jobs, run_repo, workbench, execution)
+        research = ResearchService(workspace_id, workbench, self.catalog.data_dir / "research")
+        return WorkspaceRuntime(session, experiments, runs, collaboration, events, jobs, run_repo, workbench, execution, research)
 
     def close(self):
         self._stopping = True

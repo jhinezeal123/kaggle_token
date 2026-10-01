@@ -143,9 +143,12 @@ def test_bounded_busy_timeout_and_failed_workspace_isolation(platform, tmp_path)
     healthy, healthy_runtime, exp = setup_experiment(platform)
     failed = platform.workspaces.create(name="Broken", slug="broken", actor_id="local-user")
     broken_path = platform.catalog.workspace_path(failed.id)
+    # Simulate media loss only after the coordinator has quiesced. Its bounded
+    # dispatcher probes each ready workspace, which would otherwise race this
+    # deliberate Windows unlink and hold a short-lived SQLite file handle.
+    platform.close()
     Path(broken_path).unlink()
     Path(broken_path).mkdir()
-    platform.close()
     from agent_platform.apps.bootstrap import Platform
     from agent_platform.apps.settings import Settings
     restarted = Platform(Settings(catalog_path=platform.catalog.path, busy_timeout_ms=150))

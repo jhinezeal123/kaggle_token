@@ -290,13 +290,90 @@ The one-run allowance remains a separate policy fact and no unrelated sessions w
 - [ ] Persist context/stage progress; safely resume after app restart.
 - [ ] Pin baseline/data/evaluation/scope before launch.
 - [ ] Owner policy: provider/accounts, token, run count, timeout, bounded repairs.
-- [ ] WAITING_USER has missing item/action; no fake provider success or fabricated metric.
+- [x] WAITING_USER records the missing G2 items/action; no provider success or metric is fabricated.
 - [ ] Report records code/data/evaluation/launcher/metric/notes; comparability verdict required.
 - [ ] Real ablation edits code, passes checks, runs within policy and produces measured report.
 - [ ] Processing-only request validates outputs without inventing a score.
 
 **G2 manual:** owner selects model endpoint/credentials, budget/autonomy, baseline/data/evaluation.
 LLM fixtures do not validate arbitrary ideas. G1 provider policy still applies.
+
+G2 requires an owner decision before any agent session is started:
+
+- Select an installed connector: Codex `codex exec`, Claude Code `claude -p`, Gemini CLI `gemini --acp`,
+  or OpenCode `opencode acp`; alternatively select an HTTPS model API endpoint. `Get-Command
+  codex,claude,gemini,opencode` found all four commands on the coordinator. Their `--help` output was
+  inspected only; no version/profile/auth command or agent prompt was run. Gemini advertises ACP;
+  OpenCode exposes an ACP server command. The current headless/API boundary is local contract code,
+  not proof that either CLI can complete an authorized request.
+- Choose the exact CLI profile/model or API endpoint. API credentials must remain in an environment
+  variable; provide only its variable name to the app. Never paste a token into a request, endpoint,
+  workspace setting or report.
+- Set a hard per-request limit (1–120 minutes), maximum repair count (0–3), and autonomy: `propose_only`
+  or `bounded_repairs`. This checkpoint has no authorized agent launch, tool execution or training.
+- Pin a baseline experiment ID, dataset/version and content hash, and evaluation metric/split/scope.
+  Processing-only work must list expected output artifacts and has no score field.
+
+Owner discovery commands (safe; help only):
+
+```powershell
+Get-Command codex,claude,gemini,opencode
+codex exec --help
+claude --help
+gemini --help
+opencode acp --help
+```
+
+After deciding the four policy inputs above, the owner must explicitly authorize the selected local
+profile or API endpoint and provide the pinned baseline/data/evaluation. Do not run a CLI login or
+agent prompt as part of this checkpoint. The next implementation step can then wire that selected
+profile into the connector and exercise its permission, timeout, resume and diff lifecycle.
+
+M4 local connector checkpoint, 2026-10-02 (not M4 acceptance):
+
+- Added narrow `AgentRuntime` request/progress/result Protocol and opt-in ACP-injected, headless CLI,
+  and HTTPS/loopback API adapter boundaries. The headless/API contracts enforce time/response bounds,
+  no shell execution, bounded relative file payloads, and reject embedded API credentials. ACP remains
+  an injected connector boundary; no ACP dependency or real ACP server was launched.
+- Research API requests now persist baseline/data/evaluation/task pins and a context SHA-256. Missing
+  CLI/profile authorization, endpoint, budget/autonomy, data/evaluation or Processing output contract
+  yields durable `WAITING_USER` with exact missing items/action. Stage/request transitions are atomic
+  in SQLite. Restart recovery moves an interrupted `RUNNING` research request to `WAITING_USER` and
+  does not replay the agent session.
+- An injected local fixture pipeline validated structured plan, request-owned proposed files, Python
+  syntax, a hashed diff, and evidence report. It refuses metrics without measured run evidence;
+  Processing contracts omit evaluation metrics and require expected output artifacts. Comparability
+  remains `UNVERIFIED`. Adapter session IDs are persisted per role. Proposed files are stored below the
+  platform research artifact root by request ID and are not applied to the project checkout.
+- `python -m pytest agent_platform/tests/test_research.py -q`: **9 passed**, one upstream Starlette/
+  httpx TestClient deprecation warning. This uses temporary SQLite and a loopback-only fake API plus
+  fixture agents; it does not validate arbitrary prompts or live agent behavior.
+- `python -m pytest agent_platform/tests/test_architecture.py -q`: **1 passed**.
+- `python -m pytest agent_platform/tests/test_workbench.py -q -k
+  'api_real_local_training_and_truthful_waiting_request'`: **1 passed**, one upstream warning.
+- The Windows missing-workspace recovery test now stops the coordinator before simulating physical DB
+  loss, so its deliberate unlink does not race the live workspace dispatcher. Three focused repeats:
+  **1 passed each**.
+  `python -m pytest agent_platform/tests -q`: **159 passed, 2 skipped, 1 warning in 129.45 s**. The
+  skips are Windows symlink-creation unavailable and POSIX process-group containment (Windows Job
+  Object coverage ran); the sole warning is Starlette's httpx TestClient deprecation. A prior full
+  run exposed the test's live-dispatcher unlink race; after quiescing the app in the test setup, the
+  full suite passed.
+  Skips are platform-specific Windows exclusions; the sole warning is Starlette's httpx TestClient
+  deprecation. One preceding run hit a transient Windows `PermissionError` in the existing
+  busy-timeout/workspace-isolation test while deleting a SQLite file; that test passed alone and the
+  repeated full suite passed. No platform test was skipped manually.
+- `python test_sessions.py`: **30 assertions passed, 0 failed**; `python test_proxy_pool.py`: passed.
+  `npm.cmd ci --include=optional`: passed, 26 packages installed, 0 vulnerabilities. React build passed
+  (TypeScript + Vite 8.3.1, 184.10 kB JS / 19.20 kB CSS).
+- Browser smoke passed at 1440 px with temporary SQLite and a local CPU run: SUCCEEDED, no page errors,
+  no horizontal overflow. No provider or agent service was called. `git diff --check` passed after
+  the final edits.
+- No CLI login, live agent call, provider request/provider-side cancellation, remote SAVE, paid compute
+  or external training was performed. The passing cancellation test used only an offline fixture.
+
+Remaining M4 acceptance boxes stay unchecked until G2 is supplied and the real selected CLI
+adapter, authorized job, measured/processing report lifecycle and independent validation pass.
 
 ## M5 — team and maintenance
 

@@ -53,6 +53,14 @@ class AskCreate(Payload):
     text: str = Field(min_length=1, max_length=16000)
     task_kind: Literal["TRAINING", "EDA", "Processing", "Testing", "Other"] = "TRAINING"
     agent_profile: str = Field(default="", max_length=120)
+    runtime_kind: Literal["", "acp", "cli", "api"] = ""
+    endpoint: str = Field(default="", max_length=1000)
+    credential_env: str = Field(default="", max_length=128)
+    budget: dict[str, Any] = Field(default_factory=dict)
+    autonomy: str = Field(default="", max_length=2000)
+    baseline_id: str = Field(default="", max_length=200)
+    data_spec: dict[str, Any] = Field(default_factory=dict)
+    evaluation: dict[str, Any] = Field(default_factory=dict)
 
 
 class CommentCreate(Payload):

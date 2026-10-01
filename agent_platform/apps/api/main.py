@@ -206,9 +206,10 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     def create_request(workspace_id: str, body: AskCreate, request: Request, who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who, write=True)
         profile = body.agent_profile.strip()
-        return rt.workbench.create_request(workspace_id, who.id, body.text, body.task_kind, profile,
-            [("validate_request", "SUCCEEDED", "Request and task type validated"),
-             ("resolve_agent", "WAITING_USER", "No configured profile; no agent process was started")])
+        return rt.research.submit(who.id, body.text, body.task_kind, profile,
+            runtime_kind=body.runtime_kind, endpoint=body.endpoint, credential_env=body.credential_env,
+            budget=body.budget, autonomy=body.autonomy, baseline_id=body.baseline_id,
+            data_spec=body.data_spec, evaluation=body.evaluation)
 
     @app.get("/v1/workspaces/{workspace_id}/requests")
     def list_requests(workspace_id: str, request: Request, limit: int = Query(100, ge=1, le=500), who: Actor = Depends(actor)):
@@ -469,9 +470,10 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     @app.post("/v1/workspaces/{workspace_id}/commands", status_code=202)
     def command(workspace_id: str, body: AskCreate, request: Request, who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who, write=True)
-        return rt.workbench.create_request(workspace_id, who.id, body.text, body.task_kind, body.agent_profile,
-            [("validate_request", "SUCCEEDED", "Request and task type validated"),
-             ("resolve_agent", "WAITING_USER", "An owner must configure and authorize a local agent CLI profile, then select it for this request; the connector is not enabled yet.")])
+        return rt.research.submit(who.id, body.text, body.task_kind, body.agent_profile,
+            runtime_kind=body.runtime_kind, endpoint=body.endpoint, credential_env=body.credential_env,
+            budget=body.budget, autonomy=body.autonomy, baseline_id=body.baseline_id,
+            data_spec=body.data_spec, evaluation=body.evaluation)
 
     return app
 

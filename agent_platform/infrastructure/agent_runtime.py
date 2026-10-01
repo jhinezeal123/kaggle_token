@@ -1,0 +1,154 @@
+"""Opt-in runtime adapters. Production never selects or starts one implicitly."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+from threading import Event, Thread
+import time
+import urllib.error
+import urllib.request
+from base64 import b64decode
+from typing import Callable
+from urllib.parse import urlsplit
+
+from agent_platform.ports.agent_runtime import RuntimeCancelled, RuntimeProgress, RuntimeRequest, RuntimeResult
+
+
+class HeadlessCliRuntime:
+    """Run a configured executable with a bounded JSON request/response contract."""
+
+    def __init__(self, executable: str, args: tuple[str, ...] = (), *, output_limit: int = 3_000_000):
+        if not executable or any("\x00" in part for part in (executable, *args)):
+            raise ValueError("Agent executable configuration is invalid")
+        self.executable, self.args, self.output_limit = executable, args, output_limit
+
+    def run(self, request: RuntimeRequest, progress: Callable[[RuntimeProgress], None], cancelled: Callable[[], bool]) -> RuntimeResult:
+        if cancelled(): raise RuntimeCancelled("Agent request cancelled before start")
+        if not request.workdir.is_dir(): raise ValueError("Agent working directory does not exist")
+        payload=json.dumps({"request_id":request.request_id,"role":request.role,"prompt":request.prompt,
+                            "workdir":str(request.workdir)},ensure_ascii=False).encode()
+        progress(RuntimeProgress("agent", "Starting configured headless agent"))
+        # No shell: executable and args are always passed as an argv vector.
+        options={"start_new_session":os.name!="nt"}
+        if os.name=="nt":options["creationflags"]=getattr(subprocess,"CREATE_NEW_PROCESS_GROUP",0)
+        proc=subprocess.Popen([self.executable,*self.args],cwd=request.workdir,stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,stderr=subprocess.PIPE,shell=False,**options)
+        output_limit=min(self.output_limit,request.max_output_bytes)
+        overflow=Event();outputs={"stdout":bytearray(),"stderr":bytearray()}
+        def drain(name,stream):
+            while True:
+                chunk=stream.read(65536)
+                if not chunk:break
+                target=outputs[name]
+                remaining=max(0,output_limit+1-len(target))
+                if remaining:target.extend(chunk[:remaining])
+                if len(chunk)>remaining or len(target)>output_limit:overflow.set()
+        readers=[Thread(target=drain,args=(name,stream),daemon=True) for name,stream in (("stdout",proc.stdout),("stderr",proc.stderr))]
+        for reader in readers:reader.start()
+        def send_input():
+            try:proc.stdin.write(payload);proc.stdin.flush()
+            except (BrokenPipeError,OSError):pass
+            finally:
+                try:proc.stdin.close()
+                except OSError:pass
+        writer=Thread(target=send_input,daemon=True);writer.start()
+        deadline=time.monotonic()+max(1,request.timeout_seconds)
+        timed_out=False;was_cancelled=False
+        while True:
+            if overflow.is_set():
+                self._kill_tree(proc);break
+            if cancelled():
+                was_cancelled=True
+                self._kill_tree(proc)
+                break
+            remaining=deadline-time.monotonic()
+            if remaining<=0:
+                timed_out=True
+                self._kill_tree(proc);break
+            try:proc.wait(timeout=min(.1,remaining))
+            except subprocess.TimeoutExpired:continue
+            else:break
+        writer.join(timeout=1)
+        for reader in readers:reader.join(timeout=1)
+        if proc.poll() is None:self._kill_tree(proc)
+        if overflow.is_set():raise ValueError("Agent output exceeded its configured size limit")
+        if was_cancelled:raise RuntimeCancelled("Agent request cancelled")
+        if timed_out:raise TimeoutError("Configured agent exceeded its time limit")
+        out,err=bytes(outputs["stdout"]),bytes(outputs["stderr"])
+        if proc.returncode:
+            raise RuntimeError(f"Configured agent exited with status {proc.returncode}")
+        try: data=json.loads(out)
+        except (UnicodeDecodeError,json.JSONDecodeError) as exc: raise ValueError("Agent response was not valid JSON") from exc
+        if not isinstance(data,dict) or not isinstance(data.get("text"),str): raise ValueError("Agent response is missing text")
+        return RuntimeResult(data["text"],files=_decode_files(data.get("files",{})),session_id=data.get("session_id"))
+
+    @staticmethod
+    def _kill_tree(proc):
+        if proc.poll() is not None:return
+        try:
+            if os.name=="nt":subprocess.run(["taskkill","/PID",str(proc.pid),"/T","/F"],capture_output=True,timeout=5)
+            else:os.killpg(proc.pid,signal.SIGKILL)
+        except (OSError,subprocess.SubprocessError):
+            try:proc.kill()
+            except OSError:pass
+
+
+class ApiAgentRuntime:
+    """Small JSON API adapter; endpoint and secret env-var name require explicit config."""
+
+    def __init__(self, endpoint: str, api_key_env: str, *, max_response_bytes: int = 3_000_000):
+        parsed=urlsplit(endpoint)
+        if parsed.scheme!="https" and not (parsed.scheme=="http" and parsed.hostname in {"127.0.0.1","localhost","::1"}):
+            raise ValueError("Agent API endpoint must use HTTPS (loopback is allowed for fixtures)")
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise ValueError("Agent API endpoint must not embed credentials or query parameters")
+        if not api_key_env or not api_key_env[0].isalpha() and api_key_env[0]!="_" or not all(ch.isalnum() or ch=="_" for ch in api_key_env):
+            raise ValueError("API credential environment variable is invalid")
+        self.endpoint,self.api_key_env,self.max_response_bytes=endpoint,api_key_env,max_response_bytes
+
+    def run(self, request: RuntimeRequest, progress: Callable[[RuntimeProgress], None], cancelled: Callable[[], bool]) -> RuntimeResult:
+        if cancelled(): raise RuntimeCancelled("Agent request cancelled before start")
+        key=os.environ.get(self.api_key_env)
+        if not key: raise RuntimeError("Configured agent API credential is unavailable")
+        payload=json.dumps({"request_id":request.request_id,"role":request.role,"prompt":request.prompt}).encode()
+        req=urllib.request.Request(self.endpoint,data=payload,headers={"Content-Type":"application/json","Authorization":f"Bearer {key}"})
+        progress(RuntimeProgress("agent","Sending authorized request to configured API"))
+        try:
+            with urllib.request.urlopen(req,timeout=request.timeout_seconds) as response:
+                raw=response.read(min(self.max_response_bytes,request.max_output_bytes)+1)
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise RuntimeError("Configured agent API request failed") from exc
+        if len(raw)>min(self.max_response_bytes,request.max_output_bytes): raise ValueError("Agent API response exceeded its size limit")
+        try: data=json.loads(raw)
+        except (UnicodeDecodeError,json.JSONDecodeError) as exc: raise ValueError("Agent API response was not valid JSON") from exc
+        if not isinstance(data,dict) or not isinstance(data.get("text"),str): raise ValueError("Agent API response is missing text")
+        return RuntimeResult(data["text"],files=_decode_files(data.get("files",{})),session_id=data.get("session_id"))
+
+
+def _decode_files(value):
+    if not isinstance(value,dict) or len(value)>100:raise ValueError("Agent file response is invalid")
+    decoded={};total=0
+    for path,encoded in value.items():
+        if not isinstance(path,str) or not isinstance(encoded,str) or len(encoded)>2_700_000:
+            raise ValueError("Agent file response is invalid")
+        try:content=b64decode(encoded,validate=True)
+        except (ValueError,TypeError) as exc:raise ValueError("Agent file response is not valid base64") from exc
+        total+=len(content)
+        if total>2_000_000:raise ValueError("Agent file response exceeds the 2 MB limit")
+        decoded[path]=content
+    return decoded
+
+
+class AcpAgentRuntime:
+    """ACP SDK bridge injected at composition; SDK/process startup is never implicit."""
+    def __init__(self, connector: Callable[[RuntimeRequest, Callable[[RuntimeProgress], None], Callable[[], bool]], RuntimeResult]):
+        self.connector=connector
+
+    def run(self, request: RuntimeRequest, progress: Callable[[RuntimeProgress], None], cancelled: Callable[[], bool]) -> RuntimeResult:
+        if cancelled(): raise RuntimeCancelled("Agent request cancelled before start")
+        result=self.connector(request,progress,cancelled)
+        if not isinstance(result,RuntimeResult): raise TypeError("ACP connector returned an invalid result")
+        return result

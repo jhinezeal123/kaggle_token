@@ -27,17 +27,45 @@ class WorkbenchStore:
                 db.execute("INSERT INTO workspace_config(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at", (key, json.dumps(value, sort_keys=True, allow_nan=False), _now()))
         return self.config()
 
-    def create_request(self, workspace_id, actor_id, text, task_kind, agent_profile, stages):
+    def create_request(self, workspace_id, actor_id, text, task_kind, agent_profile, stages, *, details=None):
         now, request_id = _now(), "req_" + uuid.uuid4().hex
+        reserved={"id","workspace_id","created_by","text","task_kind","agent_profile","status","created_at","updated_at"}
+        if reserved.intersection(details or {}):raise ValueError("Request details cannot replace request identity or status")
         payload = {"id": request_id, "workspace_id": workspace_id, "created_by": actor_id,
                    "text": text, "task_kind": task_kind, "agent_profile": agent_profile,
                    "status": "WAITING_USER", "waiting_reason": "No authorized agent profile is configured.",
                    "required_action": "An owner must configure and authorize a local agent CLI profile, then select it for this request. The connector is not enabled yet.",
-                   "created_at": now, "updated_at": now}
+                   "created_at": now, "updated_at": now, **(details or {})}
         with self.session.transaction(), self.session.connection() as db:
-            db.execute("INSERT INTO requests(id,workspace_id,created_at,updated_at,payload) VALUES(?,?,?,?,?)", (request_id, workspace_id, now, now, json.dumps(payload, sort_keys=True)))
+            db.execute("INSERT INTO requests(id,workspace_id,created_at,updated_at,payload) VALUES(?,?,?,?,?)", (request_id, workspace_id, now, now, json.dumps(payload, sort_keys=True,allow_nan=False)))
             for name, state, detail in stages:
                 db.execute("INSERT INTO request_stages(id,request_id,stage,state,updated_at,payload) VALUES(?,?,?,?,?,?)", ("stage_" + uuid.uuid4().hex, request_id, name, state, now, json.dumps({"detail": detail})))
+        return self.get_request(workspace_id,request_id)
+
+    def update_request_progress(self, workspace_id, request_id, *, status, stage, state, detail, fields=None):
+        """Atomically save a request transition and its corresponding durable stage."""
+        allowed_status={"WAITING_USER","PENDING","RUNNING","SUCCEEDED","FAILED","CANCELLED"}
+        allowed_state={"PENDING","RUNNING","SUCCEEDED","FAILED","CANCELLED","WAITING_USER","SKIPPED"}
+        if status not in allowed_status or state not in allowed_state:
+            raise ValueError("Invalid research request transition")
+        if {"id","workspace_id","created_by","text","task_kind","agent_profile","created_at"}.intersection(fields or {}):
+            raise ValueError("Request progress cannot replace request identity")
+        now=_now()
+        with self.session.transaction(),self.session.connection() as db:
+            row=db.execute("SELECT payload FROM requests WHERE id=? AND workspace_id=?",(request_id,workspace_id)).fetchone()
+            if row is None:raise NotFoundError("Research request not found")
+            payload=json.loads(row["payload"])
+            payload.update(fields or {})
+            payload.update({"status":status,"updated_at":now})
+            db.execute("UPDATE requests SET updated_at=?,payload=? WHERE id=? AND workspace_id=?",
+                       (now,json.dumps(payload,sort_keys=True,allow_nan=False),request_id,workspace_id))
+            stage_payload=json.dumps({"detail":str(detail)[:1000]},sort_keys=True)
+            existing=db.execute("SELECT id FROM request_stages WHERE request_id=? AND stage=?",(request_id,stage)).fetchone()
+            if existing:
+                db.execute("UPDATE request_stages SET state=?,updated_at=?,payload=? WHERE id=?",(state,now,stage_payload,existing["id"]))
+            else:
+                db.execute("INSERT INTO request_stages(id,request_id,stage,state,updated_at,payload) VALUES(?,?,?,?,?,?)",
+                           ("stage_"+uuid.uuid4().hex,request_id,stage,state,now,stage_payload))
         return self.get_request(workspace_id,request_id)
 
     def list_requests(self, limit=100):
