@@ -20,7 +20,7 @@ def test_api_workspace_scope_identity_and_restart(platform):
     with client_for(platform) as client:
         health = client.get("/health").json()
         assert health["scheduler_running"] is True
-        assert health["execution_enabled"] is False
+        assert health["execution_enabled"] is True
         assert client.get("/v1/me").json()["id"] == "local-user"
         # Client-supplied identity cannot spoof ownership.
         assert client.post("/v1/workspaces", json={"name": "A", "slug": "a", "actor_id": "admin"}).status_code == 422
@@ -32,6 +32,24 @@ def test_api_workspace_scope_identity_and_restart(platform):
             "name": "Baseline", "objective": "Smoke", "code_ref": "commit", "notebook_path": "fixture.ipynb",
         }).json()
         launch = prefix + f"/experiments/{experiment['id']}/runs"
+        runtime=platform.workspace(a["id"])
+        def durable_counts():
+            with runtime.session.connection() as db:
+                return tuple(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in ("runs","jobs","events"))
+        before=durable_counts()
+        missing=client.post(launch,json={"provider":"local"})
+        assert missing.status_code==422 and "no executable local recipe" in missing.json()["detail"]
+        assert durable_counts()==before
+        supported = client.post(prefix + "/experiments", json={
+            "name": "CPU baseline", "objective": "Smoke", "code_ref": "local:training.linear_synthetic",
+            "config": {"recipe":"training.linear_synthetic","run_config":{"steps":200,"step_delay_seconds":0.02}},
+        }).json()
+        before_unsupported=durable_counts()
+        supported_launch=prefix+f"/experiments/{supported['id']}/runs"
+        unsupported=client.post(supported_launch,json={"provider":"kaggle"})
+        assert unsupported.status_code==422 and "no execution adapter" in unsupported.json()["detail"].lower()
+        assert durable_counts()==before_unsupported
+        launch=supported_launch
         r = client.post(launch, json={"provider": "local"}, headers={"Idempotency-Key": "launch-1"})
         assert r.status_code == 202
         run = r.json()
@@ -43,8 +61,12 @@ def test_api_workspace_scope_identity_and_restart(platform):
         assert client.post(detail + "/cancel").json()["status"] == "CANCEL_REQUESTED"
         events = client.get(prefix + "/events").json()
         cursor = events[-2]["sequence"]
-        assert len(client.get(prefix + f"/events?after_sequence={cursor}").json()) == 1
-        assert client.get(prefix + "/events/stream", headers={"Last-Event-ID": "bad"}).status_code == 400
+        after=client.get(prefix + f"/events?after_sequence={cursor}").json()
+        assert after and after[-1]["sequence"]==events[-1]["sequence"] and all(event["sequence"]>cursor for event in after)
+        run_events=client.get(prefix+f"/events?aggregate_id={run['id']}&limit=100").json()
+        assert run_events and all(event["aggregate_id"]==run["id"] for event in run_events)
+        assert all(event["sequence"]>run_events[0]["sequence"] for event in client.get(prefix+f"/events?aggregate_id={run['id']}&after_sequence={run_events[0]['sequence']}&limit=100").json())
+        assert client.get(prefix + "/events/stream", headers={"Last-Event-ID": "bad"}).status_code == 404
     # A new HTTP application process sees persisted records, without opening a worker.
     with client_for(platform) as restarted:
         assert restarted.get(detail + "/comments").json()[0]["body"] == "subset only"

@@ -8,8 +8,9 @@ export type Workspace = {
 };
 
 export type Experiment = {
-  id: string; workspace_id: string; name: string; change_summary: string;
+  id: string; workspace_id: string; name: string; objective: string; change_summary: string;
   validation_scope: string; dataset_version?: string | null; status: string;
+  config: Record<string, unknown>;
 };
 
 export type Run = {
@@ -19,6 +20,7 @@ export type Run = {
   primary_metric_name?: string | null; primary_metric_value?: number | null;
   metrics: Record<string, number>; notes: string; error_message?: string | null;
   created_at: string; started_at?: string | null; finished_at?: string | null;
+  spec_snapshot?: Record<string, unknown>;
 };
 
 export type Provider = {
@@ -31,9 +33,9 @@ export class ApiError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
 }
 
-export async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit, timeoutMs=30_000): Promise<T> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 30000);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(API + path, {
       credentials: "include", signal: controller.signal, ...init,
@@ -49,12 +51,8 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
     return body as T;
   } catch (error) {
-    if (controller.signal.aborted) throw new Error("Request timed out after 30 seconds. Refresh to check whether it completed before retrying.");
+    if (controller.signal.aborted) throw new Error(`Request timed out after ${Math.ceil(timeoutMs/1000)} seconds. Refresh to check whether it completed before retrying.`);
     if (error instanceof TypeError) throw new Error("Cannot reach the API. Check that the server is running and try Refresh.");
     throw error;
   } finally { clearTimeout(timeout); }
-}
-
-export function eventStream(workspaceId: string): EventSource {
-  return new EventSource(API + workspacePath(workspaceId) + "/events/stream", {withCredentials: true});
 }

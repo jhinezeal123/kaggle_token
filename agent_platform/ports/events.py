@@ -8,4 +8,5 @@ class EventPublisher(Protocol):
 
 
 class EventReader(Protocol):
-    def list(self, workspace_id: str, *, after_sequence: int = 0, limit: int = 200) -> Sequence[DomainEvent]: ...
+    def list(self, workspace_id: str, *, after_sequence: int = 0, limit: int = 200,
+             aggregate_id: str | None = None) -> Sequence[DomainEvent]: ...

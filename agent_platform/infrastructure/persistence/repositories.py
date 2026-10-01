@@ -167,14 +167,15 @@ class EventStore:
             raise ConflictError("Event identity conflicts") from exc
         return event
 
-    def list(self, workspace_id, *, after_sequence=0, limit=200):
+    def list(self, workspace_id, *, after_sequence=0, limit=200, aggregate_id=None):
         if workspace_id != self.session.workspace_id:
             return []
         with self.session.connection() as connection:
             rows = connection.execute(
                 """SELECT sequence,id,workspace_id,event_type,aggregate_type,aggregate_id,actor_id,created_at,payload
-                   FROM events WHERE workspace_id=? AND sequence>? ORDER BY sequence LIMIT ?""",
-                (workspace_id, after_sequence, limit),
+                   FROM events WHERE workspace_id=? AND sequence>? AND (? IS NULL OR aggregate_id=?)
+                   ORDER BY sequence LIMIT ?""",
+                (workspace_id, after_sequence, aggregate_id, aggregate_id, limit),
             ).fetchall()
         result = []
         for row in rows:

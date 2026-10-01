@@ -1,0 +1,128 @@
+"""Small SQLite records for requests, workspace specifications and run evidence."""
+from datetime import datetime, timezone
+import json
+import uuid
+
+from .session import transaction
+from agent_platform.ports.workbench import ExecutionRecord, LogCursor
+from agent_platform.ports.errors import NotFoundError
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+class WorkbenchStore:
+    def __init__(self, session):
+        self.session = session
+
+    def config(self):
+        with self.session.connection() as db:
+            rows = db.execute("SELECT key,value FROM workspace_config ORDER BY key").fetchall()
+        return {r["key"]: json.loads(r["value"]) for r in rows}
+
+    def save_config(self, values):
+        with self.session.transaction(), self.session.connection() as db:
+            for key, value in values.items():
+                db.execute("INSERT INTO workspace_config(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at", (key, json.dumps(value, sort_keys=True, allow_nan=False), _now()))
+        return self.config()
+
+    def create_request(self, workspace_id, actor_id, text, task_kind, agent_profile, stages):
+        now, request_id = _now(), "req_" + uuid.uuid4().hex
+        payload = {"id": request_id, "workspace_id": workspace_id, "created_by": actor_id,
+                   "text": text, "task_kind": task_kind, "agent_profile": agent_profile,
+                   "status": "WAITING_USER", "waiting_reason": "No authorized agent profile is configured.",
+                   "required_action": "An owner must configure and authorize a local agent CLI profile, then select it for this request. The connector is not enabled yet.",
+                   "created_at": now, "updated_at": now}
+        with self.session.transaction(), self.session.connection() as db:
+            db.execute("INSERT INTO requests(id,workspace_id,created_at,updated_at,payload) VALUES(?,?,?,?,?)", (request_id, workspace_id, now, now, json.dumps(payload, sort_keys=True)))
+            for name, state, detail in stages:
+                db.execute("INSERT INTO request_stages(id,request_id,stage,state,updated_at,payload) VALUES(?,?,?,?,?,?)", ("stage_" + uuid.uuid4().hex, request_id, name, state, now, json.dumps({"detail": detail})))
+        return self.get_request(workspace_id,request_id)
+
+    def list_requests(self, limit=100):
+        with self.session.connection() as db:
+            rows = db.execute("SELECT payload FROM requests ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+            ids=[json.loads(row["payload"])["id"] for row in rows]
+            if not ids:return []
+            marks=",".join("?" for _ in ids)
+            stages = db.execute(f"SELECT request_id,stage,state,payload,updated_at FROM request_stages WHERE request_id IN ({marks}) ORDER BY updated_at", ids).fetchall()
+        by_req = {}
+        for row in stages:
+            by_req.setdefault(row["request_id"], []).append({"stage": row["stage"], "state": row["state"], **json.loads(row["payload"]), "updated_at": row["updated_at"]})
+        return [{**json.loads(r["payload"]), "stages": by_req.get(json.loads(r["payload"])["id"], [])} for r in rows]
+
+    def get_request(self,workspace_id,request_id):
+        with self.session.connection() as db:
+            row=db.execute("SELECT payload FROM requests WHERE id=? AND workspace_id=?",(request_id,workspace_id)).fetchone()
+            if row is None:raise NotFoundError("Research request not found")
+            stages=db.execute("SELECT stage,state,payload,updated_at FROM request_stages WHERE request_id=? ORDER BY updated_at",(request_id,)).fetchall()
+        return {**json.loads(row["payload"]),"stages":[{"stage":item["stage"],"state":item["state"],**json.loads(item["payload"]),"updated_at":item["updated_at"]} for item in stages]}
+
+    def add_artifact(self, run_id, kind, path, sha256, size, metadata=None):
+        with self.session.transaction(), self.session.connection() as db:
+            existing=db.execute("SELECT sha256,size_bytes FROM artifacts WHERE run_id=? AND relative_path=? ORDER BY created_at LIMIT 1",(run_id,path)).fetchone()
+            if existing:
+                if existing["sha256"]!=sha256 or existing["size_bytes"]!=size:raise ValueError("Artifact path already has different pinned content")
+                return
+            db.execute("INSERT INTO artifacts(id,run_id,kind,relative_path,sha256,size_bytes,created_at,metadata) VALUES(?,?,?,?,?,?,?,?)", ("art_" + uuid.uuid4().hex, run_id, kind, path, sha256, size, _now(), json.dumps(metadata or {}, sort_keys=True)))
+
+    def artifacts(self, run_id):
+        with self.session.connection() as db:
+            return [dict(r) for r in db.execute("SELECT id,run_id,kind,relative_path,sha256,size_bytes,created_at,metadata FROM artifacts WHERE run_id=? ORDER BY created_at,id", (run_id,)).fetchall()]
+
+    def save_execution(self, run_id, state, handle, *, manifest_sha256, bundle_ref):
+        payload = json.dumps({"handle": handle, "manifest_sha256": manifest_sha256, "bundle_ref": bundle_ref}, sort_keys=True)
+        with self.session.transaction(), self.session.connection() as db:
+            db.execute("INSERT INTO run_execution(run_id,state,handle,updated_at) VALUES(?,?,?,?) ON CONFLICT(run_id) DO UPDATE SET state=excluded.state,handle=excluded.handle,updated_at=excluded.updated_at", (run_id, state, payload, _now()))
+        return self.execution(run_id)
+
+    def execution(self, run_id):
+        with self.session.connection() as db:
+            row = db.execute("SELECT state,handle,updated_at FROM run_execution WHERE run_id=?", (run_id,)).fetchone()
+        if row is None: return None
+        payload=json.loads(row["handle"])
+        return ExecutionRecord(state=row["state"],handle=payload["handle"],manifest_sha256=payload["manifest_sha256"],bundle_ref=payload["bundle_ref"],updated_at=row["updated_at"])
+
+    def append_log(self, run_id, text, level="INFO"):
+        with self.session.transaction(), self.session.connection() as db:
+            seq = db.execute("SELECT COALESCE(MAX(sequence),0)+1 FROM run_logs WHERE run_id=?", (run_id,)).fetchone()[0]
+            db.execute("INSERT INTO run_logs(run_id,sequence,created_at,level,text) VALUES(?,?,?,?,?)", (run_id, seq, _now(), level, text[:4000]))
+            db.execute("DELETE FROM run_logs WHERE run_id=? AND sequence<=?", (run_id, max(0, seq-10000)))
+        return seq
+
+    def logs(self, run_id, after=0, limit=500):
+        with self.session.connection() as db:
+            bounds=db.execute("SELECT MIN(sequence) AS first,MAX(sequence) AS last FROM run_logs WHERE run_id=?",(run_id,)).fetchone()
+            rows = db.execute("SELECT sequence,created_at,level,text FROM run_logs WHERE run_id=? AND sequence>? ORDER BY sequence LIMIT ?", (run_id, after, limit)).fetchall()
+        retained_from=bounds["first"] or 0
+        return {"items": [dict(r) for r in rows], "next_cursor": rows[-1]["sequence"] if rows else after, "has_more": len(rows) == limit,
+                "retained_from":retained_from,"retained_to":bounds["last"] or 0,"gap":bool(retained_from and after<retained_from-1)}
+
+    def log_cursor(self, run_id):
+        with self.session.connection() as db:
+            row=db.execute("SELECT source_generation,source_cursor FROM run_log_ingestion WHERE run_id=?",(run_id,)).fetchone()
+        return LogCursor(row["source_generation"],row["source_cursor"]) if row else LogCursor(None,"")
+
+    def ingest_log_delta(self,run_id,expected,generation,next_cursor,entries,*,gap=False):
+        if not isinstance(generation,str) or not generation or len(generation)>256 or not isinstance(next_cursor,str) or len(next_cursor)>256:
+            raise ValueError("Log source generation/cursor is invalid")
+        if len(entries)>1000:raise ValueError("Log delta exceeds its entry bound")
+        with self.session.transaction(),self.session.connection() as db:
+            current=db.execute("SELECT source_generation,source_cursor FROM run_log_ingestion WHERE run_id=?",(run_id,)).fetchone()
+            actual=LogCursor(current["source_generation"],current["source_cursor"]) if current else LogCursor(None,"")
+            if actual!=expected:return False
+            seq=db.execute("SELECT COALESCE(MAX(sequence),0)+1 FROM run_logs WHERE run_id=?",(run_id,)).fetchone()[0]
+            pending=[]
+            if gap:pending.append((run_id,seq,_now(),"WARNING","Local log source shrank or was replaced; earlier output is retained and remaining bytes were reread."));seq+=1
+            for entry in entries:
+                text=entry.get("text")
+                if not isinstance(text,str):raise ValueError("Log entries must contain text")
+                level=entry.get("level","INFO")
+                if level not in {"DEBUG","INFO","WARNING","ERROR"}:level="INFO"
+                pending.append((run_id,seq,_now(),level,text[:4000]));seq+=1
+            if pending:db.executemany("INSERT INTO run_logs(run_id,sequence,created_at,level,text) VALUES(?,?,?,?,?)",pending)
+            db.execute("DELETE FROM run_logs WHERE run_id=? AND sequence<=?",(run_id,max(0,seq-10000)))
+            db.execute("INSERT INTO run_log_ingestion(run_id,source_generation,source_cursor,updated_at) VALUES(?,?,?,?) ON CONFLICT(run_id) DO UPDATE SET source_generation=excluded.source_generation,source_cursor=excluded.source_cursor,updated_at=excluded.updated_at",
+                       (run_id,generation,next_cursor,_now()))
+            return True

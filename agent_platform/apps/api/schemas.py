@@ -32,6 +32,23 @@ class RunCreate(Payload):
     account_ref: str | None = None
     accelerator: str | None = None
     notes: str = Field(default="", max_length=8000)
+    preflight: bool | None = None
+    task_subtype: Literal["Training", "EDA", "Processing", "Testing", "Other"] | None = None
+    steps: int | None = Field(default=None, ge=1, le=10000)
+    seed: int | None = Field(default=None, ge=0, le=2147483647)
+
+class ResumeCreate(Payload):
+    additional_steps: int = Field(default=40, ge=1, le=10000)
+
+class WorkspaceConfigUpdate(Payload):
+    baseline: dict[str, Any] = Field(default_factory=dict)
+    data: dict[str, Any] = Field(default_factory=dict)
+    evaluation: dict[str, Any] = Field(default_factory=dict)
+
+class AskCreate(Payload):
+    text: str = Field(min_length=1, max_length=16000)
+    task_kind: Literal["TRAINING", "EDA", "Processing", "Testing", "Other"] = "TRAINING"
+    agent_profile: str = Field(default="", max_length=120)
 
 
 class CommentCreate(Payload):

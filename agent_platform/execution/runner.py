@@ -1,0 +1,259 @@
+"""Protected harness shared by generated notebooks and the scoped local process."""
+from __future__ import annotations
+import hashlib, importlib.util, json, math, os, shutil, subprocess, sys, tempfile, time, venv, uuid
+from pathlib import Path
+from .bundle import load_verified, sha256
+
+def verify_dependencies(bundle:Path, expected_manifest_sha256:str):
+    manifest=load_verified(bundle,expected_manifest_sha256)
+    python_pin=manifest["dependencies"].get("python")
+    actual=f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    if python_pin not in {"stdlib","current-venv",actual}: raise RuntimeError("Unsupported pinned Python environment: expected "+str(python_pin)+", running "+actual)
+    return manifest
+
+def _assert_dependency_environment(manifest):
+    packages=manifest["dependencies"].get("packages",[])
+    if not packages:return
+    import importlib.metadata
+    for item in packages:
+        try:installed=importlib.metadata.version(item["name"])
+        except importlib.metadata.PackageNotFoundError as exc:raise RuntimeError(f"Pinned package is not installed: {item['name']}=={item['version']}; run the bundle INSTALL cell") from exc
+        if installed!=item["version"]:raise RuntimeError(f"Pinned package version mismatch: {item['name']} {installed} (required {item['version']})")
+
+def install_bundle_dependencies(bundle:Path, expected_manifest_sha256:str, environment_root:Path|None=None):
+    manifest=verify_dependencies(bundle,expected_manifest_sha256);packages=manifest["dependencies"].get("packages",[])
+    if not packages:return sys.executable
+    lock_hash=hashlib.sha256(json.dumps(manifest["dependencies"],sort_keys=True,separators=(",",":")).encode()).hexdigest()
+    root=Path(environment_root) if environment_root else Path(bundle)/".environment"
+    environment=root/(manifest["run_id"]+"-"+lock_hash[:16]);python=environment/("Scripts/python.exe" if os.name=="nt" else "bin/python")
+    if python.is_file():
+        probe=subprocess.run([str(python),"-c","import importlib.metadata,json,sys; print(json.dumps({n:importlib.metadata.version(n) for n in sys.argv[1:]}))",*[item["name"] for item in packages]],capture_output=True,text=True,timeout=15)
+        if probe.returncode==0:
+            try:
+                installed=json.loads(probe.stdout)
+                if all(installed.get(item["name"])==item["version"] for item in packages):return str(python)
+            except (ValueError,TypeError):pass
+        shutil.rmtree(environment,ignore_errors=True)
+    environment.mkdir(parents=True,exist_ok=True)
+    venv.EnvBuilder(with_pip=True,clear=True).create(environment)
+    requirements=root/(environment.name+".requirements.txt")
+    requirements.write_text("\n".join(f"{item['name']}=={item['version']} --hash=sha256:{item['sha256']}" for item in packages)+"\n",encoding="utf-8")
+    try:
+        result=subprocess.run([str(python),"-m","pip","install","--disable-pip-version-check","--no-index","--find-links",str(Path(bundle)/"wheelhouse"),"--only-binary=:all:","--require-hashes","-r",str(requirements)],capture_output=True,text=True,timeout=900)
+        if result.returncode:raise RuntimeError("Pinned offline dependency installation failed: "+" ".join(result.stderr.split())[-1200:])
+        probe=subprocess.run([str(python),"-c","import importlib.metadata,json,sys; print(json.dumps({n:importlib.metadata.version(n) for n in sys.argv[1:]}))",*[item["name"] for item in packages]],capture_output=True,text=True,timeout=15)
+        installed=json.loads(probe.stdout) if probe.returncode==0 else {}
+        if any(installed.get(item["name"])!=item["version"] for item in packages):raise RuntimeError("Installed environment does not match the pinned dependency versions")
+        return str(python)
+    except BaseException:
+        shutil.rmtree(environment,ignore_errors=True);raise
+    finally:requirements.unlink(missing_ok=True)
+
+def run_bundle_subprocess(bundle:Path, expected_manifest_sha256:str, python_executable:str|None=None, *, max_output_bytes:int|None=None):
+    manifest=verify_dependencies(bundle,expected_manifest_sha256)
+    python_executable=python_executable or install_bundle_dependencies(bundle,expected_manifest_sha256)
+    execution_id=uuid.uuid4().hex
+    env={key:os.environ[key] for key in ("PATH","SystemRoot","WINDIR","TEMP","TMP","SystemDrive") if key in os.environ}
+    configured_cap=int(os.environ.get("AILAB_MAX_OUTPUT_BYTES",manifest["resource_limits"]["max_output_bytes"]))
+    effective_cap=min(int(manifest["resource_limits"]["max_output_bytes"]),configured_cap)
+    if max_output_bytes is not None:effective_cap=min(effective_cap,int(max_output_bytes))
+    if effective_cap<1:raise ValueError("Output limit must be positive")
+    env.update({"PYTHONPATH":str(Path(bundle)/"harness"),"PYTHONNOUSERSITE":"1","AILAB_EXPECTED_MANIFEST_SHA256":expected_manifest_sha256,"AILAB_EXECUTION_ID":execution_id,"AILAB_MAX_OUTPUT_BYTES":str(effective_cap)})
+    timeout=int(manifest["resource_limits"]["timeout_seconds"])
+    try:completed=subprocess.run([python_executable,"-m","agent_platform.execution.supervisor","--bundle",str(Path(bundle).resolve()),"--manifest-sha256",expected_manifest_sha256,"--execution-id",execution_id,"--max-output-bytes",str(effective_cap),"--timeout-seconds",str(timeout),"--python-executable",python_executable],cwd=bundle,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.STDOUT,timeout=timeout+10,start_new_session=(os.name!="nt"))
+    except subprocess.TimeoutExpired as exc:raise RuntimeError("Bundle process exceeded its recorded time limit") from exc
+    if completed.returncode:
+        try:failure=json.loads((Path(bundle)/"output"/"completion.json").read_text(encoding="utf-8"))
+        except (OSError,ValueError):failure={}
+        detail=failure.get("error") if failure.get("execution_id")==execution_id and failure.get("manifest_sha256")==expected_manifest_sha256 else None
+        raise RuntimeError(detail or "Pinned bundle process returned a nonzero exit status")
+    return validate_result(Path(bundle)/"output"/"result.json",expected_manifest_sha256)
+
+def _load_workload(bundle:Path):
+    source_root=str((bundle/"source").resolve())
+    if source_root not in sys.path:sys.path.insert(0,source_root)
+    spec=importlib.util.spec_from_file_location("ailab_bundled_workload",bundle/"workload.py")
+    if spec is None or spec.loader is None: raise RuntimeError("Cannot load pinned workload module")
+    module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    if not callable(getattr(module,"preflight",None)) or not callable(getattr(module,"run",None)):
+        raise ValueError("Workload must implement preflight(context) and run(context)")
+    return module
+
+def _context(bundle,manifest,out_dir,resume_state=None):
+    return {"config":manifest["config"],"input_dir":bundle/"input","output_dir":out_dir,"run_id":manifest["run_id"],
+        "source_sha256":manifest["source"]["sha256"],"data_sha256":manifest["data_sha256"],
+        "inputs":manifest["inputs"],"task_subtype":manifest["task_subtype"],"result_schema":manifest["result_schema"],
+        "evaluation_sha256":manifest["evaluation_sha256"],"compatibility_sha256":manifest["compatibility_sha256"],"environment":{"python":f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}","device":"cpu","amp":"not applicable"},
+        "resume_state":resume_state}
+
+def _resume(bundle,manifest):
+    record=manifest.get("resume_checkpoint")
+    if record is None: return None
+    path=(bundle/record["path"]).resolve()
+    if bundle.resolve() not in path.parents or not path.is_file() or sha256(path.read_bytes())!=record["sha256"]:
+        raise ValueError("Resume checkpoint failed its pinned hash/path check")
+    state=json.loads(path.read_text(encoding="utf-8"))
+    for key,expected in (("code_sha256",manifest["source"]["sha256"]),("data_sha256",manifest["data_sha256"]),("evaluation_sha256",manifest["evaluation_sha256"]),("compatibility_sha256",manifest["compatibility_sha256"])):
+        if state.get(key)!=expected: raise ValueError("Resume checkpoint is incompatible with pinned "+key)
+    if state.get("environment",{}).get("python")!=manifest["dependencies"]["python"]:
+        raise ValueError("Resume checkpoint Python environment differs from its pinned runtime")
+    return state
+
+def _atomic_json(path:Path,value):
+    path.parent.mkdir(parents=True,exist_ok=True);fd,tmp=tempfile.mkstemp(prefix=path.name,suffix=".tmp",dir=path.parent)
+    try:
+        with os.fdopen(fd,"w",encoding="utf-8") as f:json.dump(value,f,sort_keys=True,allow_nan=False);f.flush();os.fsync(f.fileno())
+        os.replace(tmp,path)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
+
+def execute_bundle(bundle:Path,expected_manifest_sha256:str,*,preflight=True,execution_id=None):
+    begin=time.monotonic(); manifest=verify_dependencies(bundle,expected_manifest_sha256); _assert_dependency_environment(manifest); module=_load_workload(bundle)
+    output=(bundle/"output").resolve()
+    if output.parent!=bundle.resolve(): raise ValueError("Output path escaped bundle")
+    output.mkdir(exist_ok=True)
+    ctx=_context(bundle,manifest,output,_resume(bundle,manifest))
+    pf_enabled=preflight and manifest["preflight"]["enabled"]
+    if pf_enabled:
+        # The exact bundled code and input are checked, but preflight writes only to a disposable scope.
+        with tempfile.TemporaryDirectory(prefix="ailab-preflight-") as scratch:
+            isolated=Path(scratch); inputs=isolated/"input"; shutil.copytree(bundle/"input",inputs)
+            pf_ctx=_context(bundle,manifest,isolated/"output",None); pf_ctx["input_dir"]=inputs; pf_ctx["preflight"]=True
+            pf=module.preflight(pf_ctx)
+            if not isinstance(pf,dict) or pf.get("passed") is not True:
+                raise RuntimeError("Preflight failed; main workload was not started")
+        _atomic_json(output/"preflight.json",{"schema_version":1,"status":"PASSED","scope":manifest["preflight"]["scope"],"measurements":pf})
+    result_payload=module.run(ctx)
+    if not isinstance(result_payload,dict) or not isinstance(result_payload.get("measurements"),dict) or not isinstance(result_payload.get("artifacts"),list):
+        raise ValueError("Workload result does not match the task output contract")
+    duration=time.monotonic()-begin; task=manifest["notebook_type"]
+    envelope={"schema_version":1,"workspace_id":manifest.get("workspace_id"),"experiment_id":manifest.get("experiment_id"),"run_id":manifest["run_id"],
+        "logical_run_id":manifest.get("logical_run_id",manifest["run_id"]),"parent_run_id":manifest.get("parent_run_id"),"notebook_type":task,"task_kind":manifest["task_subtype"],
+        "source_ref":manifest["source"]["sha256"],"data_ref":manifest["inputs"],"data_sha256":manifest["data_sha256"],"config_ref":manifest["config_sha256"],"evaluation_ref":manifest["evaluation_sha256"],"evaluation":manifest["evaluation"],"result_schema":manifest["result_schema"],
+        "terminal_outcome":"SUCCEEDED","duration_seconds":duration,"artifacts":[],"measurements":result_payload["measurements"],
+        "error":None,"preflight":"PASSED" if pf_enabled else "OFF","payload":result_payload.get("payload",{})}
+    for item in result_payload["artifacts"]:
+        rel=Path(item.get("path",""))
+        if rel.is_absolute() or ".." in rel.parts: raise ValueError("Workload emitted an artifact path outside the bundle")
+        file=(output/rel).resolve()
+        if output not in file.parents or not file.is_file(): raise ValueError("Required workload output is missing")
+        envelope["artifacts"].append({**item,"path":"output/"+rel.as_posix(),"sha256":sha256(file.read_bytes()),"size_bytes":file.stat().st_size})
+    if not envelope["artifacts"]: raise ValueError("Workload must provide at least one verified output/report")
+    if task=="TRAINING":
+        metric=manifest["evaluation"].get("metric")
+        value=envelope["measurements"].get(metric) if isinstance(metric,str) else None
+        if type(value) not in (int,float) or not math.isfinite(value):raise ValueError("Training result is missing its registered finite metric: "+str(metric))
+        registered=manifest["evaluation"].get("metrics",[metric])
+        if not isinstance(registered,list) or not set(envelope["measurements"]).issubset(set(registered)):raise ValueError("Training result contains a metric outside its registered evaluation schema")
+    if any(not isinstance(name,str) or type(value) not in (int,float) or not math.isfinite(value) for name,value in envelope["measurements"].items()):raise ValueError("Measurements must be finite JSON numbers, not booleans or text")
+    if task=="ETC" and not envelope["measurements"]: envelope["measurement_note"]="ETC task has no registered metric; its pinned subtype output contract passed."
+    if task=="ETC":
+        _validate_etc_payload(envelope["payload"],manifest["result_schema"])
+    evaluation=manifest["evaluation"]
+    report=(f"# Local {task} result\n\n- Outcome: SUCCEEDED\n- Run: `{manifest['run_id']}`\n- Recipe: `{manifest['recipe']}`\n- Duration: {duration:.3f}s\n- Preflight: {envelope['preflight']}\n\n## Evaluation scope\n\n"+
+            "\n".join(f"- {key}: {value}" for key,value in evaluation.items())+"\n\n## Measurements\n\n"+
+            ("\n".join(f"- {k}: {v}" for k,v in envelope["measurements"].items()) if envelope["measurements"] else "No metric registered for this ETC task.")+"\n")
+    (output/"report.md").write_text(report,encoding="utf-8")
+    for rel,kind in (("notebook.ipynb","notebook"),("workload.py","source"),("config.json","config"),("manifest.json","manifest"),("report.md","report")):
+        file=bundle/rel if rel!="report.md" else output/rel
+        envelope["artifacts"].append({"kind":kind,"path":("output/" if rel=="report.md" else "")+rel,"sha256":sha256(file.read_bytes()),"size_bytes":file.stat().st_size})
+    for item in manifest.get("source_files",[]):
+        file=bundle/item["path"]
+        envelope["artifacts"].append({"kind":"source-module","path":item["path"],"sha256":sha256(file.read_bytes()),"size_bytes":file.stat().st_size})
+    required_artifacts=manifest["result_schema"].get("required_artifact_kinds",[])
+    if not set(required_artifacts).issubset({item["kind"] for item in envelope["artifacts"]}):raise ValueError("Workload outputs do not satisfy the declared artifact result schema")
+    _atomic_json(output/"result.json",envelope)
+    validate_result(output/"result.json",expected_manifest_sha256)
+    print(f"bundle verified: {manifest['run_id']} / {manifest['recipe']}",flush=True)
+    print(f"preflight {envelope['preflight']}; result {envelope['terminal_outcome']}",flush=True)
+    if execution_id:_atomic_json(output/"completion.json",{"schema_version":1,"execution_id":execution_id,"manifest_sha256":expected_manifest_sha256,"run_id":manifest["run_id"],"outcome":"SUCCEEDED","result_sha256":sha256((output/"result.json").read_bytes()),"finished_epoch":time.time()})
+    return envelope
+
+def validate_result(path:Path,expected_manifest_sha256:str):
+    path=path.resolve(); output=path.parent.resolve(); bundle=output.parent
+    manifest=verify_dependencies(bundle,expected_manifest_sha256)
+    result=json.loads(path.read_text(encoding="utf-8"))
+    required={"schema_version","workspace_id","experiment_id","run_id","logical_run_id","notebook_type","task_kind","source_ref","data_ref","data_sha256","config_ref","evaluation_ref","evaluation","result_schema","terminal_outcome","duration_seconds","artifacts","measurements","error","preflight","payload"}
+    if not required.issubset(result) or result.get("schema_version")!=1 or result.get("terminal_outcome")!="SUCCEEDED": raise ValueError("Result envelope schema/outcome is invalid")
+    if result.get("run_id")!=manifest["run_id"] or result.get("workspace_id")!=manifest.get("workspace_id") or result.get("experiment_id")!=manifest.get("experiment_id"):
+        raise ValueError("Result envelope identifies a different run/workspace/experiment")
+    if result.get("notebook_type")!=manifest["notebook_type"] or result.get("task_kind")!=manifest["task_subtype"] or result.get("source_ref")!=manifest["source"]["sha256"] or result.get("config_ref")!=manifest["config_sha256"] or result.get("evaluation_ref")!=manifest["evaluation_sha256"] or result.get("data_ref")!=manifest["inputs"] or result.get("data_sha256")!=manifest["data_sha256"]:
+        raise ValueError("Result source/config/input/evaluation contract does not match the pinned bundle")
+    if result.get("evaluation")!=manifest["evaluation"] or result.get("result_schema")!=manifest["result_schema"]:raise ValueError("Result evaluation schema/scope does not match its pinned contract")
+    if not isinstance(result.get("duration_seconds"),(int,float)) or not math.isfinite(result["duration_seconds"]) or result["duration_seconds"]<0: raise ValueError("Result duration is invalid")
+    if not isinstance(result.get("measurements"),dict): raise ValueError("Result measurements are malformed")
+    if manifest["notebook_type"]=="TRAINING":
+        metric=manifest["evaluation"].get("metric")
+        if not isinstance(metric,str) or type(result["measurements"].get(metric)) not in (int,float) or not math.isfinite(result["measurements"][metric]): raise ValueError("Training result is missing its finite registered metric")
+        registered=manifest["evaluation"].get("metrics",[metric])
+        if not isinstance(registered,list) or not set(result["measurements"]).issubset(set(registered)):raise ValueError("Training result contains a metric outside its registered evaluation schema")
+    elif result["measurements"]: raise ValueError("ETC recipe is not permitted to invent a registered metric")
+    else:_validate_etc_payload(result["payload"],manifest["result_schema"])
+    if any(not isinstance(name,str) or type(value) not in (int,float) or not math.isfinite(value) for name,value in result["measurements"].items()):raise ValueError("Measurements must be finite JSON numbers, not booleans or text")
+    if manifest["preflight"]["enabled"]:
+        preflight=json.loads((output/"preflight.json").read_text(encoding="utf-8"))
+        if preflight.get("schema_version")!=1 or preflight.get("status")!="PASSED" or result.get("preflight")!="PASSED": raise ValueError("Failed or missing preflight cannot produce success")
+    for art in result.get("artifacts",[]):
+        rel=Path(art["path"])
+        if rel.is_absolute() or ".." in rel.parts: raise ValueError("Result artifact path traversal rejected")
+        file=(output.parent/rel).resolve()
+        if output.parent not in file.parents or not file.is_file() or file.stat().st_size>100_000_000 or file.stat().st_size!=art.get("size_bytes") or sha256(file.read_bytes())!=art.get("sha256"):
+            raise ValueError("Result artifact failed path/existence/hash validation")
+    if sum(a.get("size_bytes",0) for a in result.get("artifacts",[]))>500_000_000:raise ValueError("Result artifacts exceed the 500 MB bundle limit")
+    kinds={a.get("kind") for a in result.get("artifacts",[])}
+    if not {"notebook","source","config","manifest","report"}.issubset(kinds): raise ValueError("Result is missing pinned source/notebook/config/manifest/report evidence")
+    if not set(manifest["result_schema"].get("required_artifact_kinds",[])).issubset(kinds):raise ValueError("Result is missing an artifact required by its declared task schema")
+    return result
+
+def _validate_etc_payload(payload,schema):
+    if not isinstance(payload,dict):raise ValueError("ETC payload does not satisfy its pinned subtype contract")
+    required=schema.get("required_payload_fields")
+    types=schema.get("required_payload_types")
+    if not isinstance(required,list) or not isinstance(types,dict) or not set(required).issubset(payload) or not set(required).issubset(types):
+        raise ValueError("ETC payload does not satisfy its pinned subtype contract")
+    for name in required:
+        value=payload[name];kind=types[name]
+        if kind=="integer":valid=type(value) is int and value>=0
+        elif kind=="number":valid=type(value) in (int,float) and math.isfinite(value)
+        elif kind=="boolean":valid=type(value) is bool
+        elif kind=="string":valid=isinstance(value,str) and bool(value.strip())
+        elif kind=="object":valid=isinstance(value,dict)
+        elif kind=="array":valid=isinstance(value,list)
+        else:valid=False
+        if not valid:raise ValueError(f"ETC payload field {name!r} must match its pinned {kind} type contract")
+
+class _BoundedTextWriter:
+    def __init__(self,stream,limit):self.stream=stream;self.limit=limit;self.written=0;self.truncated=False
+    @property
+    def encoding(self):return self.stream.encoding
+    def write(self,text):
+        if not isinstance(text,str):text=str(text)
+        raw=text.encode("utf-8",errors="replace");remaining=max(0,self.limit-self.written)
+        if remaining:
+            self.stream.write(raw[:remaining].decode("utf-8",errors="ignore"));self.stream.flush();self.written+=min(remaining,len(raw))
+        if len(raw)>remaining and not self.truncated and self.written<self.limit:
+            marker=b"\n[output capped]\n"[:self.limit-self.written];self.stream.write(marker.decode("ascii"));self.stream.flush();self.written+=len(marker);self.truncated=True
+        return len(text)
+    def flush(self):self.stream.flush()
+    def isatty(self):return False
+
+def main():
+    import argparse
+    parser=argparse.ArgumentParser(); parser.add_argument("--bundle",required=True); parser.add_argument("--manifest-sha256",required=True); parser.add_argument("--execution-id")
+    args=parser.parse_args();sys.stdout=_BoundedTextWriter(sys.stdout,8_000_000);sys.stderr=sys.stdout
+    bundle=Path(args.bundle).resolve();output=bundle/"output"
+    try:
+        result=execute_bundle(bundle,args.manifest_sha256,execution_id=args.execution_id)
+        print(json.dumps({"outcome":result["terminal_outcome"],"run_id":result["run_id"]},sort_keys=True),flush=True)
+    except BaseException as exc:
+        # A known nonzero result is evidence, not an ambiguous disappearance.
+        # Keep the receipt bound to the persisted execution identity and omit
+        # traceback/environment details from the durable record.
+        output.mkdir(parents=True,exist_ok=True)
+        message=" ".join(str(exc).split())[:1000] or type(exc).__name__
+        _atomic_json(output/"completion.json",{"schema_version":1,"execution_id":args.execution_id,
+            "manifest_sha256":args.manifest_sha256,"outcome":"FAILED","error":message,"finished_epoch":time.time()})
+        print(f"execution failed: {message}",file=sys.stderr,flush=True)
+        raise
+
+if __name__=="__main__": main()

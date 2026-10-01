@@ -22,10 +22,11 @@ class RunService:
         self._transaction = uow.transaction if uow else nullcontext
 
     def launch(self, experiment_id, *, provider, actor_id, account_ref=None, accelerator=None,
-               notes="", request_key=None):
+               notes="", request_key=None, execution_spec=None):
         intent_hash = hashlib.sha256(json.dumps({
             "experiment_id": experiment_id, "provider": provider, "actor_id": actor_id,
             "account_ref": account_ref, "accelerator": accelerator, "notes": notes,
+            "execution_spec": execution_spec,
         }, sort_keys=True).encode()).hexdigest()
 
         def existing():
@@ -47,6 +48,8 @@ class RunService:
                     "code_ref", "notebook_path", "dataset_version", "validation_scope",
                     "config", "target_metrics", "change_summary", "base_experiment_id",
                 )})
+                if execution_spec is not None:
+                    snapshot["execution_spec"] = deepcopy(execution_spec)
                 run = Run(
                     workspace_id=experiment.workspace_id, experiment_id=experiment.id,
                     provider=provider, requested_by=actor_id, account_ref=account_ref,
@@ -55,7 +58,10 @@ class RunService:
                 )
                 run.transition(RunStatus.QUEUED)
                 self._runs.save(run)
-                self._jobs.enqueue("run.submit", {"run_id": run.id}, dedup_key=f"submit:{run.id}")
+                job_payload = {"run_id": run.id}
+                if execution_spec is not None:
+                    job_payload["execution_spec"] = deepcopy(execution_spec)
+                self._jobs.enqueue("run.submit", job_payload, dedup_key=f"submit:{run.id}")
                 self._experiments.mark_active(experiment.id, actor_id, expected_version=experiment.version)
                 self._emit(run, "run.queued", actor_id)
             return run
@@ -86,6 +92,16 @@ class RunService:
             self._emit(run, event_type, actor_id)
         return run
 
+    def add_note(self, run_id, *, body, actor_id):
+        body=body.strip()
+        if not body:raise ConflictError("Run note cannot be empty")
+        with self._transaction():
+            run=self.require(run_id)
+            run.notes=(run.notes+"\n"+body).strip()
+            self._runs.save(run)
+            self._emit(run,"run.note_added",actor_id)
+        return run
+
     def heartbeat(self, run_id, *, progress=None, eta_seconds=None, metrics=None, primary_metric=None,
                   notes=None, actor_id=None):
         with self._transaction():
@@ -108,7 +124,7 @@ class RunService:
         """Record an ambiguous interrupted submit; this deliberately never requeues it."""
         with self._transaction():
             run = self.require(run_id)
-            if run.status not in {RunStatus.QUEUED, RunStatus.STARTING}:
+            if run.status not in {RunStatus.QUEUED, RunStatus.STARTING, RunStatus.RUNNING, RunStatus.CANCEL_REQUESTED}:
                 return False
             run.transition(RunStatus.SUBMISSION_UNCERTAIN, error=reason)
             self._runs.save(run)
@@ -117,7 +133,8 @@ class RunService:
         return True
 
     def reconcile_interrupted_submissions(self, expired_run_ids=(), *, include_starting=True) -> int:
-        candidates = {run.id for run in self._runs.list(status=RunStatus.STARTING)} if include_starting else set()
+        candidates = ({run.id for status in (RunStatus.STARTING, RunStatus.RUNNING, RunStatus.CANCEL_REQUESTED)
+                       for run in self._runs.list(status=status)} if include_starting else set())
         candidates.update(expired_run_ids)
         updated = 0
         for run_id in candidates:

@@ -36,10 +36,13 @@ class Settings:
             raise ValueError("Team mode requires GitHub OAuth credentials, allowed logins and an HTTPS AGENT_PUBLIC_URL")
 
     @classmethod
-    def from_env(cls):
-        env = environment()
+    def from_env(cls, *, project_root: Path | None = None):
+        root=Path(project_root).resolve() if project_root is not None else None
+        env = environment(str(root/".env.platform") if root else ".env.platform")
+        catalog_path=Path(env.get("AGENT_CATALOG_PATH", ".runtime/platform/catalog.sqlite3"))
+        if root and not catalog_path.is_absolute():catalog_path=root/catalog_path
         return cls(
-            catalog_path=Path(env.get("AGENT_CATALOG_PATH", ".runtime/platform/catalog.sqlite3")),
+            catalog_path=catalog_path,
             busy_timeout_ms=int(env.get("AGENT_SQLITE_BUSY_TIMEOUT_MS", "5000")),
             auth_mode=env.get("AGENT_AUTH_MODE", "local"),
             local_user=env.get("AGENT_LOCAL_USER", "local-user"),

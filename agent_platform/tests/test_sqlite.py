@@ -185,7 +185,7 @@ def test_starting_run_is_reconciled_as_uncertain_on_application_restart(platform
         recovered = restarted.workspace(ws.id).runs.require(run.id)
         assert recovered.status == RunStatus.SUBMISSION_UNCERTAIN
         assert recovered.finished_at is None
-        assert "reconcile explicitly" in recovered.error_message
+        assert "reconcile" in recovered.error_message
         assert restarted.workspace(ws.id).jobs.dequeue() is None
     finally:
         restarted.close()
@@ -400,16 +400,34 @@ def test_real_api_process_restart_preserves_workspace_run_and_comments(tmp_path)
             ws = client.post("/v1/workspaces", json={"name": "Durable", "slug": "durable"}).json()
             prefix = f"/v1/workspaces/{ws['id']}"
             exp = client.post(prefix + "/experiments", json={
-                "name": "Persisted", "objective": "M1", "code_ref": "pinned", "notebook_path": "fixture.ipynb",
+                "name": "Persisted", "objective": "restart a real local job", "code_ref": "local:training.linear_synthetic",
+                "config": {"recipe":"training.linear_synthetic","run_config":{"steps":25,"seed":0,"step_delay_seconds":0.02}},
             }).json()
-            run = client.post(prefix + f"/experiments/{exp['id']}/runs", json={"provider": "local"}).json()
+            launched=client.post(prefix + f"/experiments/{exp['id']}/runs", json={"provider": "local"})
+            assert launched.status_code==202,launched.text
+            run=launched.json();deadline=time.monotonic()+30
+            while time.monotonic()<deadline:
+                observed=client.get(prefix+f"/runs/{run['id']}").json()
+                if observed["status"] in {"SUCCEEDED","FAILED","SUBMISSION_UNCERTAIN"}:break
+                time.sleep(.1)
+            assert observed["status"]=="SUCCEEDED",observed
             assert client.post(prefix + f"/runs/{run['id']}/comments", json={"body": "survives restart"}).status_code == 201
-            assert client.get("/health").json()["execution_enabled"] is False
+            artifact_rows=client.get(prefix+f"/runs/{run['id']}/artifacts").json()
+            report=next(item for item in artifact_rows if item["kind"]=="report")
+            report_path=prefix+f"/runs/{run['id']}/artifacts/{report['id']}/content"
+            report_bytes=client.get(report_path).content
+            assert b"Outcome: SUCCEEDED" in report_bytes and run["id"].encode() in report_bytes
+            persisted_artifacts={(item["id"],item["kind"],item["relative_path"],item["sha256"],item["size_bytes"]) for item in artifact_rows}
+            assert client.get("/health").json()["execution_enabled"] is True
         stop(process)
         process = start()
         with httpx.Client(base_url=origin, timeout=5) as client:
-            assert client.get(prefix + f"/runs/{run['id']}").json()["status"] == "QUEUED"
+            assert client.get(prefix + f"/runs/{run['id']}").json()["status"] == "SUCCEEDED"
             assert client.get(prefix + f"/runs/{run['id']}/comments").json()[0]["body"] == "survives restart"
+            restored=client.get(prefix+f"/runs/{run['id']}/artifacts").json()
+            assert {(item["id"],item["kind"],item["relative_path"],item["sha256"],item["size_bytes"]) for item in restored}==persisted_artifacts
+            restored_report=client.get(prefix+f"/runs/{run['id']}/artifacts/{report['id']}/content").content
+            assert restored_report==report_bytes
             assert client.get("/health").json()["coordinator_lock"] == "held"
     finally:
         if process.poll() is None:

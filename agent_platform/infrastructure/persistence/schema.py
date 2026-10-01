@@ -1,7 +1,7 @@
 """Small, app-managed SQLite migrations using only Python's sqlite3 module."""
 
 CATALOG_VERSION = 2
-WORKSPACE_VERSION = 2
+WORKSPACE_VERSION = 4
 
 
 def _migrate(connection, steps, target_version: int) -> None:
@@ -123,6 +123,20 @@ WORKSPACE_MIGRATIONS = [
         "ALTER TABLE jobs ADD COLUMN dedup_key TEXT",
         "CREATE UNIQUE INDEX jobs_dedup ON jobs(dedup_key) WHERE dedup_key IS NOT NULL",
         "CREATE INDEX jobs_lease ON jobs(state, leased_until, available_at)",
+    ],
+    [
+        "CREATE TABLE workspace_config (key TEXT PRIMARY KEY, value TEXT NOT NULL CHECK(json_valid(value)), updated_at TEXT NOT NULL)",
+        "CREATE TABLE requests (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, payload TEXT NOT NULL CHECK(json_valid(payload)))",
+        "CREATE INDEX requests_created ON requests(created_at DESC)",
+        "CREATE TABLE request_stages (id TEXT PRIMARY KEY, request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE, stage TEXT NOT NULL, state TEXT NOT NULL, updated_at TEXT NOT NULL, payload TEXT NOT NULL CHECK(json_valid(payload)))",
+        "CREATE INDEX request_stages_request ON request_stages(request_id, updated_at)",
+        "CREATE TABLE artifacts (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, kind TEXT NOT NULL, relative_path TEXT NOT NULL, sha256 TEXT NOT NULL, size_bytes INTEGER NOT NULL, created_at TEXT NOT NULL, metadata TEXT NOT NULL CHECK(json_valid(metadata)))",
+        "CREATE INDEX artifacts_run ON artifacts(run_id, created_at)",
+        "CREATE TABLE run_logs (run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, sequence INTEGER NOT NULL, created_at TEXT NOT NULL, level TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY(run_id,sequence))",
+        "CREATE TABLE run_execution (run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE, state TEXT NOT NULL, handle TEXT NOT NULL CHECK(json_valid(handle)), updated_at TEXT NOT NULL)",
+    ],
+    [
+        "CREATE TABLE run_log_ingestion (run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE, source_generation TEXT NOT NULL, source_cursor TEXT NOT NULL, updated_at TEXT NOT NULL)",
     ],
 ]
 

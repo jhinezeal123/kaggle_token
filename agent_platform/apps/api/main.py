@@ -1,26 +1,28 @@
 from __future__ import annotations
 
-import asyncio
 from contextlib import asynccontextmanager
 import json
 import logging
 from pathlib import Path
+import re
 import sqlite3
+import hashlib
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from agent_platform.apps.bootstrap import Platform
 from agent_platform.apps.settings import Settings
+from agent_platform.execution.bundle import RECIPES, load_verified, sha256
 from agent_platform.domain.enums import RunStatus
 from agent_platform.ports.errors import ApplicationError, ConflictError, NotFoundError, PermissionDeniedError
 from .auth import Actor, GitHubIdentity, actor, router as auth_router
-from .schemas import CommandRequest, CommentCreate, ExperimentCreate, MemberGrant, RunCreate, WorkspaceCreate
+from .schemas import AskCreate, CommentCreate, ExperimentCreate, MemberGrant, ResumeCreate, RunCreate, WorkspaceConfigUpdate, WorkspaceCreate
 
 logger = logging.getLogger(__name__)
 
@@ -58,11 +60,13 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     if current_settings is None or current_settings.auth_mode == "local":
         origins += ["http://127.0.0.1:8780", "http://127.0.0.1:5173", "http://localhost:5173"]
     app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=True,
-                       allow_methods=["GET", "POST"], allow_headers=["Content-Type", "X-AI-Lab-CSRF", "Idempotency-Key"])
+                       allow_methods=["GET", "POST", "PUT", "OPTIONS"], allow_headers=["Content-Type", "X-AI-Lab-CSRF", "Idempotency-Key"])
     app.include_router(auth_router())
     frontend = Path(__file__).resolve().parents[2] / "frontend" / "dist"
     if (frontend / "assets").is_dir():
         app.mount("/assets", StaticFiles(directory=frontend / "assets"), name="ui-assets")
+    if (frontend / "fonts").is_dir():
+        app.mount("/fonts", StaticFiles(directory=frontend / "fonts"), name="ui-fonts")
 
     def scoped(request, workspace_id, who, *, write=False, owner=False):
         current = request.app.state.platform
@@ -105,7 +109,7 @@ def create_app(*, platform=None, settings=None, github_identity=None):
         current.catalog.ping()
         return {"status": "ok", "persistence": "sqlite3", "auth_mode": current.settings.auth_mode,
                 "coordinator_lock": "held", "scheduler_running": current.scheduler.running,
-                "execution_enabled": False, "next_checkpoint": "M2 local execution",
+                "execution_enabled": True, "execution": "local recipes only",
                 "team_access_needs_live_validation": True}
 
     @app.get("/v1/me")
@@ -154,6 +158,34 @@ def create_app(*, platform=None, settings=None, github_identity=None):
         rt, _ = scoped(request, workspace_id, who)
         return jsonable_encoder(rt.experiments.list(workspace_id, limit=limit))
 
+    @app.get("/v1/workspaces/{workspace_id}/config")
+    def get_workspace_config(workspace_id: str, request: Request, who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who)
+        return rt.workbench.config()
+
+    @app.put("/v1/workspaces/{workspace_id}/config")
+    def put_workspace_config(workspace_id: str, body: WorkspaceConfigUpdate, request: Request, who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who, write=True)
+        return rt.workbench.save_config(body.model_dump())
+
+    @app.post("/v1/workspaces/{workspace_id}/requests", status_code=202)
+    def create_request(workspace_id: str, body: AskCreate, request: Request, who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who, write=True)
+        profile = body.agent_profile.strip()
+        return rt.workbench.create_request(workspace_id, who.id, body.text, body.task_kind, profile,
+            [("validate_request", "SUCCEEDED", "Request and task type validated"),
+             ("resolve_agent", "WAITING_USER", "No configured profile; no agent process was started")])
+
+    @app.get("/v1/workspaces/{workspace_id}/requests")
+    def list_requests(workspace_id: str, request: Request, limit: int = Query(100, ge=1, le=500), who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who)
+        return jsonable_encoder(rt.workbench.list_requests(limit))
+
+    @app.get("/v1/workspaces/{workspace_id}/requests/{request_id}")
+    def get_request(workspace_id: str, request_id: str, request: Request, who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who)
+        return jsonable_encoder(rt.workbench.get_request(workspace_id,request_id))
+
     @app.get("/v1/workspaces/{workspace_id}/experiments/{experiment_id}")
     def get_experiment(workspace_id: str, experiment_id: str, request: Request, who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who)
@@ -163,7 +195,127 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     def launch_run(workspace_id: str, experiment_id: str, body: RunCreate, request: Request,
                    idempotency_key: str | None = Header(default=None, max_length=160), who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who, write=True)
-        return jsonable_encoder(rt.runs.launch(experiment_id, actor_id=who.id, request_key=idempotency_key, **body.model_dump()))
+        experiment = rt.experiments.require(experiment_id)
+        if body.provider != "local":
+            raise HTTPException(status_code=422,detail="No execution adapter is configured for this provider; this checkpoint supports local CPU jobs only.")
+        if body.account_ref is not None or body.accelerator is not None:
+            raise HTTPException(status_code=422,detail="Local CPU execution does not accept provider account or accelerator selectors.")
+        recipe = experiment.config.get("recipe")
+        execution_spec = None
+        if not recipe:
+            raise HTTPException(status_code=422,detail="This experiment has no executable local recipe; configure a supported recipe and workload before starting a run.")
+        if recipe:
+            known = RECIPES.get(recipe)
+            relative_source = known[0] if known else experiment.config.get("workload_module")
+            if not relative_source:
+                raise ValueError("Declare a workload_module under agent_platform/workloads for this recipe")
+            if not isinstance(recipe,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}",recipe):
+                raise ValueError("Recipe must be a short declared identifier")
+            saved_config = experiment.config.get("run_config", {})
+            if not isinstance(saved_config, dict):
+                raise ValueError("run_config must be an object")
+            saved_subtype = saved_config.get("task_subtype", experiment.config.get("task_subtype"))
+            if saved_subtype is not None and saved_subtype not in {"Training", "EDA", "Processing", "Testing", "Other"}:
+                raise ValueError("Saved task_subtype is not supported")
+            effective_subtype = body.task_subtype if body.task_subtype is not None else saved_subtype
+            if effective_subtype is None:
+                effective_subtype = "Training" if known is None or known[1] == "TRAINING" else "Processing"
+            notebook_type = "TRAINING" if effective_subtype == "Training" else "ETC"
+            if known and ((known[1] == "TRAINING") != (notebook_type == "TRAINING")):
+                raise HTTPException(status_code=422, detail="Requested task subtype is incompatible with the experiment recipe")
+            effective_preflight = body.preflight if "preflight" in body.model_fields_set else saved_config.get("preflight", experiment.config.get("preflight", True))
+            if not isinstance(effective_preflight, bool):
+                raise ValueError("Saved preflight setting must be a boolean")
+            project_root = Path(__file__).resolve().parents[3]
+            relative_source = experiment.config.get("workload_module", relative_source)
+            source_path = (project_root / relative_source).resolve()
+            workload_root = (project_root / "agent_platform" / "workloads").resolve()
+            if workload_root not in source_path.parents or not source_path.is_file():
+                raise ValueError("The declared workload source is missing or outside the allowed workload directory")
+            workspace_config = rt.workbench.config()
+            evaluation = workspace_config.get("evaluation", {}) if notebook_type == "TRAINING" else {}
+            if notebook_type == "TRAINING" and not evaluation and recipe == "training.linear_synthetic":
+                evaluation = {"schema": "synthetic_mse", "version": "1", "metric": "mse", "direction": "minimize",
+                              "dataset": "deterministic synthetic data", "split": "held-out synthetic point", "scope": "single-point smoke",
+                              "seed": body.seed if body.seed is not None else experiment.config.get("run_config",{}).get("seed",17), "synthetic_data_policy": "explicitly synthetic; not competition evidence"}
+            if notebook_type == "TRAINING":
+                required = ("schema", "version", "metric", "direction", "dataset", "split", "scope", "seed", "synthetic_data_policy")
+                missing = [key for key in required if key not in evaluation or evaluation[key] is None or evaluation[key] == ""]
+                if missing: raise ValueError("Training evaluation schema is incomplete: " + ", ".join(missing))
+                if not isinstance(evaluation.get("metric"), str) or evaluation.get("direction") not in {"minimize", "maximize"}:
+                    raise ValueError("Training evaluation must declare a registered metric and minimize/maximize direction")
+            run_config = dict(saved_config)
+            run_config["steps"] = body.steps if body.steps is not None else run_config.get("steps",40)
+            run_config["seed"] = body.seed if body.seed is not None else run_config.get("seed",evaluation.get("seed",17))
+            source_files=experiment.config.get("source_files",[])
+            if not isinstance(source_files,list):raise ValueError("source_files must be a list of Python module paths")
+            source_hashes={}
+            for module_path in source_files:
+                if not isinstance(module_path,str) or not module_path.endswith(".py"):raise ValueError("source_files entries must be Python paths")
+                pinned=(project_root/module_path).resolve()
+                if workload_root not in pinned.parents or not pinned.is_file():raise ValueError("A declared helper module is missing or outside the allowed workload directory")
+                source_hashes[module_path]=sha256(pinned.read_bytes())
+            dependencies=experiment.config.get("dependencies",[])
+            if not isinstance(dependencies,list):raise ValueError("dependencies must be a list of hash-pinned local wheels")
+            pinned_dependencies=[]
+            for dependency in dependencies:
+                if not isinstance(dependency,dict) or not all(key in dependency for key in ("name","version","wheel_path")):raise ValueError("Each dependency requires name, version and wheel_path")
+                wheel=(project_root/dependency["wheel_path"]).resolve();wheelhouse=(project_root/"agent_platform"/"wheelhouse").resolve()
+                if wheelhouse not in wheel.parents or not wheel.is_file():raise ValueError("A dependency wheel is missing or outside the local wheelhouse")
+                pinned_dependencies.append({**dependency,"sha256":sha256(wheel.read_bytes())})
+            data_path=workspace_config.get("data",{}).get("path")
+            data_path_sha256=None
+            if data_path:
+                data_root=(project_root/"agent_platform"/"data").resolve();data_file=(project_root/data_path).resolve()
+                if data_root not in data_file.parents or not data_file.is_file():raise ValueError("The declared data file is missing or outside the approved local data directory")
+                data_path_sha256=sha256(data_file.read_bytes())
+            execution_spec = {"recipe": recipe, "source_sha256": sha256(source_path.read_bytes()),
+                "source_path": relative_source,
+                "source_files":source_files,"source_hashes":source_hashes,"dependencies":pinned_dependencies,
+                "result_schema":experiment.config.get("result_schema",workspace_config.get("evaluation",{}).get("result_schema")),
+                "workspace_id": workspace_id, "experiment_id": experiment_id, "notebook_type": notebook_type, "task_subtype": effective_subtype,
+                "config": run_config, "evaluation": evaluation, "baseline": workspace_config.get("baseline", {}),
+                "data_spec": workspace_config.get("data", {}), "data_path": data_path,"data_path_sha256":data_path_sha256,"preflight": effective_preflight,
+                "timeout_seconds": int(experiment.config.get("timeout_seconds",1800)),
+                "max_output_bytes": int(experiment.config.get("max_output_bytes",8_000_000))}
+        payload = body.model_dump(exclude={"preflight", "task_subtype", "steps", "seed"})
+        return jsonable_encoder(rt.runs.launch(experiment_id, actor_id=who.id, request_key=idempotency_key,
+            execution_spec=execution_spec, **payload))
+
+    @app.post("/v1/workspaces/{workspace_id}/runs/{run_id}/resume", status_code=202)
+    def resume_run(workspace_id: str, run_id: str, body: ResumeCreate, request: Request,
+                   idempotency_key: str | None = Header(default=None, max_length=160), who: Actor = Depends(actor)):
+        rt,_=scoped(request,workspace_id,who,write=True)
+        source=rt.runs.require(run_id)
+        if source.status not in {RunStatus.FAILED,RunStatus.CANCELLED}:
+            raise ConflictError("Resume requires a stopped FAILED or CANCELLED source run")
+        saved=rt.workbench.execution(run_id)
+        if not saved or not saved.bundle_ref:raise ConflictError("Source run has no pinned bundle to resume")
+        artifact=next((item for item in rt.workbench.artifacts(run_id) if item["kind"]=="checkpoint"),None)
+        if artifact is None:raise ConflictError("Source run has no verified training checkpoint")
+        relative=Path(artifact["relative_path"])
+        if relative.is_absolute() or ".." in relative.parts:raise ConflictError("Checkpoint artifact path is invalid")
+        bundle=Path(saved.bundle_ref).resolve();checkpoint=(bundle/relative).resolve()
+        if bundle not in checkpoint.parents or not checkpoint.is_file() or checkpoint.stat().st_size!=artifact["size_bytes"]:
+            raise ConflictError("Checkpoint artifact is missing or outside its immutable source bundle")
+        raw=checkpoint.read_bytes()
+        if sha256(raw)!=artifact["sha256"]:raise ConflictError("Checkpoint artifact failed its stored hash")
+        original_manifest=load_verified(bundle,saved.manifest_sha256)
+        if original_manifest.get("notebook_type")!="TRAINING":raise ConflictError("Only a training run with a matching resume recipe can resume")
+        record=json.loads(raw.decode("utf-8"));state=record.get("state")
+        state_bytes=json.dumps(state,sort_keys=True,separators=(",",":"),allow_nan=False).encode("utf-8")
+        if not isinstance(state,dict) or sha256(state_bytes)!=record.get("sha256"):
+            raise ConflictError("Checkpoint state hash is invalid")
+        for key,expected in (("code_sha256",original_manifest["source"]["sha256"]),("data_sha256",original_manifest["data_sha256"]),("evaluation_sha256",original_manifest["evaluation_sha256"]),("compatibility_sha256",original_manifest["compatibility_sha256"])):
+            if state.get(key)!=expected:raise ConflictError("Checkpoint does not match its pinned "+key)
+        execution_spec=dict(source.spec_snapshot.get("execution_spec",{}))
+        if not execution_spec:raise ConflictError("Source run has no immutable executable specification")
+        execution_spec["config"]={**execution_spec.get("config",{}),"steps":int(state.get("step",0))+body.additional_steps}
+        execution_spec.update(resume_state=state,parent_run_id=run_id,resume_bundle_ref=str(bundle),resume_manifest_sha256=saved.manifest_sha256,
+            logical_run_id=original_manifest.get("logical_run_id") or original_manifest.get("parent_run_id") or run_id)
+        return jsonable_encoder(rt.runs.launch(source.experiment_id,actor_id=who.id,provider=source.provider,
+            account_ref=None,accelerator=None,notes="Resumed from "+run_id,request_key=idempotency_key,
+            execution_spec=execution_spec))
 
     @app.get("/v1/workspaces/{workspace_id}/runs")
     def list_runs(workspace_id: str, request: Request, status: RunStatus | None = None,
@@ -175,6 +327,52 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     def get_run(workspace_id: str, run_id: str, request: Request, who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who)
         return jsonable_encoder(rt.runs.require(run_id))
+
+    @app.get("/v1/workspaces/{workspace_id}/runs/{run_id}/logs")
+    def run_logs(workspace_id: str, run_id: str, request: Request, after: int = Query(0, ge=0), limit: int = Query(500, ge=1, le=1000), who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who)
+        rt.runs.require(run_id)
+        return jsonable_encoder(rt.workbench.logs(run_id, after, limit))
+
+    @app.get("/v1/workspaces/{workspace_id}/runs/{run_id}/artifacts")
+    def run_artifacts(workspace_id: str, run_id: str, request: Request, who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who)
+        rt.runs.require(run_id)
+        return jsonable_encoder(rt.workbench.artifacts(run_id))
+
+    @app.get("/v1/workspaces/{workspace_id}/runs/{run_id}/compare/{other_run_id}")
+    def compare_run_records(workspace_id: str, run_id: str, other_run_id: str, request: Request, who: Actor = Depends(actor)):
+        from agent_platform.application.comparison import compare_runs
+        rt,_=scoped(request,workspace_id,who)
+        left=rt.runs.require(run_id);right=rt.runs.require(other_run_id)
+        if left.workspace_id!=workspace_id or right.workspace_id!=workspace_id:raise NotFoundError("Run comparison is scoped to one workspace")
+        return jsonable_encoder(compare_runs(left,right))
+
+    @app.get("/v1/workspaces/{workspace_id}/runs/{run_id}/artifacts/{artifact_id}/content")
+    def run_artifact_content(workspace_id: str, run_id: str, artifact_id: str, request: Request, who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who)
+        rt.runs.require(run_id)
+        record=next((item for item in rt.workbench.artifacts(run_id) if item["id"]==artifact_id),None)
+        execution=rt.workbench.execution(run_id)
+        if record is None or execution is None:
+            raise NotFoundError("Run artifact was not found")
+        relative=Path(record["relative_path"])
+        if relative.is_absolute() or ".." in relative.parts:
+            raise NotFoundError("Run artifact is not a downloadable bundle file")
+        root=Path(execution.bundle_ref).resolve()
+        target=(root/relative).resolve()
+        if root not in target.parents or not target.is_file() or target.stat().st_size!=record["size_bytes"]:
+            raise NotFoundError("Run artifact is missing or outside its immutable bundle")
+        digest=hashlib.sha256(target.read_bytes()).hexdigest()
+        if digest!=record["sha256"]:
+            raise ConflictError("Stored run artifact failed its pinned hash")
+        return FileResponse(target,filename=target.name)
+
+    @app.post("/v1/workspaces/{workspace_id}/runs/{run_id}/notes", status_code=204)
+    def run_note(workspace_id: str, run_id: str, body: CommentCreate, request: Request, who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who, write=True)
+        rt.runs.add_note(run_id, actor_id=who.id, body=body.body)
+        return None
 
     @app.post("/v1/workspaces/{workspace_id}/runs/{run_id}/cancel", status_code=202)
     def cancel_run(workspace_id: str, run_id: str, request: Request, who: Actor = Depends(actor)):
@@ -196,44 +394,17 @@ def create_app(*, platform=None, settings=None, github_identity=None):
 
     @app.get("/v1/workspaces/{workspace_id}/events")
     def events(workspace_id: str, request: Request, after_sequence: int = Query(0, ge=0),
-               limit: int = Query(200, ge=1, le=1000), who: Actor = Depends(actor)):
+               limit: int = Query(200, ge=1, le=1000), aggregate_id: str | None = None,
+               who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who)
-        return jsonable_encoder(rt.events.list(workspace_id, after_sequence=after_sequence, limit=limit))
+        return jsonable_encoder(rt.events.list(workspace_id, after_sequence=after_sequence, limit=limit, aggregate_id=aggregate_id))
 
-    @app.get("/v1/workspaces/{workspace_id}/events/stream")
-    async def stream(workspace_id: str, request: Request, after_sequence: int = Query(0, ge=0),
-                     last_event_id: str | None = Header(default=None), who: Actor = Depends(actor)):
-        current = request.app.state.platform
-        await asyncio.to_thread(current.catalog.authorize, workspace_id, who.id)
-        try:
-            cursor = max(after_sequence, int(last_event_id or 0))
-        except ValueError:
-            raise HTTPException(400, "Invalid Last-Event-ID cursor")
-
-        async def feed():
-            nonlocal cursor
-            while not await request.is_disconnected():
-                # Re-check revoked sessions/membership on the stream; no permanent authorization snapshot.
-                try:
-                    await asyncio.to_thread(actor, request)
-                    await asyncio.to_thread(current.catalog.authorize, workspace_id, who.id)
-                except (HTTPException, ApplicationError):
-                    return
-                rt = await asyncio.to_thread(current.workspace, workspace_id)
-                rows = await asyncio.to_thread(rt.events.list, workspace_id, after_sequence=cursor, limit=200)
-                for event in rows:
-                    yield event_frame(event)
-                    cursor = event.sequence
-                if not rows:
-                    yield ": keepalive\n\n"
-                    await asyncio.sleep(1)
-        return StreamingResponse(feed(), media_type="text/event-stream",
-                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
-
-    @app.post("/v1/workspaces/{workspace_id}/commands")
-    def command(workspace_id: str, body: CommandRequest, request: Request, who: Actor = Depends(actor)):
-        scoped(request, workspace_id, who, write=True)
-        raise HTTPException(503, "Natural-language agents are not configured yet; checkpoint M4 and its setup gate remain open")
+    @app.post("/v1/workspaces/{workspace_id}/commands", status_code=202)
+    def command(workspace_id: str, body: AskCreate, request: Request, who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who, write=True)
+        return rt.workbench.create_request(workspace_id, who.id, body.text, body.task_kind, body.agent_profile,
+            [("validate_request", "SUCCEEDED", "Request and task type validated"),
+             ("resolve_agent", "WAITING_USER", "An owner must configure and authorize a local agent CLI profile, then select it for this request; the connector is not enabled yet.")])
 
     return app
 

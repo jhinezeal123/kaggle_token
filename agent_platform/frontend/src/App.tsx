@@ -1,192 +1,211 @@
-import {FormEvent, useEffect, useMemo, useRef, useState} from "react";
-import {API, ApiError, eventStream, Experiment, request, Run, setCSRF, Workspace, workspacePath} from "./api";
+import {FormEvent, useCallback, useEffect, useMemo, useRef, useState} from "react";
+import {API, Experiment, request, Run, setCSRF, Workspace, workspacePath} from "./api";
 
-const ACTIVE_RUN_STATUSES = ["QUEUED", "STARTING", "SUBMISSION_UNCERTAIN", "RUNNING", "CANCEL_REQUESTED"];
-
-function eta(seconds?: number | null) {
-  if (seconds == null) return "ETA —";
-  const m = Math.ceil(seconds / 60);
-  return m < 60 ? `ETA ${m}m` : `ETA ${Math.floor(m / 60)}h ${m % 60}m`;
+type Section = "Experiments" | "Resources" | "Settings";
+type Identity = {id:string; csrf_token:string|null; mode:string};
+type Config = {baseline:Record<string, unknown>; data:Record<string, unknown>; evaluation:Record<string, unknown>};
+type LogPage = {items:Array<{sequence:number;created_at:string;level:string;text:string}>;next_cursor:number;gap?:boolean;retained_from?:number};
+type Artifact = {id:string;kind:string;relative_path:string;sha256:string;size_bytes:number;metadata:string|Record<string,unknown>};
+type RequestRecord = {id:string;text:string;task_kind:string;status:string;waiting_reason?:string;required_action?:string;stages:Array<{stage:string;state:string;detail:string}>};
+type EventRecord = {sequence:number;aggregate_id:string;event_type:string;created_at:string;payload:Record<string,unknown>};
+const ACTIVE = new Set(["QUEUED","STARTING","RUNNING","CANCEL_REQUESTED","SUBMISSION_UNCERTAIN"]);
+const EMPTY_CONFIG: Config = {baseline:{},data:{},evaluation:{}};
+const objectText = (value:Record<string,unknown>) => JSON.stringify(value,null,2);
+const time = (value?:string|null) => value ? new Date(value).toLocaleString([], {dateStyle:"medium",timeStyle:"short"}) : "—";
+const prettyJson=(value:unknown)=>JSON.stringify(value??{},null,2);
+async function readBoundedText(path:string,limit=500_000,timeoutMs=10_000){
+  const controller=new AbortController(),timeout=window.setTimeout(()=>controller.abort(),timeoutMs);
+  try{
+    const response=await fetch(API+path,{credentials:"include",signal:controller.signal});
+    if(!response.ok)throw new Error(`Artifact request failed (${response.status})`);
+    if(!response.body)throw new Error("Artifact preview stream is unavailable");
+    const reader=response.body.getReader(),chunks:Uint8Array[]=[];let size=0,truncated=false;
+    try{while(size<=limit){const {done,value}=await reader.read();if(done)break;const take=Math.min(value.byteLength,Math.max(0,limit-size));if(take){chunks.push(value.slice(0,take));size+=take;}if(take<value.byteLength){truncated=true;await reader.cancel();break;}}}
+    finally{reader.releaseLock();}
+    const bytes=new Uint8Array(size);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.byteLength;}
+    return new TextDecoder().decode(bytes)+(truncated?"\n\n[Preview truncated at the local size limit.]":"");
+  }catch(error){if(controller.signal.aborted)throw new Error("Artifact preview timed out after 10 seconds.");throw error;}
+  finally{window.clearTimeout(timeout);}
 }
+function unifiedChange(before:string,after:string){const a=before.split("\n"),b=after.split("\n");let start=0;while(start<a.length&&start<b.length&&a[start]===b[start])start++;let suffix=0;while(suffix<a.length-start&&suffix<b.length-start&&a[a.length-1-suffix]===b[b.length-1-suffix])suffix++;return ["--- previous pinned source","+++ selected pinned source",...a.slice(start,a.length-suffix).map(x=>"-"+x),...b.slice(start,b.length-suffix).map(x=>"+"+x)].join("\n");}
 
-function RunCard({run, experiment, refresh}: {run: Run; experiment?: Experiment; refresh: () => void}) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const active = ACTIVE_RUN_STATUSES.includes(run.status);
-  async function cancel() {
-    setBusy(true); setError("");
-    try {
-      await request(`${workspacePath(run.workspace_id)}/runs/${run.id}/cancel`, {method: "POST"});
-      refresh();
-    } catch (e) { setError((e as Error).message); }
-    finally { setBusy(false); }
-  }
-  return <article className="run-card">
-    <div className="run-head">
-      <div>
-        <div className="eyebrow">{run.id.slice(0, 12)}</div>
-        <h3>{experiment?.name || run.experiment_id}</h3>
-      </div>
-      <span className={`status status-${run.status.toLowerCase()}`}>{run.status}</span>
-    </div>
-    <p className="idea">{experiment?.change_summary || "No change summary yet"}</p>
-    <div className="progress"><span style={{width: `${Math.round((run.progress || 0) * 100)}%`}} /></div>
-    <div className="stats">
-      <span>{run.progress == null ? "progress —" : `${Math.round(run.progress * 100)}%`}</span>
-      <span>{eta(run.eta_seconds)}</span>
-      <span>{run.primary_metric_name ? `${run.primary_metric_name} ${run.primary_metric_value?.toFixed(5) ?? "—"}` : "metric —"}</span>
-    </div>
-    <div className="meta">
-      <span>{run.provider} / {run.account_ref || "auto"} / {run.accelerator || "default"}</span>
-      <span>by {run.requested_by}</span>
-      <span>validation: {experiment?.validation_scope || "—"}</span>
-    </div>
-    {run.notes && <div className="note">{run.notes}</div>}
-    {run.error_message && <div className="error-inline">{run.error_message}</div>}
-    {run.status === "SUBMISSION_UNCERTAIN" && <div className="warning-inline" role="status">
-      Check this exact provider submission before retrying or requesting cancellation.
-    </div>}
-    {error && <div className="error-inline" role="alert">{error}</div>}
-    {active && run.status !== "SUBMISSION_UNCERTAIN" && <button className="secondary danger" disabled={busy || run.status === "CANCEL_REQUESTED"} onClick={cancel}>{busy ? "Requesting…" : run.status === "CANCEL_REQUESTED" ? "Awaiting confirmation" : "Cancel"}</button>}
-  </article>;
-}
+function Metric({label,value}:{label:string;value:React.ReactNode}) { return <div className="metric"><span>{label}</span><strong>{value}</strong></div>; }
 
 export default function App() {
-  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
-  const [workspaceId, setWorkspaceId] = useState("");
-  const [runs, setRuns] = useState<Run[]>([]);
-  const [experiments, setExperiments] = useState<Experiment[]>([]);
-  const [page, setPage] = useState("overview");
-  const [mode, setMode] = useState("");
-  const [workspaceName, setWorkspaceName] = useState("");
-  const [workspaceSlug, setWorkspaceSlug] = useState("");
-  const [creating, setCreating] = useState(false);
-  const [refreshing, setRefreshing] = useState(true);
-  const [loadingWorkspace, setLoadingWorkspace] = useState(false);
-  const [signInRequired, setSignInRequired] = useState(false);
-  const currentWorkspace = useRef(workspaceId);
-  currentWorkspace.current = workspaceId;
-  const [error, setError] = useState("");
+  const [identity,setIdentity]=useState<Identity|null>(null),[workspaces,setWorkspaces]=useState<Workspace[]>([]),[workspaceId,setWorkspaceId]=useState("");
+  const [experiments,setExperiments]=useState<Experiment[]>([]),[runs,setRuns]=useState<Run[]>([]),[requests,setRequests]=useState<RequestRecord[]>([]);
+  const [section,setSection]=useState<Section>("Experiments"),[config,setConfig]=useState<Config>(EMPTY_CONFIG),[draftConfig,setDraftConfig]=useState<Config>(EMPTY_CONFIG);
+  const [resourceText,setResourceText]=useState({baseline:"{}",data:"{}",evaluation:"{}"});
+  const [resourceTab,setResourceTab]=useState<"overview"|"baseline"|"data"|"evaluation">("overview"),[resourceDirty,setResourceDirty]=useState(false);
+  const [selectedRun,setSelectedRun]=useState(""),[logs,setLogs]=useState<LogPage["items"]>([]),[artifacts,setArtifacts]=useState<Artifact[]>([]),[comments,setComments]=useState<Array<{body:string;author_id:string;created_at:string}>>([]),[logCursor,setLogCursor]=useState(0),[logsOpen,setLogsOpen]=useState(false),[logGap,setLogGap]=useState<number|null>(null);
+  const [timeline,setTimeline]=useState<EventRecord[]>([]),[artifactPreview,setArtifactPreview]=useState<{name:string;text:string}|null>(null),[runSearch,setRunSearch]=useState(""),[commentDraft,setCommentDraft]=useState("");
+  const [compareOpen,setCompareOpen]=useState(false),[sourceDiff,setSourceDiff]=useState("");
+  const [comparisonVerdict,setComparisonVerdict]=useState<Record<string,unknown>|null>(null);
+  const [comparisonRunId,setComparisonRunId]=useState("");
+  const [previewPendingId,setPreviewPendingId]=useState<string|null>(null),[diffPending,setDiffPending]=useState(false);
+  const [theme,setTheme]=useState<"dark"|"light">("dark"),[busy,setBusy]=useState(false),[error,setError]=useState(""),[notice,setNotice]=useState("");
+  const [lastUpdated,setLastUpdated]=useState<number|null>(null),[connected,setConnected]=useState(false);
+  const [wsName,setWsName]=useState(""),[wsSlug,setWsSlug]=useState(""),[expName,setExpName]=useState(""),[expObjective,setExpObjective]=useState(""),[recipe,setRecipe]=useState("training.linear_synthetic"),[notebookType,setNotebookType]=useState<"TRAINING"|"ETC">("TRAINING"),[taskSubtype,setTaskSubtype]=useState("Training"),[steps,setSteps]=useState(40),[preflight,setPreflight]=useState(true);
+  const [ask,setAsk]=useState(""),[askType,setAskType]=useState("TRAINING"),[note,setNote]=useState("");
+  const launchKeys=useRef(new Map<string,string>());
+  const resourceDirtyRef=useRef(false);
+  const active=runs.filter(run=>ACTIVE.has(run.status)),history=runs.filter(run=>!ACTIVE.has(run.status));
+  const selected=useMemo(()=>runs.find(run=>run.id===selectedRun),[runs,selectedRun]);
+  const selectedSpec=(selected?.spec_snapshot?.execution_spec||{}) as Record<string,unknown>;
+  const selectedIsEtc=Boolean((selectedSpec.notebook_type&&selectedSpec.notebook_type!=="TRAINING")||(selectedSpec.task_subtype&&selectedSpec.task_subtype!=="Training"));
+  const comparisonCandidates=selected?runs.filter(run=>run.id!==selected.id&&run.status==="SUCCEEDED").sort((a,b)=>b.created_at.localeCompare(a.created_at)):[];
+  const comparePeer=comparisonCandidates.find(run=>run.id===comparisonRunId)||comparisonCandidates.find(run=>run.experiment_id===selected?.experiment_id)||comparisonCandidates[0];
+  const selectionRef=useRef({workspaceId,selectedRun,comparisonId:comparePeer?.id||""});selectionRef.current={workspaceId,selectedRun,comparisonId:comparePeer?.id||""};
+  const previewRequestRef=useRef(0),diffRequestRef=useRef(0);
+  const comparable=Boolean(comparisonVerdict?.comparable);
+  const metricHistory=selected?.primary_metric_name?timeline.flatMap(event=>{const values=event.payload.metrics as Record<string,unknown>|undefined;const value=values?.[selected.primary_metric_name!];return typeof value==="number"&&Number.isFinite(value)?[value]:[]}):[];
+  const latestMeasurement=timeline.filter(event=>event.event_type==="run.observed"&&typeof event.payload.observed_at==="string").at(-1)?.payload.observed_at as string|undefined;
+  const measurementAge=latestMeasurement?Math.max(0,Math.floor((Date.now()-new Date(latestMeasurement).getTime())/1000)):null;
+  const visibleArtifacts=artifacts.filter(item=>!new Set(["bundle","manifest","harness","source-module","dependency-lock","bundle-file"]).has(item.kind));
+  const technicalArtifacts=artifacts.filter(item=>!visibleArtifacts.includes(item));
+  const filteredRuns=[...active,...history].filter(run=>`${run.id} ${run.status} ${experiments.find(e=>e.id===run.experiment_id)?.name||""}`.toLowerCase().includes(runSearch.toLowerCase()));
+  const workspaceRef=useRef(workspaceId);workspaceRef.current=workspaceId;const logCursorRef=useRef(logCursor);logCursorRef.current=logCursor;const timelineCursorRef=useRef(0);
+  const chosenWorkspace=workspaces.find(workspace=>workspace.id===workspaceId);
+  const label=chosenWorkspace?.name || "Select workspace";
+  const base=workspacePath(workspaceId);
+  const refreshInFlight=useRef(new Set<string>());
 
-  const expMap = useMemo(() => new Map(experiments.map(x => [x.id, x])), [experiments]);
-
-  async function loadBase() {
+  const refresh=useCallback(async(id=workspaceRef.current)=>{
+    if(!id||refreshInFlight.current.has(id))return;
+    refreshInFlight.current.add(id);
     try {
-      const identity = await request<{id: string; csrf_token: string | null; mode: string}>("/v1/me");
-      setCSRF(identity.csrf_token); setMode(identity.mode); setSignInRequired(false);
-      const ws = await request<Workspace[]>("/v1/workspaces");
-      setWorkspaces(ws);
-      const selected = ws.some(w => w.id === currentWorkspace.current) ? currentWorkspace.current : ws[0]?.id || "";
-      setWorkspaceId(selected);
-      return selected;
-    } catch (e) {
-      setSignInRequired(e instanceof ApiError && e.status === 401);
-      setError((e as Error).message);
-      return "";
-    }
+    const [e,r,q,c]=await Promise.all([
+      request<Experiment[]>(`${workspacePath(id)}/experiments`),request<Run[]>(`${workspacePath(id)}/runs?limit=500`),
+      request<RequestRecord[]>(`${workspacePath(id)}/requests?limit=50`),request<Config>(`${workspacePath(id)}/config`),
+    ]);
+    if(id!==workspaceRef.current)return;
+    const next={...EMPTY_CONFIG,...c};setExperiments(e);setRuns(r);setRequests(q);setConfig(next);
+    if(!resourceDirtyRef.current){setDraftConfig(next);setResourceText({baseline:objectText(next.baseline),data:objectText(next.data),evaluation:objectText(next.evaluation)});}
+    setConnected(true);setLastUpdated(Date.now());
+    } finally {refreshInFlight.current.delete(id);}
+  },[]);
+  const refreshAll=useCallback(async()=>{
+    setBusy(true);setError("");
+    try {const who=await request<Identity>("/v1/me");setCSRF(who.csrf_token);setIdentity(who);const list=await request<Workspace[]>("/v1/workspaces");setWorkspaces(list);const next=list.some(w=>w.id===workspaceId)?workspaceId:(list[0]?.id||"");if(next!==workspaceRef.current)selectWorkspace(next);if(next)await refresh(next);}
+    catch(e){setConnected(false);setError((e as Error).message);}
+    finally{setBusy(false);}
+  },[workspaceId,refresh]);
+  useEffect(()=>{void refreshAll();},[]);
+  function selectWorkspace(id:string){workspaceRef.current=id;resourceDirtyRef.current=false;setResourceDirty(false);setWorkspaceId(id);setExperiments([]);setRuns([]);setRequests([]);setConfig(EMPTY_CONFIG);setDraftConfig(EMPTY_CONFIG);setResourceText({baseline:"{}",data:"{}",evaluation:"{}"});setSelectedRun("");setLogs([]);setLogGap(null);setArtifacts([]);setComments([]);setTimeline([]);setLogCursor(0);logCursorRef.current=0;timelineCursorRef.current=0;}
+  useEffect(()=>{resourceDirtyRef.current=false;setResourceDirty(false);setSelectedRun("");setLogs([]);setLogGap(null);setArtifacts([]);setComments([]);setLogCursor(0);logCursorRef.current=0;timelineCursorRef.current=0;},[workspaceId]);
+  useEffect(()=>{
+    if(!workspaceId)return;let alive=true;
+    const poll=()=>{if(document.visibilityState==="visible")void refresh(workspaceId).catch(e=>{if(alive){setConnected(false);setError((e as Error).message);}});};
+    poll();const id=window.setInterval(poll,active.length?3000:10000);
+    return()=>{alive=false;window.clearInterval(id);};
+  },[workspaceId,active.length,refresh]);
+  useEffect(()=>{
+    previewRequestRef.current++;setPreviewPendingId(null);setArtifactPreview(null);
+    if(!workspaceId||!selectedRun)return;let alive=true,polling=false;logCursorRef.current=0;timelineCursorRef.current=0;setLogs([]);setLogGap(null);setLogCursor(0);setArtifacts([]);setComments([]);setTimeline([]);setLogsOpen(false);
+    const poll=async()=>{if(document.visibilityState!=="visible"||polling)return;polling=true;try{
+      const after=logCursorRef.current,eventAfter=timelineCursorRef.current;const [page,files,notes,events]=await Promise.all([request<LogPage>(`${base}/runs/${selectedRun}/logs?after=${after}&limit=500`),request<Artifact[]>(`${base}/runs/${selectedRun}/artifacts`),request<typeof comments>(`${base}/runs/${selectedRun}/comments`),request<EventRecord[]>(`${base}/events?aggregate_id=${encodeURIComponent(selectedRun)}&after_sequence=${eventAfter}&limit=200`)]);
+      if(!alive)return;setLogs(old=>[...old,...page.items].slice(-500));if(page.gap)setLogGap(page.retained_from||null);setLogCursor(page.next_cursor);setArtifacts(files);setComments(notes);if(events.length){timelineCursorRef.current=events[events.length-1].sequence;setTimeline(old=>[...old,...events].slice(-500));}setConnected(true);setLastUpdated(Date.now());
+    }catch(e){if(alive){setConnected(false);setError((e as Error).message);}}finally{polling=false;}};
+    void poll();const timer=window.setInterval(()=>void poll(),3000);
+    return()=>{alive=false;window.clearInterval(timer);};
+  },[workspaceId,selectedRun,base]);
+  useEffect(()=>()=>{previewRequestRef.current++;diffRequestRef.current++;},[]);
+  useEffect(()=>{setComparisonRunId("");setComparisonVerdict(null);setSourceDiff("");setCompareOpen(false);},[selected?.id]);
+  useEffect(()=>{
+    let alive=true;diffRequestRef.current++;setDiffPending(false);setComparisonVerdict(null);setSourceDiff("");setCompareOpen(false);
+    if(!selected||!comparePeer)return ()=>{alive=false;};
+    request<Record<string,unknown>>(`${workspacePath(workspaceId)}/runs/${comparePeer.id}/compare/${selected.id}`).then(value=>{if(alive)setComparisonVerdict(value);}).catch(()=>{if(alive)setComparisonVerdict({comparable:false,reason:"Comparison contract could not be loaded"});});
+    return()=>{alive=false;};
+  },[workspaceId,selected?.id,comparePeer?.id]);
+
+  async function action(work:()=>Promise<unknown>,success?:string){if(busy)return;setBusy(true);setError("");setNotice("");try{await work();if(success)setNotice(success);await refresh();}catch(e){setError((e as Error).message);}finally{setBusy(false);}}
+  async function createWorkspace(e:FormEvent){e.preventDefault();await action(async()=>{const ws=await request<Workspace>("/v1/workspaces",{method:"POST",body:JSON.stringify({name:wsName,slug:wsSlug})});setWorkspaces(old=>[...old,ws]);selectWorkspace(ws.id);setWsName("");setWsSlug("");},"Workspace created");}
+  async function createExperiment(e:FormEvent){e.preventDefault();if(!workspaceId)return;await action(async()=>{
+    await request(`${base}/experiments`,{method:"POST",body:JSON.stringify({name:expName,objective:expObjective,change_summary:"Local CPU recipe",validation_scope:"Pinned bundle and local preflight",code_ref:`local:${recipe}`,config:{recipe,notebook_type:notebookType,task_subtype:taskSubtype,run_config:{steps,preflight,task_subtype:taskSubtype}}})});setExpName("");setExpObjective("");
+  },"Experiment saved");}
+  async function launch(exp:Experiment){const key=launchKeys.current.get(exp.id)||crypto.randomUUID();launchKeys.current.set(exp.id,key);await action(async()=>{const expRecipe=String(exp.config?.recipe||"training.linear_synthetic"),runConfig=(exp.config?.run_config||{}) as Record<string,unknown>;const result=await request<Run>(`${base}/experiments/${exp.id}/runs`,{method:"POST",headers:{"Idempotency-Key":key},body:JSON.stringify({provider:"local",steps:Number(runConfig.steps??40),seed:Number(runConfig.seed??17),preflight:runConfig.preflight!==false,task_subtype:String(runConfig.task_subtype||exp.config?.task_subtype||(expRecipe.startsWith("etc.")?"Processing":"Training"))})});launchKeys.current.delete(exp.id);setSelectedRun(result.id);setSection("Experiments");},"Run queued with a pinned local bundle");}
+  async function saveConfig(e:FormEvent){e.preventDefault();await action(async()=>{const parsed:Config={baseline:JSON.parse(resourceText.baseline),data:JSON.parse(resourceText.data),evaluation:JSON.parse(resourceText.evaluation)};if(Object.values(parsed).some(v=>!v||typeof v!=="object"||Array.isArray(v)))throw new Error("Each resource must be a JSON object");const next=await request<Config>(`${base}/config`,{method:"PUT",body:JSON.stringify(parsed)});const merged={...EMPTY_CONFIG,...next};setConfig(merged);setDraftConfig(merged);setResourceText({baseline:objectText(merged.baseline),data:objectText(merged.data),evaluation:objectText(merged.evaluation)});resourceDirtyRef.current=false;setResourceDirty(false);},"Workspace resources saved");}
+  async function submitAsk(e:FormEvent){e.preventDefault();await action(async()=>{await request(`${base}/requests`,{method:"POST",body:JSON.stringify({text:ask,task_kind:askType})});setAsk("");},"Request saved; agent execution is not configured");}
+  async function cancel(run:Run){await action(()=>request(`${base}/runs/${run.id}/cancel`,{method:"POST"}),"Cancellation requested; waiting for process confirmation");}
+  async function resumeRun(run:Run){const key=launchKeys.current.get("resume:"+run.id)||crypto.randomUUID();launchKeys.current.set("resume:"+run.id,key);await action(async()=>{const next=await request<Run>(`${base}/runs/${run.id}/resume`,{method:"POST",headers:{"Idempotency-Key":key},body:JSON.stringify({additional_steps:steps})});launchKeys.current.delete("resume:"+run.id);setSelectedRun(next.id);},"Checkpoint resume queued as a linked run");}
+  async function addNote(e:FormEvent){e.preventDefault();if(!selectedRun)return;await action(async()=>{await request(`${base}/runs/${selectedRun}/notes`,{method:"POST",body:JSON.stringify({body:note})});setNote("");},"Note added");}
+  async function addComment(e:FormEvent){
+    e.preventDefault();if(!selectedRun)return;const runId=selectedRun,scope=workspaceId,draft=commentDraft;
+    await action(async()=>{await request(`${workspacePath(scope)}/runs/${runId}/comments`,{method:"POST",body:JSON.stringify({body:draft})});if(selectionRef.current.workspaceId!==scope||selectionRef.current.selectedRun!==runId)return;setCommentDraft("");const next=await request<typeof comments>(`${workspacePath(scope)}/runs/${runId}/comments`);if(selectionRef.current.workspaceId===scope&&selectionRef.current.selectedRun===runId)setComments(next);},"Comment added");
+  }
+  async function previewArtifact(a:Artifact){
+    const runId=selectedRun,scope=workspaceId,comparisonId=comparePeer?.id||"",token=++previewRequestRef.current,requestScope=()=>token===previewRequestRef.current&&selectionRef.current.workspaceId===scope&&selectionRef.current.selectedRun===runId&&selectionRef.current.comparisonId===comparisonId;
+    setError("");setPreviewPendingId(a.id);setArtifactPreview({name:a.relative_path,text:"Loading artifact preview…"});
+    try{const text=await readBoundedText(`${workspacePath(scope)}/runs/${runId}/artifacts/${encodeURIComponent(a.id)}/content`);if(requestScope())setArtifactPreview({name:a.relative_path,text});}
+    catch(e){if(requestScope()){const message=(e as Error).message;setError(message);setArtifactPreview({name:a.relative_path,text:`Preview unavailable: ${message}`});}}
+    finally{if(requestScope())setPreviewPendingId(null);}
+  }
+  async function showSourceDiff(){
+    if(!selected||!comparePeer)return;
+    const currentRun=selected.id,candidate=comparePeer.id,scope=workspaceId,token=++diffRequestRef.current,deadline=Date.now()+15_000;
+    const stillCurrent=()=>token===diffRequestRef.current&&selectionRef.current.workspaceId===scope&&selectionRef.current.selectedRun===currentRun&&selectionRef.current.comparisonId===candidate;
+    setError("");setDiffPending(true);setCompareOpen(true);setSourceDiff("Loading pinned source and configuration diff…");
+    try{
+      const [verdict,older,newer]=await Promise.all([request<Record<string,unknown>>(`${workspacePath(scope)}/runs/${candidate}/compare/${currentRun}`,undefined,10_000),request<Artifact[]>(`${workspacePath(scope)}/runs/${candidate}/artifacts`,undefined,10_000),request<Artifact[]>(`${workspacePath(scope)}/runs/${currentRun}/artifacts`,undefined,10_000)]);
+      if(!stillCurrent())return;setComparisonVerdict(verdict);
+      const relevant=(items:Artifact[])=>items.filter(item=>item.kind==="config"||item.relative_path==="workload.py"||item.relative_path.startsWith("source/"));
+      const leftByPath=new Map(relevant(older).map(item=>[item.relative_path,item])),rightByPath=new Map(relevant(newer).map(item=>[item.relative_path,item]));
+      const paths=[...new Set([...leftByPath.keys(),...rightByPath.keys()])].sort().slice(0,16),sections:string[]=[];let total=0;
+      for(const path of paths){
+        if(!stillCurrent())return;if(Date.now()>=deadline)throw new Error("Source/config diff timed out after 15 seconds.");const a=leftByPath.get(path),b=rightByPath.get(path);
+        const fetchText=async(runId:string,item?:Artifact)=>item?readBoundedText(`${workspacePath(scope)}/runs/${runId}/artifacts/${encodeURIComponent(item.id)}/content`,250_000,Math.min(10_000,Math.max(1,deadline-Date.now()))):"";
+        const [before,after]=await Promise.all([fetchText(candidate,a),fetchText(currentRun,b)]);if(!stillCurrent())return;
+        total+=before.length+after.length;if(total>1_000_000){sections.push("[Diff truncated at the aggregate local size limit.]");break;}
+        if(before!==after)sections.push(unifiedChange(before,after).replace("--- previous pinned source",`--- comparison candidate ${path}`).replace("+++ selected pinned source",`+++ selected run ${path}`));
+      }
+      if(paths.length===16&&(leftByPath.size>16||rightByPath.size>16))sections.push("[Only the first 16 pinned source/config files are shown.]");
+      if(stillCurrent()){setSourceDiff(sections.join("\n\n")||"Pinned source, helper modules and configuration are identical.");setCompareOpen(true);}
+    }catch(e){if(stillCurrent()){const message=(e as Error).message;setError(message);setSourceDiff(`Diff unavailable: ${message}`);setCompareOpen(true);}}
+    finally{if(stillCurrent())setDiffPending(false);}
   }
 
-  async function refreshAll() {
-    setRefreshing(true); setError("");
-    try { const selected = await loadBase(); if (selected) await refreshWorkspace(selected); }
-    finally { setRefreshing(false); }
-  }
-
-  async function createWorkspace(e: FormEvent) {
-    e.preventDefault(); setCreating(true); setError("");
-    try {
-      const workspace = await request<Workspace>("/v1/workspaces", {method: "POST", body: JSON.stringify({name: workspaceName, slug: workspaceSlug})});
-      setWorkspaces(current => [...current, workspace]); setWorkspaceId(workspace.id);
-      setWorkspaceName(""); setWorkspaceSlug("");
-    } catch (e) { setError((e as Error).message); }
-    finally { setCreating(false); }
-  }
-
-  async function refreshWorkspace(id = workspaceId) {
-    if (!id) return;
-    try {
-      const [r, e] = await Promise.all([
-        request<Run[]>(`${workspacePath(id)}/runs`),
-        request<Experiment[]>(`${workspacePath(id)}/experiments`),
-      ]);
-      if (currentWorkspace.current === id) { setRuns(r); setExperiments(e); }
-    } catch (e) { if (currentWorkspace.current === id) setError((e as Error).message); }
-  }
-
-  useEffect(() => { refreshAll(); }, []);
-  useEffect(() => {
-    if (!workspaceId) return;
-    setRuns([]); setExperiments([]); setLoadingWorkspace(true);
-    refreshWorkspace(workspaceId).finally(() => {if (currentWorkspace.current === workspaceId) setLoadingWorkspace(false);});
-    const stream = eventStream(workspaceId);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    stream.addEventListener("update", () => {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => refreshWorkspace(workspaceId), 250);
-    });
-    const fallback = setInterval(() => {if (stream.readyState !== EventSource.OPEN) refreshWorkspace(workspaceId);}, 10000);
-    return () => {stream.close(); clearTimeout(timer); clearInterval(fallback);};
-  }, [workspaceId]);
-
-  const active = runs.filter(r => ACTIVE_RUN_STATUSES.includes(r.status));
-  const history = runs.filter(r => !active.includes(r));
-
-  return <div className="shell">
-    <aside>
-      <div className="brand">AI LAB <small>preview</small></div>
-      <nav>
-        <button className={`nav ${page === "overview" ? "active" : ""}`} onClick={() => setPage("overview")}>Overview</button>
-        <button className={`nav ${page === "experiments" ? "active" : ""}`} onClick={() => setPage("experiments")}>Experiments</button>
-      </nav>
-      <div className="compute">
-        <div className="section-title">Session</div>
-        <p>{mode === "local" ? "Local single-user" : mode === "github" ? "GitHub team" : signInRequired ? "Sign-in required" : "Connecting…"}</p>
-      </div>
+  return <div className={`app theme-${theme}`}>
+    <aside className="rail" aria-label="Primary navigation">
+      <div className="brand"><span className="brand-mark" aria-hidden="true">◈</span><span>AILAB<small>LOCAL WORKBENCH</small></span></div>
+      <div className="workspace-picker"><label htmlFor="workspace">WORKSPACE</label><select id="workspace" value={workspaceId} onChange={e=>selectWorkspace(e.target.value)}><option value="">Select workspace</option>{workspaces.map(ws=><option key={ws.id} value={ws.id}>{ws.name}</option>)}</select></div>
+      <nav className="nav-group">{(["Experiments","Resources","Settings"] as Section[]).map((item,index)=><button key={item} className={`nav-item ${section===item?"active":""}`} aria-current={section===item?"page":undefined} onClick={()=>setSection(item)}><span className="nav-icon" aria-hidden="true">{["◫","▤","⚙"][index]}</span>{item}</button>)}</nav>
+      <div className="rail-spacer"/><div className="coordinator"><i className={`live-dot ${connected?"":"offline"}`}/><div><strong>Local coordinator</strong><small>{connected?(identity?.mode==="local"?"Connected · SQLite":"Connected"):"Offline · retrying"}</small></div></div>
+      <div className="rail-footer"><button className="icon-button" onClick={()=>setTheme(theme==="dark"?"light":"dark")} aria-label={`Switch to ${theme==="dark"?"light":"dark"} theme`}>{theme==="dark"?"☼":"◐"}</button><span>{identity?.id||"Local user"}</span><a href={`${API}/docs`} target="_blank" rel="noreferrer">API ↗</a></div>
     </aside>
-
-    <main>
-      <header>
-        <div>
-          <div className="eyebrow">WORKSPACE</div>
-          <select aria-label="Workspace" value={workspaceId} disabled={refreshing || !workspaces.length} onChange={e => setWorkspaceId(e.target.value)}>
-            <option value="">Select workspace</option>
-            {workspaces.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
-          </select>
-        </div>
-        <button className="secondary" disabled={refreshing} onClick={refreshAll}>{refreshing ? "Refreshing…" : "Refresh"}</button>
-      </header>
-
-      <form className="command" onSubmit={createWorkspace} aria-label="Create workspace">
-        <div><label htmlFor="workspace-name">New workspace</label><input id="workspace-name" required value={workspaceName} onChange={e => setWorkspaceName(e.target.value)} placeholder="Competition name" /></div>
-        <div><label htmlFor="workspace-slug">Slug</label><input id="workspace-slug" required pattern="[a-z0-9]+(-[a-z0-9]+)*" value={workspaceSlug} onChange={e => setWorkspaceSlug(e.target.value)} placeholder="competition-name" /></div>
-        <button disabled={creating || !mode}>{creating ? "Creating database…" : "Create workspace"}</button>
-      </form>
-      <p className="note">Create workspaces and inspect saved history. Automatic execution is awaiting compute and agent setup.</p>
-      {signInRequired && <p><a className="signin" href={`${API}/auth/github/start`}>Sign in with GitHub</a></p>}
-
-      {error && <div className="error" role="alert"><b>Action failed</b><span>{error}</span><button aria-label="Dismiss error" onClick={() => setError("")}>×</button></div>}
-      {(refreshing || loadingWorkspace) && <p role="status">Loading workspace history…</p>}
-
-      {!workspaces.length && !refreshing && !signInRequired && !error && <section className="empty">
-        <h2>No workspace yet</h2>
-        <p>Create a workspace above. Its history is stored in a separate local SQLite file.</p>
-      </section>}
-
-      {page === "experiments" ? <section><h2>Experiments</h2><div className="cards">{experiments.map(exp => <article className="run-card" key={exp.id}><h3>{exp.name}</h3><p>{exp.change_summary}</p><p className="meta">{exp.validation_scope} · {exp.dataset_version || "dataset unspecified"} · {exp.status}</p></article>)}</div>{!experiments.length && <div className="empty-line">No experiments in this workspace.</div>}</section> : <><section>
-        <div className="section-row"><h2>Running now</h2><span>{active.length} active</span></div>
-        <div className="cards">
-          {active.map(r => <RunCard key={r.id} run={r} experiment={expMap.get(r.experiment_id)} refresh={() => refreshWorkspace()} />)}
-          {!active.length && <div className="empty-line">No active runs.</div>}
-        </div>
-      </section>
-
-      <section>
-        <div className="section-row"><h2>Recent history</h2><span>{history.length} runs</span></div>
-        <div className="cards compact">
-          {history.slice(0, 12).map(r => <RunCard key={r.id} run={r} experiment={expMap.get(r.experiment_id)} refresh={() => refreshWorkspace()} />)}
-        </div>
-      </section>
+    <main className="main">
+      <header className="topbar"><div><div className="eyebrow">{label} <span aria-hidden="true">/</span> {section.toUpperCase()}</div><h1>{section}</h1></div><div className="top-actions"><span className="refresh-time">{connected?`Synced ${lastUpdated?new Date(lastUpdated).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit",second:"2-digit"}):""}`:"API unavailable"}</span><button className="button subtle" onClick={()=>void refreshAll()} disabled={busy}>↻ Refresh</button></div></header>
+      {error&&<div className="alert error" role="alert"><strong>Could not complete request</strong><span>{error}</span><button onClick={()=>setError("")} aria-label="Dismiss">×</button></div>}{notice&&<div className="alert success" role="status">{notice}<button onClick={()=>setNotice("")} aria-label="Dismiss">×</button></div>}
+      {!workspaceId ? <section className="welcome"><div className="eyebrow">GET STARTED</div><h2>Create a local workspace</h2><p>Workspace history, run intent and evidence are stored in a separate SQLite file on this coordinator.</p><form onSubmit={createWorkspace} className="inline-form"><input aria-label="Workspace name" required placeholder="Competition or project name" value={wsName} onChange={e=>setWsName(e.target.value)}/><input aria-label="Workspace slug" required pattern="[a-z0-9]+(-[a-z0-9]+)*" placeholder="project-name" value={wsSlug} onChange={e=>setWsSlug(e.target.value)}/><button className="button primary" disabled={busy}>{busy?"Creating workspace…":"Create workspace"}</button></form></section> : <>
+      {section==="Experiments"&&<>
+        <nav className="resource-tabs" aria-label="Experiment workspace tabs">{(["overview","baseline","data","evaluation"] as const).map(tab=><button key={tab} aria-current={resourceTab===tab?"page":undefined} className={resourceTab===tab?"active":""} onClick={()=>setResourceTab(tab)}>{tab==="overview"?"Overview":tab[0].toUpperCase()+tab.slice(1)}</button>)}</nav>
+        {resourceTab==="overview"?<>
+        <section className="summary-grid"><Metric label="Experiments" value={experiments.length}/><Metric label="Active runs" value={active.length}/><Metric label="Completed" value={history.filter(r=>r.status==="SUCCEEDED").length}/><Metric label="Agent requests" value={requests.length}/></section>
+        <div className="content-grid"><section className="panel experiment-panel"><div className="panel-head"><div><div className="eyebrow">WORKSPACE</div><h2>Experiment queue</h2></div><span className="count">{experiments.length} total</span></div>
+          <details className="create-form"><summary>New experiment <span>Use a built-in, pinned local CPU recipe</span></summary><form onSubmit={createExperiment}><div className="form-grid"><label>Name<input required value={expName} onChange={e=>setExpName(e.target.value)} placeholder="Baseline sweep"/></label><label>Notebook type<select value={notebookType} onChange={e=>{const type=e.target.value as "TRAINING"|"ETC";setNotebookType(type);setTaskSubtype(type==="TRAINING"?"Training":"Processing");setRecipe(type==="TRAINING"?"training.linear_synthetic":"etc.processing_csv");}}><option value="TRAINING">Training</option><option value="ETC">ETC task</option></select></label><label>ETC subtype<select value={taskSubtype} disabled={notebookType!=="ETC"} onChange={e=>setTaskSubtype(e.target.value)}>{["EDA","Processing","Testing","Other"].map(item=><option key={item}>{item}</option>)}</select></label><label className="wide">Recipe<select value={recipe} onChange={e=>setRecipe(e.target.value)}>{notebookType==="TRAINING"?<option value="training.linear_synthetic">CPU training · synthetic sample</option>:<option value="etc.processing_csv">CSV processing · local sample</option>}</select></label><label className="wide">Objective<input required value={expObjective} onChange={e=>setExpObjective(e.target.value)} placeholder="What should this run measure?"/></label><label>Steps<input type="number" min={1} max={10000} value={steps} onChange={e=>setSteps(Number(e.target.value))}/></label><label className="check-label"><input type="checkbox" checked={preflight} onChange={e=>setPreflight(e.target.checked)}/> Run bounded preflight before main job</label></div><button className="button primary" disabled={busy||!expName||!expObjective}>Save experiment</button></form></details>
+          <div className="list-head"><span>NAME / OBJECTIVE</span><span>RECIPE</span><span>UPDATED</span><span/></div>
+          {experiments.map(exp=><div className="experiment-row" key={exp.id}><div><strong>{exp.name}</strong><small>{exp.change_summary||exp.objective}</small></div><code>{String(exp.config?.recipe||"—")}</code><span className="muted">{exp.status}</span><button className="button mini primary" onClick={()=>void launch(exp)}>Start run</button></div>)}
+          {!experiments.length&&<div className="empty-state"><span>◫</span><strong>No experiments yet</strong><small>Create an experiment above, then start a run from its pinned local recipe.</small></div>}
+          <details className="requests-box"><summary>Requests <span className="count">{requests.length} saved</span></summary>
+          <form className="ask-form" onSubmit={submitAsk}><label className="sr-only" htmlFor="ask">Describe a task</label><textarea id="ask" value={ask} onChange={e=>setAsk(e.target.value)} placeholder="Describe a research or analysis task…" required/><div><select aria-label="Task type" value={askType} onChange={e=>setAskType(e.target.value)}>{["TRAINING","EDA","Processing","Testing","Other"].map(x=><option key={x}>{x}</option>)}</select><button className="button subtle" disabled={busy||!ask}>Save request ↗</button></div></form>
+          {requests.map(req=><div className="request-row" key={req.id}><div><strong>{req.text}</strong><small>{req.task_kind} · {req.stages.map(s=>`${s.stage}: ${s.state}`).join(" / ")}</small><small className="warning-text">{req.waiting_reason} {req.required_action}</small></div><span className="pill waiting">{req.status}</span></div>)}
+          </details>
+        </section>
+        <section className="panel runs-panel"><div className="panel-head"><div><div className="eyebrow">EXECUTION</div><h2>Runs</h2></div><span className="count">{runs.length}</span></div><div className="run-tabs"><span>Active <b>{active.length}</b></span><span>History <b>{history.length}</b></span><input aria-label="Search runs" value={runSearch} onChange={e=>setRunSearch(e.target.value)} placeholder="Search runs…"/></div>
+          {filteredRuns.map(run=><button className={`run-row ${selectedRun===run.id?"selected":""}`} key={run.id} onClick={()=>setSelectedRun(run.id)}><span className={`run-indicator ${run.status.toLowerCase()}`}/><span className="run-main"><strong>{experiments.find(e=>e.id===run.experiment_id)?.name||run.experiment_id.slice(0,16)}</strong><small>{run.id.slice(0,16)} · {time(run.created_at)}</small></span><span className={`pill ${run.status.toLowerCase()}`}>{run.status.replaceAll("_"," ")}</span><span className="run-metric">{run.primary_metric_name?`${run.primary_metric_name} ${run.primary_metric_value?.toPrecision(4)}`:"—"}</span></button>)}
+          {!runs.length&&<div className="empty-state compact-empty"><strong>No runs recorded</strong><small>Starting an experiment creates a durable local run intent.</small></div>}
+        </section></div>
+        {selected&&<section className="panel inspector"><div className="panel-head"><div><div className="eyebrow">RUN INSPECTOR · {selected.id}</div><h2>{experiments.find(e=>e.id===selected.experiment_id)?.name||selected.experiment_id}</h2></div><div className="inspector-actions"><span className={`pill ${selected.status.toLowerCase()}`}>{selected.status}</span>{ACTIVE.has(selected.status)&&selected.status!=="SUBMISSION_UNCERTAIN"&&<button className="button danger" disabled={busy} onClick={()=>void cancel(selected)}>Cancel run</button>}{["FAILED","CANCELLED"].includes(selected.status)&&artifacts.some(item=>item.kind==="checkpoint")&&<button className="button primary" disabled={busy} onClick={()=>void resumeRun(selected)}>Resume from checkpoint</button>}<button className="icon-button" aria-label="Close run inspector" onClick={()=>setSelectedRun("")}>×</button></div></div>
+          {selected.status==="SUBMISSION_UNCERTAIN"&&<div className="alert warning">{selected.error_message||"This exact attempt needs reconciliation. It will not be launched again automatically."}</div>}{selected.status==="FAILED"&&selected.error_message&&<div className="alert error"><strong>Run failed</strong><span>{selected.error_message}</span></div>}
+          <div className="run-progress"><div><span>{selected.provider} · {selected.account_ref||"local account"} · {selected.accelerator||"CPU"}</span><strong>{Math.round((selected.progress||0)*100)}%</strong></div><div className="progress-track"><i style={{width:`${Math.round((selected.progress||0)*100)}%`}}/></div><small>Requested by {selected.requested_by} · Started {time(selected.started_at)} · ETA {selected.eta_seconds==null?"—":`${Math.ceil(selected.eta_seconds/60)} min`}</small></div>
+          <div className="inspector-grid"><div><h3>Measured results</h3><p className="muted">{latestMeasurement?`Latest sample ${measurementAge!<10?"fresh":"stale"} · ${measurementAge}s ago`:(selected.status==="RUNNING"?"No telemetry sample received yet":"No telemetry sample recorded")}</p><div className="metric-list">{Object.keys(selected.metrics||{}).length?Object.entries(selected.metrics).map(([k,v])=><Metric key={k} label={k} value={Number(v).toPrecision(6)}/>):<span className="muted">{selectedIsEtc?"No metric registered for this task":"No measured values yet"}</span>}</div>{selected.primary_metric_name&&<div className="metric-history"><h3>Observed {selected.primary_metric_name} history <small>{metricHistory.length} saved snapshots</small></h3>{metricHistory.length?<svg viewBox="0 0 240 56" role="img" aria-label={`${selected.primary_metric_name} measured values over time`}><polyline fill="none" stroke="var(--mint)" strokeWidth="2" points={metricHistory.map((value,index)=>`${metricHistory.length===1?120:index*240/(metricHistory.length-1)},${48-(value-Math.min(...metricHistory))/(Math.max(...metricHistory)-Math.min(...metricHistory)||1)*40}`).join(" ")}/>{metricHistory.length===1&&<circle cx="120" cy="28" r="4" fill="var(--mint)"/>}</svg>:<span className="muted">No historical metric snapshots have been recorded.</span>}</div>}{comparePeer&&<div className="comparison"><h3>Compare runs</h3><label className="comparison-select">Comparison run<select aria-label="Comparison run" value={comparePeer.id} onChange={event=>{setComparisonRunId(event.target.value);setComparisonVerdict(null);setSourceDiff("");setCompareOpen(false);}}>{comparisonCandidates.map(run=><option key={run.id} value={run.id}>{experiments.find(item=>item.id===run.experiment_id)?.name||run.experiment_id} · {run.id.slice(0,12)}</option>)}</select></label>{comparisonVerdict&&<p className={comparisonVerdict.comparable?"comparison-ok":"muted"}>{comparisonVerdict.comparable?"Comparable · ":"Not comparable · "}{String(comparisonVerdict.reason)} · source {comparisonVerdict.source_changed?"changed":"same"}, config {comparisonVerdict.config_changed?"changed":"same"}, helpers {comparisonVerdict.helpers_changed?"changed":"same"}</p>}{comparable&&selected.primary_metric_value!=null&&comparePeer.primary_metric_value!=null&&<p>{selected.primary_metric_name}: {comparePeer.primary_metric_value.toPrecision(6)} → {selected.primary_metric_value.toPrecision(6)} <small>Δ {(selected.primary_metric_value-comparePeer.primary_metric_value).toPrecision(5)} (raw difference)</small></p>}<button className="button mini subtle" disabled={diffPending} aria-busy={diffPending} onClick={()=>void showSourceDiff()}>{diffPending?"Loading diff…":"View source, helper and config diff"}</button></div>}{compareOpen&&<div className="preview"><div><strong>Code/config diff · {comparePeer?.id.slice(0,12)} → {selected.id.slice(0,12)}</strong><button className="icon-button" onClick={()=>setCompareOpen(false)} aria-label="Close source diff">×</button></div><pre>{sourceDiff}</pre></div>}<h3>Artifacts <small>verified files</small></h3>{visibleArtifacts.map(a=><div className="artifact" key={a.id}><span>{a.kind}</span>{a.kind==="bundle"?<code>SHA {a.sha256.slice(0,12)}</code>:<><button className="artifact-link" disabled={previewPendingId===a.id} aria-busy={previewPendingId===a.id} onClick={()=>void previewArtifact(a)}>{previewPendingId===a.id?"Loading preview…":a.relative_path}</button><a href={`${API}${base}/runs/${selectedRun}/artifacts/${a.id}/content`} download aria-label={`Download ${a.kind}`}>↓</a></>}<small>{(a.size_bytes/1024).toFixed(1)} KB · {a.sha256.slice(0,12)}</small></div>)}{technicalArtifacts.length>0&&<details className="pinned-files"><summary>Pinned implementation and integrity files · {technicalArtifacts.length}</summary>{technicalArtifacts.map(a=><div className="artifact" key={a.id}><button className="artifact-link" disabled={previewPendingId===a.id} aria-busy={previewPendingId===a.id} onClick={()=>void previewArtifact(a)}>{previewPendingId===a.id?"Loading preview…":a.relative_path}</button><small>SHA {a.sha256.slice(0,12)} · {(a.size_bytes/1024).toFixed(1)} KB</small></div>)}</details>}{!artifacts.length&&<span className="muted">Artifacts appear after bundle creation.</span>}{artifactPreview&&<div className="preview"><div><strong>{artifactPreview.name}</strong><button className="icon-button" onClick={()=>setArtifactPreview(null)} aria-label="Close preview">×</button></div><pre>{artifactPreview.text}</pre></div>}
+          <h3>Run specification</h3><div className="spec-context"><span>Recipe</span><code>{String((selected.spec_snapshot?.execution_spec as Record<string,unknown>|undefined)?.recipe||"—")}</code><span>Source SHA</span><code>{String((selected.spec_snapshot?.execution_spec as Record<string,unknown>|undefined)?.source_sha256||"—")}</code><span>Validation</span><code>{experiments.find(e=>e.id===selected.experiment_id)?.validation_scope||"—"}</code></div><h3>Timeline</h3>{timeline.map(ev=><div className="timeline-row" key={ev.sequence}><span>{time(ev.created_at)}</span><strong>{ev.event_type.replaceAll("."," ")}</strong></div>)}</div><div><details open={logsOpen} onToggle={e=>setLogsOpen(e.currentTarget.open)}><summary>Logs · {logs.length} entries <small>new entries poll every 3 seconds while visible</small></summary>{logGap!==null&&<div className="alert warning">Earlier log output was pruned from local retention; visible history begins at sequence {logGap}.</div>}<pre className="log-view">{logs.slice(-100).map(l=>`[${time(l.created_at)}] ${l.level} ${l.text}`).join("\n")||"No log output recorded yet."}</pre></details><h3>Run notes</h3>{selected.notes?.split("\n").filter(Boolean).map((line,i)=><div className="comment" key={i}><span>Saved note {i+1}</span><p>{line}</p></div>)}<form className="comment-form" onSubmit={addNote}><input aria-label="Add run note" value={note} onChange={e=>setNote(e.target.value)} placeholder="Add a run note" required/><button className="button subtle" disabled={busy}>Add note</button></form><h3>Comments</h3>{comments.map((c,i)=><div className="comment" key={i}><span>{c.author_id} · {time(c.created_at)}</span><p>{c.body}</p></div>)}<form className="comment-form" onSubmit={addComment}><input aria-label="Add comment" value={commentDraft} onChange={e=>setCommentDraft(e.target.value)} placeholder="Add a workspace comment" required/><button className="button subtle" disabled={busy}>Comment</button></form></div></div>
+        </section>}
+        </>:<section className="panel resource-panel"><div className="panel-head"><div><div className="eyebrow">PINNED WORKSPACE SPECIFICATION</div><h2>{resourceTab[0].toUpperCase()+resourceTab.slice(1)}</h2></div><span className="pill local">Saved locally</span></div><p className="intro">Copied into each new immutable run bundle. Edits apply to future runs only.</p><form onSubmit={saveConfig}><label className="resource-editor">{resourceTab.toUpperCase()}<textarea spellCheck={false} rows={18} value={resourceText[resourceTab]} onChange={e=>{resourceDirtyRef.current=true;setResourceText(old=>({...old,[resourceTab]:e.target.value}));setResourceDirty(true);}}/><small>Enter a JSON object. Data files must be in the approved workspace data directory and will be hash pinned.</small></label><button className="button primary" disabled={busy||!resourceDirty}>Save {resourceTab}</button></form><div className="callout"><strong>Local execution limits</strong><span>CPU recipes only. Training sample is synthetic and clearly labeled; no competition metric is inferred from it.</span></div></section>}
       </>}
+      {section==="Resources"&&<section className="panel resource-panel"><div className="panel-head"><div><div className="eyebrow">ACCOUNTS & PROVIDERS</div><h2>Connections</h2></div><span className="pill unavailable">Not configured</span></div><p className="intro">This local checkpoint does not connect to Kaggle or cloud accounts. Provider identity and token management remain unconfigured; no credentials are requested or stored here.</p><div className="account-grid"><article className="account-card"><div className="provider-mark">K</div><div><strong>Kaggle</strong><small>Submission account and competition access</small></div><span className="pill unavailable">M3</span></article><article className="account-card"><div className="provider-mark">⌘</div><div><strong>Agent profiles</strong><small>Research and coding agent configuration</small></div><span className="pill waiting">M4 / G4</span></article><article className="account-card"><div className="provider-mark">◉</div><div><strong>Shared coordinator access</strong><small>Team identity and membership validation</small></div><span className="pill unavailable">M5</span></article></div><div className="callout"><strong>Available now</strong><span>Workspace create/list/use, local CPU recipe execution, pinned run bundles, logs and artifacts use the single local SQLite coordinator.</span></div></section>}
+      {section==="Settings"&&<section className="settings-grid"><div className="panel"><div className="eyebrow">COORDINATOR</div><h2>Local runtime</h2><div className="setting-line"><span>Mode</span><strong>{identity?.mode||"Unknown"}</strong></div><div className="setting-line"><span>Identity</span><strong>{identity?.id||"—"}</strong></div><div className="setting-line"><span>Workspace</span><strong>{label}</strong></div><div className="setting-line"><span>Storage</span><strong>SQLite · workspace file</strong></div><div className="setting-line"><span>Polling</span><strong>3s active · 10s idle</strong></div></div><div className="panel"><div className="eyebrow">CONNECTIONS</div><h2>Not configured</h2><p className="intro">This checkpoint runs local CPU recipes and stores agent requests with their waiting reason. Provider accounts, agent CLI profiles and shared access will appear when their checkpoints are implemented.</p><div className="setting-line"><span>Local notebook environment</span><span className="pill local">Available</span></div><div className="setting-line"><span>Kaggle / GPU</span><span className="pill unavailable">Not configured</span></div><div className="setting-line"><span>Agent profile</span><span className="pill waiting">Waiting on M4/G4</span></div></div><div className="panel"><div className="eyebrow">WORKSPACE</div><h2>Switch or create</h2><div className="workspace-list">{workspaces.map(ws=><button className={workspaceId===ws.id?"selected":""} key={ws.id} onClick={()=>selectWorkspace(ws.id)}><span><strong>{ws.name}</strong><small>{ws.slug}</small></span><span>{workspaceId===ws.id?"Selected":"Open →"}</span></button>)}</div><form className="inline-form create-workspace" onSubmit={createWorkspace}><input aria-label="Workspace name" required placeholder="Name" value={wsName} onChange={e=>setWsName(e.target.value)}/><input aria-label="Workspace slug" required pattern="[a-z0-9]+(-[a-z0-9]+)*" placeholder="slug" value={wsSlug} onChange={e=>setWsSlug(e.target.value)}/><button className="button primary">Create</button></form></div></section>}
+      </>}
+      <footer className="footer">Local workbench <span aria-hidden="true">·</span> No upstream calls on refresh <span aria-hidden="true">·</span> <a href={`${API}/docs`} target="_blank" rel="noreferrer">API docs</a></footer>
     </main>
   </div>;
 }

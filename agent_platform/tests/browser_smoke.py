@@ -1,140 +1,111 @@
-"""Optional real-browser M1 acceptance check using disposable SQLite files.
+"""Optional real-browser M2 acceptance against disposable SQLite and a local CPU job.
 
-Build the frontend first. All state is kept in a disposable temporary directory.
-Run: python -m agent_platform.tests.browser_smoke --browser-channel msedge
-Test records represent queued intents only; no notebook/provider is executed.
+Install Playwright as a QA-only dependency, build agent_platform/frontend, then run:
+  python -m agent_platform.tests.browser_smoke --api-python .venv/Scripts/python.exe
+The script is desktop-only, starts/stops only its own API process, and never calls an external provider.
 """
+from __future__ import annotations
+
 import argparse
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 
-import httpx
-from playwright.sync_api import expect, sync_playwright
-
-from agent_platform.apps.mcp import server as mcp_client
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--browser-channel", default=None)
-    options = parser.parse_args()
-    if not Path("agent_platform/frontend/dist/index.html").is_file():
-        raise SystemExit("Build agent_platform/frontend before running the browser check")
-    artifacts = Path(".runtime/browser-smoke")
-    artifacts.mkdir(parents=True, exist_ok=True)
-    temporary = tempfile.TemporaryDirectory(prefix="agent-platform-browser-")
-    process = None
-    with socket.socket() as bound:
-        bound.bind(("127.0.0.1", 0))
-        port = bound.getsockname()[1]
-    origin = f"http://127.0.0.1:{port}"
-    env = {**os.environ, "AGENT_CATALOG_PATH": str(Path(temporary.name) / "catalog.sqlite3"),
-           "AGENT_AUTH_MODE": "local", "AGENT_LOCAL_USER": "local-user", "AGENT_PUBLIC_URL": origin}
-    with (artifacts / "api.log").open("w", encoding="utf-8") as log:
-        def start():
-            current = subprocess.Popen([
-                sys.executable, "-m", "uvicorn", "agent_platform.apps.api.main:app",
-                "--host", "127.0.0.1", "--port", str(port), "--no-access-log",
-            ], env=env, stdout=log, stderr=log)
-            deadline = time.monotonic() + 20
-            while time.monotonic() < deadline:
-                if current.poll() is not None:
-                    raise RuntimeError("Test API exited; inspect .runtime/browser-smoke/api.log")
-                try:
-                    if httpx.get(origin + "/health", timeout=1).status_code == 200:
-                        return current
-                except httpx.HTTPError:
-                    pass
-                time.sleep(.1)
-            current.terminate()
-            current.wait(timeout=5)
-            raise RuntimeError("Test API did not become healthy")
-
-        def stop(current):
-            current.terminate()
-            current.wait(timeout=5)
-
-        try:
-            process = start()
-            with sync_playwright() as playwright:
-                browser = playwright.chromium.launch(channel=options.browser_channel, headless=True)
-                context = browser.new_context(viewport={"width": 1280, "height": 850})
-                page = context.new_page()
-                errors = []
-                page.on("pageerror", lambda error: errors.append(str(error)))
-                page.goto(origin)
-                expect(page.get_by_role("heading", name="No workspace yet")).to_be_visible()
-                # Add real network latency to verify feedback without replacing API responses.
-                cdp = context.new_cdp_session(page)
-                cdp.send("Network.enable")
-                cdp.send("Network.emulateNetworkConditions", {"offline": False, "latency": 250,
-                         "downloadThroughput": 1_000_000, "uploadThroughput": 1_000_000})
-                page.get_by_label("New workspace", exact=True).fill("Browser competition")
-                page.get_by_label("Slug", exact=True).fill("browser-competition")
-                page.get_by_role("button", name="Create workspace", exact=True).click()
-                expect(page.get_by_role("button", name="Creating database…")).to_be_disabled()
-                expect(page.get_by_label("Workspace", exact=True)).to_have_value(re.compile(r"ws_[0-9a-f]{32}"))
-                cdp.send("Network.emulateNetworkConditions", {"offline": False, "latency": 0,
-                         "downloadThroughput": -1, "uploadThroughput": -1})
-                workspace_id = page.get_by_label("Workspace", exact=True).input_value()
-                prefix = f"/v1/workspaces/{workspace_id}"
-                experiment = context.request.post(origin + prefix + "/experiments", data={
-                    "name": "Browser baseline", "objective": "M1 persistence only", "code_ref": "test-fixture",
-                    "notebook_path": "fixture.ipynb", "validation_scope": "subset",
-                    "change_summary": "Browser test intent; no training performed",
-                })
-                assert experiment.status == 201
-                run = context.request.post(origin + prefix + f"/experiments/{experiment.json()['id']}/runs",
-                                           data={"provider": "local", "notes": "Disposable acceptance fixture"})
-                assert run.status == 202
-                # The browser receives the actual event stream and refreshes without a click.
-                expect(page.get_by_role("heading", name="Browser baseline")).to_be_visible(timeout=10000)
-                page.get_by_role("button", name="Cancel", exact=True).click()
-                expect(page.get_by_role("button", name="Awaiting confirmation")).to_be_disabled(timeout=10000)
-                expect(page.get_by_text("CANCEL_REQUESTED", exact=True)).to_be_visible()
-                mcp_client.API = origin
-                assert json.loads(mcp_client.workspace_list())[0]["id"] == workspace_id
-                assert json.loads(mcp_client.experiments_list(workspace_id))[0]["id"] == experiment.json()["id"]
-                assert json.loads(mcp_client.run_list(workspace_id))[0]["id"] == run.json()["id"]
-                assert json.loads(mcp_client.run_get(workspace_id, run.json()["id"]))["status"] == "CANCEL_REQUESTED"
-                assert json.loads(mcp_client.run_cancel(workspace_id, run.json()["id"]))["status"] == "CANCEL_REQUESTED"
-                page.get_by_role("button", name="Experiments", exact=True).click()
-                expect(page.get_by_role("heading", name="Experiments", exact=True)).to_be_visible()
-                expect(page.get_by_role("heading", name="Browser baseline")).to_be_visible()
-                page.get_by_label("New workspace", exact=True).fill("Duplicate")
-                page.get_by_label("Slug", exact=True).fill("browser-competition")
-                page.get_by_role("button", name="Create workspace", exact=True).click()
-                expect(page.get_by_role("alert")).to_contain_text("slug")
-                page.get_by_role("button", name="Dismiss error").click()
-                page.get_by_role("button", name="Overview", exact=True).click()
-                page.screenshot(path=str(artifacts / "desktop.png"), full_page=True)
-                page.set_viewport_size({"width": 390, "height": 844})
-                expect(page.get_by_role("button", name="Experiments", exact=True)).to_be_visible()
-                assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
-                page.screenshot(path=str(artifacts / "mobile.png"), full_page=True)
-                page.goto("about:blank")
-                stop(process)
-                process = start()
-                page.goto(origin)
-                expect(page.get_by_label("Workspace", exact=True)).to_have_value(workspace_id)
-                expect(page.get_by_role("heading", name="Browser baseline")).to_be_visible()
-                expect(page.get_by_role("button", name="Awaiting confirmation")).to_be_disabled()
-                assert not errors, errors
-                browser.close()
-            print("PASS: real-browser create/pending/errors/SSE/cancel/mobile/API-process-restart + 5 MCP tools; no page errors")
-            print("Screenshots: .runtime/browser-smoke/desktop.png and mobile.png (ignored)")
-        finally:
-            if process and process.poll() is None:
-                stop(process)
-            temporary.cleanup()
+PROJECT = Path(__file__).resolve().parents[2]
 
 
-if __name__ == "__main__":
-    main()
+def _request(url, method="GET", body=None):
+    data=json.dumps(body).encode() if body is not None else None
+    request=urllib.request.Request(url,data=data,method=method,headers={"Content-Type":"application/json"})
+    with urllib.request.urlopen(request,timeout=8) as response:return json.loads(response.read())
+
+
+def main(argv=None):
+    parser=argparse.ArgumentParser(description="Real M2 desktop browser smoke using temporary SQLite")
+    parser.add_argument("--api-python",type=Path,default=Path(sys.executable),help="Python interpreter for the owned API process")
+    parser.add_argument("--browser-channel",help="Playwright desktop channel, for example msedge or chrome")
+    parser.add_argument("--browser-executable",type=Path,help="Explicit desktop browser executable path")
+    parser.add_argument("--width",type=int,choices=(1366,1440),default=1440)
+    parser.add_argument("--screenshots",type=Path,default=PROJECT/".runtime"/"browser-smoke")
+    args=parser.parse_args(argv)
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:raise SystemExit("Optional QA dependency missing: install Playwright in this environment") from exc
+    api_python=args.api_python if args.api_python.is_absolute() else (PROJECT/args.api_python).resolve()
+    if not api_python.is_file():raise SystemExit(f"API Python interpreter does not exist: {api_python}")
+    args.screenshots.mkdir(parents=True,exist_ok=True)
+    with socket.socket() as sock:sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
+    origin=f"http://127.0.0.1:{port}"
+    temp=Path(tempfile.mkdtemp(prefix="ailab-browser-smoke-"))
+    env={key:os.environ[key] for key in ("PATH","SystemRoot","WINDIR","TEMP","TMP","SystemDrive") if key in os.environ}
+    env.update({"PYTHONPATH":str(PROJECT),"AGENT_CATALOG_PATH":str(temp/"catalog.sqlite3"),"AGENT_AUTH_MODE":"local","AGENT_LOCAL_USER":"browser-smoke","AGENT_PUBLIC_URL":origin})
+    options={"creationflags":subprocess.CREATE_NEW_PROCESS_GROUP} if os.name=="nt" else {"start_new_session":True}
+    process=subprocess.Popen([str(api_python),"-m","uvicorn","agent_platform.apps.api.main:app","--host","127.0.0.1","--port",str(port),"--no-access-log"],cwd=PROJECT,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,**options)
+    def stop():
+        if process.poll() is None:
+            process.send_signal(signal.CTRL_BREAK_EVENT if os.name=="nt" else signal.SIGTERM)
+            try:process.wait(timeout=8)
+            except subprocess.TimeoutExpired:process.kill();process.wait(timeout=5)
+    try:
+        deadline=time.monotonic()+25
+        while time.monotonic()<deadline:
+            if process.poll() is not None:raise RuntimeError("Owned API process exited during startup")
+            try:
+                _request(origin+"/health");break
+            except (OSError,urllib.error.URLError):time.sleep(.1)
+        else:raise TimeoutError("Owned API did not become healthy")
+        cli_env=dict(env)
+        def cli(*command):
+            result=subprocess.run([str(api_python),"-m","agent_platform.apps.cli","--project",str(PROJECT),"--api",origin,"--json",*command],cwd=temp,env=cli_env,capture_output=True,text=True,timeout=30)
+            if result.returncode:raise RuntimeError(f"CLI {' '.join(command)} failed: {result.stdout} {result.stderr}")
+            return json.loads(result.stdout)
+        ws=cli("workspace","create","Browser acceptance","browser-acceptance");workspace=ws["id"]
+        experiment=_request(origin+f"/v1/workspaces/{workspace}/experiments","POST",{"name":"Browser CPU sample","objective":"verify real local browser path","code_ref":"local","config":{"recipe":"training.linear_synthetic","run_config":{"steps":12,"seed":0,"preflight":True}}})
+        started=cli("--workspace",workspace,"run","start",experiment["id"],"--provider","local","--steps","12","--seed","0","--preflight","--idempotency-key","browser-smoke-local-run")
+        run_id=started["id"]
+        deadline=time.monotonic()+40;record=None
+        while time.monotonic()<deadline:
+            record=_request(origin+f"/v1/workspaces/{workspace}/runs/{run_id}")
+            if record["status"] in {"SUCCEEDED","FAILED","TIMED_OUT"}:break
+            time.sleep(.2)
+        if not record or record["status"]!="SUCCEEDED":raise AssertionError(f"Real local run did not succeed: {record}")
+        page_errors=[]
+        with sync_playwright() as playwright:
+            launch={"headless":True}
+            if args.browser_channel:launch["channel"]=args.browser_channel
+            if args.browser_executable:launch["executable_path"]=str(args.browser_executable)
+            browser=playwright.chromium.launch(**launch);page=browser.new_page(viewport={"width":args.width,"height":1000},color_scheme="dark")
+            page.on("pageerror",lambda error:page_errors.append(str(error)))
+            page.goto(origin,wait_until="networkidle",timeout=30000)
+            page.locator("#workspace").wait_for(timeout=15000)
+            row=page.get_by_role("button",name=re.compile(re.escape(run_id[:16])))
+            row.wait_for(timeout=20000);row.click()
+            page.get_by_text("SUCCEEDED",exact=True).first.wait_for(timeout=20000)
+            page.get_by_text("Measured results",exact=True).wait_for(timeout=10000)
+            page.get_by_text("report.md",exact=False).wait_for(timeout=10000)
+            page.get_by_role("button",name="Switch to light theme").click()
+            page.screenshot(path=str(args.screenshots/f"desktop-{args.width}-light.png"),full_page=True)
+            page.get_by_role("button",name="Switch to dark theme").click()
+            page.screenshot(path=str(args.screenshots/f"desktop-{args.width}-dark.png"),full_page=True)
+            dimensions=page.evaluate("({scroll:document.documentElement.scrollWidth,client:document.documentElement.clientWidth})")
+            assert dimensions["scroll"]<=dimensions["client"],f"Desktop horizontal overflow: {dimensions}"
+            assert not page_errors, f"Browser errors: {page_errors}"
+            browser.close()
+        print(json.dumps({"result":"PASS","workspace_id":workspace,"run_id":run_id,"run_status":record["status"],"viewport_width":args.width,"horizontal_overflow":False,"page_errors":page_errors,"screenshots":str(args.screenshots.resolve()),"api_python":str(api_python)}))
+        return 0
+    finally:
+        stop()
+        import shutil
+        shutil.rmtree(temp,ignore_errors=True)
+
+
+if __name__=="__main__":raise SystemExit(main())

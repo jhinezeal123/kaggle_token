@@ -1,14 +1,13 @@
 """Thin, authenticated client of workspace-scoped application APIs."""
 import json
 import os
-import urllib.error
 import urllib.parse
-import urllib.request
 
 from mcp.server.fastmcp import FastMCP
+from agent_platform.sdk.client import ApiClient
 
-API = os.environ.get("AGENT_PLATFORM_API", "http://127.0.0.1:8780").rstrip("/")
 mcp = FastMCP("ai-experiment-workspace")
+client = ApiClient(session=os.environ.get("AGENT_PLATFORM_SESSION"), csrf=os.environ.get("AGENT_PLATFORM_CSRF"))
 
 
 def _scope(workspace_id):
@@ -16,18 +15,7 @@ def _scope(workspace_id):
 
 
 def _call(method, path, body=None):
-    headers = {"Content-Type": "application/json"}
-    if os.environ.get("AGENT_PLATFORM_SESSION"):
-        headers["Cookie"] = "__Host-ailab_session=" + os.environ["AGENT_PLATFORM_SESSION"]
-    if os.environ.get("AGENT_PLATFORM_CSRF"):
-        headers["X-AI-Lab-CSRF"] = os.environ["AGENT_PLATFORM_CSRF"]
-    data = None if body is None else json.dumps(body).encode()
-    try:
-        with urllib.request.urlopen(urllib.request.Request(API + path, data=data, method=method, headers=headers), timeout=10) as response:
-            return json.dumps(json.loads(response.read()), ensure_ascii=False)
-    except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"API {exc.code}: {raw}") from exc
+    return json.dumps(client.call(method, path, body), ensure_ascii=False)
 
 
 @mcp.tool()

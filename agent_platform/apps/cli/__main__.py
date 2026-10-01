@@ -1,0 +1,206 @@
+from __future__ import annotations
+import argparse, json, os, sys, time
+from pathlib import Path
+from agent_platform.sdk.client import ApiClient, ApiError
+
+_JSON_ERRORS=False
+class CLIParser(argparse.ArgumentParser):
+    def error(self,message):
+        if _JSON_ERRORS:print(json.dumps({"error":message,"exit_code":2}),file=sys.stdout);raise SystemExit(2)
+        super().error(message)
+
+def read_config(project):
+    config = project / ".runtime" / "ailab.json"
+    try:
+        value=json.loads(config.read_text(encoding="utf-8"))
+        if not isinstance(value,dict):raise ValueError("configuration root must be a JSON object")
+        return value
+    except FileNotFoundError: return {}
+    except (ValueError, OSError) as exc: raise RuntimeError(f"Invalid project CLI config {config}: {exc}")
+
+def save_config(project,value):
+    config=project/".runtime"/"ailab.json";config.parent.mkdir(parents=True, exist_ok=True)
+    tmp = config.with_suffix(".tmp")
+    tmp.write_text(json.dumps(value, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, config)
+
+def parser():
+    p = CLIParser(prog="ailab", description="Project-scoped AI Lab API client")
+    p.add_argument("--json", action="store_true", help="emit JSON")
+    p.add_argument("--api", help="API base URL (saved only when requested with config set)")
+    p.add_argument("--workspace", help="workspace ID; otherwise uses project-local selection")
+    p.add_argument("--project",type=Path,help="explicit repository root containing agent_platform")
+    sub = p.add_subparsers(dest="group", required=True)
+    sub.add_parser("status")
+    ws = sub.add_parser("workspace").add_subparsers(dest="action", required=True)
+    ws.add_parser("list")
+    create = ws.add_parser("create"); create.add_argument("name"); create.add_argument("slug"); create.add_argument("--description", default="")
+    use = ws.add_parser("use"); use.add_argument("workspace_id")
+    config = sub.add_parser("config"); config.add_argument("--set-api")
+    ask = sub.add_parser("ask"); ask.add_argument("text"); ask.add_argument("--type", default="TRAINING", choices=["TRAINING","EDA","Processing","Testing","Other"]); ask.add_argument("--agent-profile", default="")
+    requests=sub.add_parser("requests").add_subparsers(dest="action",required=True)
+    request_list=requests.add_parser("list");request_list.add_argument("--limit",type=int,default=100)
+    request=sub.add_parser("request").add_subparsers(dest="action",required=True)
+    request_show=request.add_parser("show");request_show.add_argument("request_id")
+    runs = sub.add_parser("runs").add_subparsers(dest="action", required=True)
+    listing = runs.add_parser("list"); listing.add_argument("--watch", action="store_true"); listing.add_argument("--interval",type=float,default=3.0)
+    run = sub.add_parser("run").add_subparsers(dest="action", required=True)
+    start=run.add_parser("start"); start.add_argument("experiment_id"); start.add_argument("--provider", default="local"); start.add_argument("--steps",type=int); start.add_argument("--seed",type=int); start.add_argument("--preflight",action=argparse.BooleanOptionalAction,default=None); start.add_argument("--task-subtype",choices=["Training","EDA","Processing","Testing","Other"]); start.add_argument("--idempotency-key")
+    show=run.add_parser("show"); show.add_argument("run_id")
+    resume=run.add_parser("resume");resume.add_argument("run_id");resume.add_argument("--additional-steps",type=int,default=40);resume.add_argument("--idempotency-key")
+    diff=run.add_parser("diff");diff.add_argument("older_run_id");diff.add_argument("newer_run_id")
+    logs=run.add_parser("logs"); logs.add_argument("run_id"); logs.add_argument("--after", type=int, default=0); logs.add_argument("--follow", action="store_true"); logs.add_argument("--interval",type=float,default=2.0)
+    follow=run.add_parser("follow");follow.add_argument("run_id");follow.add_argument("--after",type=int,default=0);follow.add_argument("--interval",type=float,default=2.0)
+    artifacts=run.add_parser("artifacts");artifacts.add_argument("run_id")
+    artifact=run.add_parser("artifact");artifact.add_argument("run_id");artifact.add_argument("artifact_id");artifact.add_argument("--output",required=True,type=Path)
+    comments=run.add_parser("comments");comments.add_argument("run_id")
+    cancel=run.add_parser("cancel"); cancel.add_argument("run_id")
+    note=run.add_parser("note"); note.add_argument("run_id"); note.add_argument("text")
+    comment=run.add_parser("comment"); comment.add_argument("run_id"); comment.add_argument("text")
+    serve=sub.add_parser("serve"); serve.add_argument("--host", default="127.0.0.1"); serve.add_argument("--port", type=int, default=8780)
+    return p
+
+def emit(value, as_json):
+    if as_json: print(json.dumps(value, ensure_ascii=False, indent=2, default=str)); return
+    if isinstance(value, list):
+        if not value: print("No records."); return
+        for row in value:
+            if isinstance(row, dict): print("\t".join(str(row.get(k,"")) for k in ("id","name","status","created_at","waiting_reason")))
+            else: print(row)
+    elif isinstance(value, dict):
+        for key, val in value.items(): print(f"{key}: {val}")
+    else: print(value)
+
+def fail(message,as_json):
+    if as_json:print(json.dumps({"error":str(message),"exit_code":2}),file=sys.stdout)
+    else:print(str(message),file=sys.stderr)
+    return 2
+
+def main(argv=None):
+    argv=list(sys.argv[1:] if argv is None else argv)
+    # Project-wide switches are accepted before or after the command.
+    global _JSON_ERRORS
+    _JSON_ERRORS="--json" in argv[:argv.index("--")] if "--" in argv else "--json" in argv
+    globals_={}; normalized=[]; i=0
+    while i<len(argv):
+        token=argv[i]
+        if token=="--":normalized.extend(argv[i:]);break
+        if token=="--json":globals_["json"]=True;i+=1
+        elif token in {"--api","--workspace","--project"}:
+            if i+1>=len(argv) or argv[i+1]=="--":return fail(f"{token} requires a value",_JSON_ERRORS)
+            globals_[token[2:].replace("-","_")]=argv[i+1];i+=2
+        elif token.startswith("--api=") or token.startswith("--workspace=") or token.startswith("--project="):
+            name,value=token[2:].split("=",1);globals_[name.replace("-","_")]=value;i+=1
+        else:normalized.append(token);i+=1
+    prefix=sum((["--"+name.replace("_","-"),str(value)] for name,value in globals_.items() if name!="json"),[])
+    if globals_.get("json"):prefix.insert(0,"--json")
+    argv=prefix+normalized
+    try: args = parser().parse_args(argv)
+    except SystemExit as exc:return int(exc.code)
+    project=(Path(args.project) if args.project else Path.cwd()).resolve()
+    if not (project/"agent_platform").is_dir():return fail("Run this command from the project root or pass --project <root>.",args.json)
+    config_path=project/".runtime"/"ailab.json"
+    if args.group == "serve":
+        try:
+            import uvicorn
+            from agent_platform.apps.api.main import create_app
+            from agent_platform.apps.settings import Settings
+            uvicorn.run(create_app(settings=Settings.from_env(project_root=project)), host=args.host, port=args.port, proxy_headers=False)
+            return 0
+        except KeyboardInterrupt:return 130
+        except (OSError,RuntimeError,ValueError) as exc:return fail(exc,args.json)
+    try:cfg=read_config(project)
+    except RuntimeError as exc:return fail(exc,args.json)
+    if args.group == "config":
+        if args.set_api:
+            cfg["api_url"] = args.set_api.rstrip("/"); save_config(project,cfg)
+        emit(cfg, args.json); return 0
+    client = ApiClient(args.api or cfg.get("api_url"), session=os.environ.get("AGENT_PLATFORM_SESSION"), csrf=os.environ.get("AGENT_PLATFORM_CSRF"))
+    workspace = args.workspace or cfg.get("workspace_id")
+    try:
+        if args.group == "status": result=client.call("GET", "/health")
+        elif args.group == "workspace":
+            if args.action == "list": result=client.call("GET", "/v1/workspaces")
+            elif args.action == "create": result=client.call("POST", "/v1/workspaces", {"name":args.name,"slug":args.slug,"description":args.description})
+            else:
+                cfg["workspace_id"] = args.workspace_id; save_config(project,cfg); result={"workspace_id":args.workspace_id,"saved_to":str(config_path)}
+        elif args.group == "ask":
+            if not workspace: raise RuntimeError("Select a workspace with 'workspace use <id>' or --workspace")
+            result=client.call("POST", client.scope(workspace)+"/requests", {"text":args.text,"task_kind":args.type,"agent_profile":args.agent_profile})
+        elif args.group=="requests":
+            if not workspace:raise RuntimeError("Select a workspace with 'workspace use <id>' or --workspace")
+            if not 1<=args.limit<=500:raise RuntimeError("Request list limit must be between 1 and 500")
+            result=client.call("GET",client.scope(workspace)+f"/requests?limit={args.limit}")
+        elif args.group=="request":
+            if not workspace:raise RuntimeError("Select a workspace with 'workspace use <id>' or --workspace")
+            from urllib.parse import quote
+            result=client.call("GET",client.scope(workspace)+"/requests/"+quote(args.request_id,safe=""))
+        elif args.group == "runs":
+            if not workspace: raise RuntimeError("Select a workspace with 'workspace use <id>' or --workspace")
+            if not 0.5<=args.interval<=60:raise RuntimeError("Watch interval must be between 0.5 and 60 seconds")
+            while True:
+                result=client.call("GET", client.scope(workspace)+"/runs")
+                emit(result,args.json)
+                if not args.watch: break
+                time.sleep(args.interval)
+        elif args.group == "run":
+            if not workspace: raise RuntimeError("Select a workspace with 'workspace use <id>' or --workspace")
+            if args.action == "start":
+                if args.steps is not None and not 1<=args.steps<=10000:raise RuntimeError("Steps are outside supported bounds")
+                if args.seed is not None and not 0<=args.seed<=2147483647:raise RuntimeError("Seed is outside supported bounds")
+                payload={"provider":args.provider}
+                if args.steps is not None:payload["steps"]=args.steps
+                if args.seed is not None:payload["seed"]=args.seed
+                if args.preflight is not None:payload["preflight"]=args.preflight
+                if args.task_subtype is not None:payload["task_subtype"]=args.task_subtype
+                result=client.call("POST",client.scope(workspace)+"/experiments/"+args.experiment_id+"/runs",payload,headers={"Idempotency-Key":args.idempotency_key or os.urandom(16).hex()})
+            elif args.action == "show": result=client.call("GET",client.scope(workspace)+"/runs/"+args.run_id)
+            elif args.action=="resume":
+                if not 1<=args.additional_steps<=10000:raise RuntimeError("Additional steps must be between 1 and 10000")
+                result=client.call("POST",client.scope(workspace)+"/runs/"+args.run_id+"/resume",{"additional_steps":args.additional_steps},headers={"Idempotency-Key":args.idempotency_key or os.urandom(16).hex()})
+            elif args.action=="diff":
+                from difflib import unified_diff
+                from urllib.parse import quote
+                scope=client.scope(workspace);comparison=client.call("GET",scope+"/runs/"+args.older_run_id+"/compare/"+args.newer_run_id);before=client.call("GET",scope+"/runs/"+args.older_run_id+"/artifacts");after=client.call("GET",scope+"/runs/"+args.newer_run_id+"/artifacts")
+                old_sources={a["relative_path"]:a for a in before if a["kind"] in {"source","source-module","config"} and (a["relative_path"]=="workload.py" or a["relative_path"].startswith("source/") or a["kind"]=="config")}
+                new_sources={a["relative_path"]:a for a in after if a["kind"] in {"source","source-module","config"} and (a["relative_path"]=="workload.py" or a["relative_path"].startswith("source/") or a["kind"]=="config")}
+                paths=sorted(set(old_sources)|set(new_sources));changes=[]
+                for path in paths:
+                    left=old_sources.get(path);right=new_sources.get(path)
+                    old=(client.download(scope+f"/runs/{args.older_run_id}/artifacts/{quote(left['id'],safe='')}/content",limit=2_000_000).decode("utf-8",errors="replace").splitlines() if left else [])
+                    new=(client.download(scope+f"/runs/{args.newer_run_id}/artifacts/{quote(right['id'],safe='')}/content",limit=2_000_000).decode("utf-8",errors="replace").splitlines() if right else [])
+                    diff_text="\n".join(unified_diff(old,new,fromfile=args.older_run_id+"/"+path,tofile=args.newer_run_id+"/"+path,lineterm=""))
+                    if diff_text:changes.append({"path":path,"diff":diff_text})
+                result={"older_run_id":args.older_run_id,"newer_run_id":args.newer_run_id,"comparison":comparison,"files":changes}
+            elif args.action == "cancel": result=client.call("POST",client.scope(workspace)+"/runs/"+args.run_id+"/cancel")
+            elif args.action=="artifacts":result=client.call("GET",client.scope(workspace)+"/runs/"+args.run_id+"/artifacts")
+            elif args.action=="comments":result=client.call("GET",client.scope(workspace)+"/runs/"+args.run_id+"/comments")
+            elif args.action=="artifact":
+                from urllib.parse import quote
+                data=client.download(client.scope(workspace)+"/runs/"+args.run_id+"/artifacts/"+quote(args.artifact_id,safe="")+"/content")
+                with args.output.open("xb") as output:output.write(data)
+                result={"saved":str(args.output.resolve()),"bytes":len(data)}
+            elif args.action in {"note","comment"}: result=client.call("POST",client.scope(workspace)+"/runs/"+args.run_id+("/notes" if args.action=="note" else "/comments"),{"body":args.text}); result={"saved":True}
+            else:
+                cursor=args.after;following=args.action=="follow" or getattr(args,"follow",False)
+                if following and not 0.5<=args.interval<=60:raise RuntimeError("Log follow interval must be between 0.5 and 60 seconds")
+                while True:
+                    result=client.call("GET",client.scope(workspace)+"/runs/"+args.run_id+f"/logs?after={cursor}&limit=500")
+                    emit(result,args.json); cursor=result.get("next_cursor",cursor)
+                    if not following: break
+                    time.sleep(args.interval)
+        else: raise RuntimeError("Unsupported command")
+        if not (args.group=="runs" and args.action=="list" or args.group=="run" and args.action in {"logs","follow"}):
+            emit(result,args.json)
+        return 0
+    except KeyboardInterrupt: return 130
+    except ApiError as exc:
+        if args.json:print(json.dumps({"error":str(exc),"status":exc.status}),file=sys.stdout)
+        else:print(str(exc), file=sys.stderr)
+        return 4 if exc.status < 500 else 5
+    except (OSError, RuntimeError, ValueError) as exc:
+        if args.json:print(json.dumps({"error":str(exc),"exit_code":2}),file=sys.stdout)
+        else:print(str(exc), file=sys.stderr)
+        return 2
+
+if __name__ == "__main__": raise SystemExit(main())

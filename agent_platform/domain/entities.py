@@ -86,11 +86,11 @@ _ALLOWED_RUN_TRANSITIONS: dict[RunStatus, set[RunStatus]] = {
         RunStatus.RUNNING, RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.CANCELLED,
     },
     RunStatus.RUNNING: {
-        RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.CANCEL_REQUESTED,
+        RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.CANCEL_REQUESTED, RunStatus.SUBMISSION_UNCERTAIN,
         RunStatus.CANCELLED,
     },
     RunStatus.CANCEL_REQUESTED: {
-        RunStatus.CANCELLED, RunStatus.FAILED, RunStatus.SUCCEEDED,
+        RunStatus.CANCELLED, RunStatus.FAILED, RunStatus.SUCCEEDED, RunStatus.SUBMISSION_UNCERTAIN,
     },
     RunStatus.SUCCEEDED: set(),
     RunStatus.FAILED: set(),

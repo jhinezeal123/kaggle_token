@@ -44,7 +44,7 @@ class JobQueue:
                 job = _job(row)
         return job
 
-    def dequeue(self):
+    def dequeue(self, *, kind=None, require_execution=False):
         now = utcnow()
         with self.session.transaction(), self.session.connection() as connection:
             connection.execute(
@@ -53,12 +53,15 @@ class JobQueue:
                    WHERE state='running' AND kind!='run.submit' AND leased_until<=? AND attempts>=?""",
                 (_stamp(now), self.max_attempts),
             )
+            executable_clause = ""
+            if require_execution:
+                executable_clause = " AND json_type(jobs.payload,'$.execution_spec')='object'"
             row = connection.execute(
                 """SELECT * FROM jobs WHERE attempts<? AND
                      ((state='pending' AND available_at<=?) OR
                       (state='running' AND kind!='run.submit' AND leased_until<=?))
-                   ORDER BY CASE WHEN kind='run.cancel' THEN 0 ELSE 1 END, available_at, id LIMIT 1""",
-                (self.max_attempts, _stamp(now), _stamp(now)),
+                      AND (? IS NULL OR kind=?)""" + executable_clause + " ORDER BY CASE WHEN kind='run.cancel' THEN 0 ELSE 1 END, available_at, id LIMIT 1",
+                (self.max_attempts, _stamp(now), _stamp(now), kind, kind),
             ).fetchone()
             if row is None:
                 return None
@@ -91,6 +94,24 @@ class JobQueue:
                      AND state IN ('pending','running')""",
                 (reason, run_id),
             )
+
+    def adopt_submission(self, run_id):
+        """Replace an interrupted worker lease while this process owns the coordinator lock."""
+        token=uuid.uuid4().hex;leased_until=_stamp(utcnow()+timedelta(seconds=self.lease_seconds))
+        with self.session.transaction(),self.session.connection() as connection:
+            row=connection.execute("SELECT * FROM jobs WHERE kind='run.submit' AND state='running' AND json_extract(payload,'$.run_id')=?",(run_id,)).fetchone()
+            if row is None:return None
+            connection.execute("UPDATE jobs SET lease_token=?,leased_until=? WHERE id=? AND state='running'",(token,leased_until,row["id"]))
+            return _job(connection.execute("SELECT * FROM jobs WHERE id=?",(row["id"],)).fetchone())
+
+    def reconcile_submission(self, run_id):
+        """Reclaim only the same quarantined intent after adapter verification."""
+        token=uuid.uuid4().hex;leased_until=_stamp(utcnow()+timedelta(seconds=self.lease_seconds))
+        with self.session.transaction(),self.session.connection() as connection:
+            row=connection.execute("SELECT * FROM jobs WHERE kind='run.submit' AND state='failed' AND json_extract(payload,'$.run_id')=? ORDER BY available_at DESC LIMIT 1",(run_id,)).fetchone()
+            if row is None:return None
+            connection.execute("UPDATE jobs SET state='running',lease_token=?,leased_until=?,last_error=NULL WHERE id=? AND state='failed'",(token,leased_until,row["id"]))
+            return _job(connection.execute("SELECT * FROM jobs WHERE id=?",(row["id"],)).fetchone())
 
     def _complete(self, job, *, state, error=None, available_at=None, renew_until=None):
         if not job.lease_token:

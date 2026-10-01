@@ -89,11 +89,12 @@ class InMemoryEventStore:
         event.sequence = stored.sequence
         return event
 
-    def list(self, workspace_id: str, *, after_sequence: int = 0, limit: int = 200):
+    def list(self, workspace_id: str, *, after_sequence: int = 0, limit: int = 200, aggregate_id: str | None = None):
         with self._lock:
             rows = [
                 deepcopy(x) for x in self._events
                 if x.workspace_id == workspace_id and (x.sequence or 0) > after_sequence
+                and (aggregate_id is None or x.aggregate_id == aggregate_id)
             ]
         return rows[:limit]
 
@@ -102,6 +103,7 @@ class InMemoryJobQueue:
     def __init__(self) -> None:
         self._pending = deque()
         self._inflight: dict[str, Job] = {}
+        self._quarantined: dict[str, Job] = {}
         self._deduplicated: dict[str, Job] = {}
         self._lock = Lock()
 
@@ -118,11 +120,16 @@ class InMemoryJobQueue:
             self._pending.append(job)
         return job
 
-    def dequeue(self) -> Job | None:
+    def dequeue(self, *, kind: str | None = None, require_execution: bool = False) -> Job | None:
         with self._lock:
-            if not self._pending:
+            index = next((i for i, row in enumerate(self._pending)
+                          if (kind is None or row.kind == kind)
+                          and (not require_execution or isinstance(row.payload.get("execution_spec"), dict))), None)
+            if index is None:
                 return None
+            self._pending.rotate(-index)
             job = self._pending.popleft()
+            self._pending.rotate(index)
             job.attempts += 1
             job.lease_token = uuid4().hex
             self._inflight[job.id] = deepcopy(job)
@@ -148,6 +155,10 @@ class InMemoryJobQueue:
 
     def quarantine_submission(self, run_id: str, reason: str) -> None:
         with self._lock:
+            for job in self._pending:
+                if job.kind == "run.submit" and job.payload.get("run_id") == run_id:
+                    job.last_error=reason
+                    self._quarantined[run_id]=deepcopy(job)
             self._pending = deque(
                 job for job in self._pending
                 if not (job.kind == "run.submit" and job.payload.get("run_id") == run_id)
@@ -155,4 +166,21 @@ class InMemoryJobQueue:
             for job_id, job in list(self._inflight.items()):
                 if job.kind == "run.submit" and job.payload.get("run_id") == run_id:
                     job.last_error = reason
+                    self._quarantined[run_id]=deepcopy(job)
                     self._inflight.pop(job_id, None)
+
+    def adopt_submission(self, run_id: str) -> Job | None:
+        with self._lock:
+            for job in self._inflight.values():
+                if job.kind=="run.submit" and job.payload.get("run_id")==run_id:
+                    job.lease_token=uuid4().hex
+                    return deepcopy(job)
+        return None
+
+    def reconcile_submission(self, run_id: str) -> Job | None:
+        with self._lock:
+            job=self._quarantined.pop(run_id,None)
+            if job is None:return None
+            job.lease_token=uuid4().hex
+            self._inflight[job.id]=deepcopy(job)
+            return deepcopy(job)

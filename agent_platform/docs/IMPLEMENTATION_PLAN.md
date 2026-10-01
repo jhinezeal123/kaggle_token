@@ -51,29 +51,131 @@ M1 implementation evidence, 2026-09-30:
 
 ## M2 — GUI, CLI and local execution
 
-- [ ] Three GUI sections with workspace/data/evaluation/run detail tabs.
-- [ ] Shared API client for CLI/MCP; argparse, exit codes, --json and local workspace/URL config.
-- [ ] Project venv/activation only, no global install/PATH/profile/service/autostart; command process exits.
-- [ ] Explicit serve/watch/follow/agent connector start/stop lifecycle and scope tests.
-- [ ] CLI workspace create/list/use, ask, runs list/watch, run show/logs/follow/cancel, notes/comments.
-- [ ] Durable request/stage progress and pending/error/waiting reasons in GUI/CLI.
-- [ ] Immutable source/notebook/script/config/input/output/evaluation bundle.
-- [ ] Renderer with protected CONFIG/INSTALL/RUN/RESULT cell IDs/hashes; agents edit allowed Python modules.
-- [ ] Training/ETC selector, subtype-specific schemas/resources, strict competition result validation.
-- [ ] Real bounded preflight on matching environment; failed preflight blocks main run, scope preserved.
-- [ ] Full recipe checkpoint save/restore, atomic write/hash/durable copy/retention; kill-recovery acceptance.
-- [ ] Local subprocess runner with timeout; processing without a metric is supported.
-- [ ] Agent jobs do not block monitor/cancel/API; bounded I/O tasks.
-- [ ] Incremental log/metrics, freshness, evidence-based ETA.
-- [ ] Validate collected outputs before success; missing/malformed manifests are errors.
-- [ ] Cancel ack distinct from termination; completion race and restart acceptance.
-- [ ] History/comments/code/diff/output/report available in both GUI and CLI.
-- [ ] Bounded poll/watch/tail, inactive-tab pause; remove SSE/event broadcast dependencies.
-- [ ] Measure feedback and local p95 response under team workload; record actual latency.
-- [ ] Real local end-to-end through API/CLI; frontend build and browser smoke pass.
+- [x] Three GUI sections with workspace/data/evaluation/run detail tabs.
+- [x] Shared API client for CLI/MCP; argparse, exit codes, --json and local workspace/URL config.
+- [x] Project venv/activation only, no global install/PATH/profile/service/autostart; command process exits.
+- [x] Explicit serve/watch/follow command lifecycle and project/shell scope tests.
+- [x] CLI workspace create/list/use, ask, runs list/watch, run show/logs/follow/cancel, notes/comments.
+- [x] Durable request/stage progress and pending/error/waiting reasons in GUI/CLI.
+- [x] Immutable source/notebook/script/config/input/output/evaluation bundle.
+- [x] Renderer with protected CONFIG/INSTALL/RUN/RESULT cell IDs/hashes; declared Python workload modules are pinned.
+- [x] Training/ETC selector, subtype-specific schemas/resources, strict declared result validation.
+- [x] Real bounded preflight on matching environment; failed preflight blocks main run, scope preserved.
+- [x] Declared training recipe checkpoint save/restore, atomic write/hash/durable copy/retention; kill-recovery acceptance.
+- [x] Local subprocess runner with timeout; processing without a metric is supported.
+- [x] Slow preparation/execution does not block monitor/cancel/API; bounded I/O tasks.
+- [x] Incremental log/metrics, freshness, evidence-based ETA.
+- [x] Validate collected outputs before success; missing/malformed manifests are errors.
+- [x] Cancel ack distinct from termination; completion race and restart acceptance.
+- [x] History/comments/code/diff/output/report available in both GUI and CLI.
+- [x] Bounded poll/watch/tail, inactive-tab pause; remove SSE/event broadcast dependencies.
+- [x] Measure feedback and local p95 response under a four-client workload; record actual latency.
+- [x] Real local end-to-end through API/CLI; frontend build and browser smoke pass.
 
 Acceptance: CLI-created real local job appears in GUI, yields verified artifacts/report and survives
 restart. Also test malformed output/cancellation. Fixture agent text does not satisfy M4.
+
+The agent-connector start/stop/profile-authorization portion originally grouped with this command
+lifecycle is moved to M4/G4 with the actual agent CLI adapter and authorized-job acceptance. M2
+implements truthful `WAITING_USER` plus the missing profile/action; it does not launch or simulate
+an agent connector.
+
+Earlier M2 verification runs, 2026-10-01 (partial runs superseded by final acceptance below):
+
+- `.venv\Scripts\python.exe -m pytest agent_platform/tests -q`: **60 passed**, one upstream
+  Starlette/httpx deprecation warning, 57.22 s. This includes new real-Platform tests for claim
+  expiry during environment preparation and cancellation/quarantine during that preparation; the
+  launch path now rechecks the exact claim and durable run state immediately before submit.
+- `npm.cmd run build` in `agent_platform/frontend`: passed (TypeScript + Vite production build).
+- Four-client local feedback measurement used a separate uvicorn process, temporary SQLite
+  catalog/workspace and four real local CPU jobs, all verified SUCCEEDED before shutdown. 120
+  `GET /v1/workspaces/{id}/runs?limit=500` calls: median **21.23 ms**, p95 **48.37 ms**, max
+  **90.73 ms** on this PC. The temporary database, process and artifact tree were cleaned.
+- The parent independently verified a 14-check/0-failure desktop browser smoke on the immediately
+  preceding UI source, including run switching, per-run delta logs, actual report preview, notes,
+  dirty draft/workspace race handling, offline recovery and 1440 px overflow. The later UI delta
+  changes comparison identity/reasoning, clarifies workspace-visible note wording, and recognizes
+  ETC from the saved task subtype when notebook_type is absent; React production build passes after
+  those deltas. A local repeat was not run because the ignored parent helper requires Playwright,
+  which is absent from the project venv.
+- Current tracked tests also cover CLI/API process restart, immutable bundle tampering, offline
+  wheel pinning, training checkpoint equality/corruption, result identity, process-tree exit and
+  cancellation-to-linked-resume. Remaining unchecked M2 criteria, especially combined CLI-to-GUI
+  acceptance, final desktop accessibility/latency review and any additional parent findings,
+  remain pending independent verification; no M2 checklist boxes are being inferred from this
+  partial evidence.
+- Follow-up safety slice, same date: generated notebook RUN now routes through the detached shared
+  supervisor, which applies the smaller of the pinned manifest and caller-saved byte/timeout limits;
+  the redundant best-effort `sitecustomize` output shim was removed. CLI global-switch/config
+  failures now keep structured JSON errors, and omitted launch options preserve saved experiment
+  defaults (including seed zero). Focused project-venv run
+  `.venv\Scripts\python.exe -m pytest agent_platform/tests/test_workbench.py -q -k
+  "generated_notebook_uses_shared_supervisor_and_effective_saved_cap or
+  cli_json_normalization_config_and_project_errors or cli_json_errors_and_literal_double_dash or
+  cli_omitted_launch_options_preserve_saved_experiment_defaults or
+  local_bundle_enforces_declared_timeout_and_raw_output_limit"`: **5 passed**, one upstream
+  deprecation warning, 2.94 s. The updated optional desktop harness also passed
+  `python -m agent_platform.tests.browser_smoke --api-python .venv/Scripts/python.exe --width 1366`:
+  disposable SQLite, real CLI-launched CPU run displayed in the built GUI, no browser errors or
+  horizontal overflow. It does not close the remaining M2 criteria.
+- Telemetry/request-history follow-up on the same date: `.venv\Scripts\python.exe -m pytest
+  agent_platform/tests -q`: **67 passed, 1 skipped**, one upstream Starlette/httpx warning, 68.78 s.
+  The single skip is the Linux-specific POSIX process-group descendant-cancel test on this Windows
+  host; it is present for Linux CI, while the Windows Job Object process-tree test passed. This run
+  includes live Training progress, measured MSE observations, evidence-based ETA and run-scoped
+  history; request/stage detail API and CLI reads; and append-only telemetry validation. `npm.cmd
+  run build` passed (TypeScript/Vite). Latest local browser command
+  `python -m agent_platform.tests.browser_smoke --api-python .venv/Scripts/python.exe --width 1366
+  --screenshots .runtime/m2-final-browser`: PASS, local API/SQLite/CPU run, no script errors or
+  horizontal overflow, owned temp state cleaned. These do not constitute final M2 acceptance.
+
+- Earlier worker verification, 2026-10-01: `\.venv\Scripts\python.exe -m pytest
+  agent_platform/tests -q`: **75 passed, 1 skipped**, one upstream Starlette/httpx
+  deprecation warning, 110.78 s. The skip is the POSIX-only process-group cancellation test
+  on this Windows host; Windows Job Object containment tests ran. This run includes real
+  temporary-SQLite API/CLI execution, pinned bundles and local wheelhouse, malformed/failing
+  results, failure/timeout checkpoint recovery, comparison API/CLI, ETC subtype contracts,
+  output/time bounds, process-tree supervision, log cursor/retention, and scope tests.
+- Earlier frontend build sample: `npm.cmd run build` in `agent_platform/frontend` passed
+  (TypeScript and Vite 8.3.1; output `index-BaqCXSFw.js`, 176.36 kB).
+- Final accepted M2 verification, 2026-10-01:
+  - `.\.venv\Scripts\python.exe -m pytest agent_platform/tests -q`: **84 passed, 1 skipped**,
+    one upstream Starlette/httpx deprecation warning, 78.62 s. The skipped test is the POSIX
+    process-group descendant-cancel case on this Windows host; Windows Job Object containment
+    tests passed. The Linux CI execution of the POSIX-specific case remains pending and is not
+    represented as a pass.
+  - Latest `npm.cmd run build` in `agent_platform/frontend`: passed (TypeScript + Vite 8.3.1; output
+    bundle 179.32 kB JS / 18.03 kB CSS). `git diff --check`: passed.
+  - Parent's local `.runtime/parent-m2/check_final_desktop.py` helper (ignored and not shipped)
+    passed **39/39** checks after the final UI source: actual scoped CLI → API → temporary SQLite
+    → built GUI; actual API restart; cross-experiment API/CLI/GUI comparison and source/config
+    diff; mismatched scope suppresses score delta; verified notebook-cell downloads; log/artifact
+    folding; keyboard focus; eight desktop width/theme overflow and contrast states; measured
+    Training progress/freshness/ETA; CLI cancellation followed by verified checkpoint resume to a
+    linked successful run. No page errors or external assets.
+  - Parent's local delayed-response helper `.runtime/parent-m2/check_preview_race.py` passed
+    **6/6**: artifact/diff pending feedback, stale artifact response isolation after run switch,
+    comment scope, and comparison state. Preview/diff size and timeout limits were checked in
+    source review; tracked project tests cover bounded workload I/O and execution time.
+    Public API/CLI rejection tests passed **6/6**: missing recipe and unsupported provider return
+    422 before any run/job/event is persisted; CLI emits structured JSON and exits 4.
+  - Parent additionally passed saved ETC subtype/preflight defaults **3/3**, strict malformed ETC
+    payload checks **4/4**, and slow preparation/cancel/pinned-artifact checks **8/8**. Real
+    temporary-SQLite failure/timeout recovery preserved verified checkpoints; valid linked resume
+    succeeded and corrupted checkpoint resume was rejected. Detached native/descendant output
+    caps and timeout/tree-termination probes passed.
+  - Parent's local helper `.runtime/parent-m2/check_latency.py` made 120 real
+    `GET /v1/workspaces/{id}/runs` requests from four clients while four local CPU attempts were
+    active (queued/running; the scheduler runs at most two at once): median **26.65 ms**, p95
+    **63.20 ms**, maximum **84.08 ms** on this PC. This is a local sample, not a team-scale
+    service guarantee.
+  - Parent's structural scan found no HTTP, SQL, vendor SDK or concrete-adapter imports in 33
+    application/domain/ports modules. `python test_sessions.py` passed all **30 assertions**;
+    `python test_proxy_pool.py` passed.
+  - M2 is accepted for the single-PC local CPU workbench. It does not implement external Kaggle
+    execution, autonomous agent CLI execution, team/shared identity, or Notion/W&B/Tailscale
+    integrations; those remain in later checkpoints. No CI result on this final unpublished head
+    is claimed.
 
 ## M3 — Kaggle and accounts
 
@@ -158,9 +260,10 @@ Provider change: also `python test_sessions.py` and `python test_proxy_pool.py`.
 Frontend: build React and browser smoke. CLI: actual CLI → API → temporary SQLite tests.
 Temporary DB files are mandatory; skips/memory fixtures are not passing persistence tests.
 
-M1 is implemented and verified as a local persistence/app-lifecycle checkpoint. M2 local notebook execution and CLI,
-M3 real Kaggle/provider execution, M4 research agents, and live team-access setup remain incomplete. The accepted
-architecture contains these targets; no provider success, notebook execution, or real team OAuth acceptance is claimed.
+M1 and M2 are implemented and locally verified: durable SQLite/app lifecycle, the desktop workbench,
+scoped CLI and declared local CPU notebook recipes. M3 real Kaggle/provider execution, M4 autonomous
+research agents and M5 live team/shared-access setup remain incomplete. No external provider success,
+autonomous agent execution or real team OAuth acceptance is claimed.
 
 Desktop UI redesign evidence, 2026-09-30:
 

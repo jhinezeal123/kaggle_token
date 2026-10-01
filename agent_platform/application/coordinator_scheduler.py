@@ -9,12 +9,15 @@ logger = logging.getLogger(__name__)
 
 
 class CoordinatorScheduler:
-    """Owns the app's durable-intent recovery loop; it never launches providers in M1."""
+    """Owns bounded local job dispatch and exact-attempt recovery inside one app."""
 
-    def __init__(self, recover_on_start: Callable[[], None], reconcile_expired: Callable[[], None], *, interval_seconds: float = 5.0):
+    def __init__(self, recover_on_start: Callable[[], None], reconcile_expired: Callable[[], None],
+                 process_jobs: Callable[[], None] | None = None, *, interval_seconds: float = 0.5, reconcile_interval_seconds: float = 5.0):
         self._recover_on_start = recover_on_start
         self._reconcile_expired = reconcile_expired
+        self._process_jobs = process_jobs or (lambda: None)
         self._interval = interval_seconds
+        self._reconcile_interval = reconcile_interval_seconds
         self._stop = Event()
         self._ready = Event()
         self._thread: Thread | None = None
@@ -47,11 +50,16 @@ class CoordinatorScheduler:
             self._ready.set()
             return
         self._ready.set()
+        last_reconcile = __import__("time").monotonic()
         while not self._stop.wait(self._interval):
             try:
-                self._reconcile_expired()
+                self._process_jobs()
+                now = __import__("time").monotonic()
+                if now - last_reconcile >= self._reconcile_interval:
+                    self._reconcile_expired()
+                    last_reconcile = now
             except Exception:
-                logger.exception("Coordinator intent reconciliation failed; will retry inspection")
+                logger.exception("Coordinator worker/reconciliation tick failed; will retry")
 
     def stop(self) -> None:
         thread, self._thread = self._thread, None
