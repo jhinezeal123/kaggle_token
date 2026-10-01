@@ -34,3 +34,6 @@ class JobQueue(Protocol):
     def reconcile_submission(self, run_id: str) -> Job | None:
         """Reclaim a quarantined submit only after its exact adapter handle is verified."""
         ...
+    def settle_submission(self, run_id: str) -> int:
+        """Settle this run's submit intent after exact terminal output validation; never requeue it."""
+        ...

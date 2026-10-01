@@ -47,7 +47,7 @@ def test_api_workspace_scope_identity_and_restart(platform):
         before_unsupported=durable_counts()
         supported_launch=prefix+f"/experiments/{supported['id']}/runs"
         unsupported=client.post(supported_launch,json={"provider":"kaggle"})
-        assert unsupported.status_code==422 and "no execution adapter" in unsupported.json()["detail"].lower()
+        assert unsupported.status_code==422 and "exact account_ref" in unsupported.json()["detail"].lower()
         assert durable_counts()==before_unsupported
         launch=supported_launch
         r = client.post(launch, json={"provider": "local"}, headers={"Idempotency-Key": "launch-1"})

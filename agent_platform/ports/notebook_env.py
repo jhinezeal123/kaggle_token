@@ -31,6 +31,13 @@ class LogDelta:
 class CancellationReceipt:
     acknowledged: bool
     terminal_confirmed: bool
+    not_sent: bool = False
+
+@dataclass(frozen=True)
+class MonitorPolicy:
+    detached: bool = False
+    initial_poll_seconds: float = 0.2
+    maximum_poll_seconds: float = 0.2
 
 @dataclass(frozen=True)
 class OutputManifest:
@@ -40,8 +47,11 @@ class OutputManifest:
 
 class NotebookEnv(Protocol):
     """Narrow replaceable execution boundary; no local PID/path leaks into callers."""
-    def prepare(self, bundle_ref: str, run_id: str, manifest_sha256: str) -> str: ...
-    def submit(self, handle: str) -> LaunchReceipt: ...
+    def prepare(self, bundle_ref: str, run_id: str, manifest_sha256: str,
+                context: dict[str, Any] | None = None) -> str: ...
+    def submit(self, handle: str, *, before_submit: Any | None = None) -> LaunchReceipt:
+        """Run the final durable cancellation/claim check immediately before launch."""
+        ...
     def inspect(self, handle: str) -> RunObservation: ...
     def pull_logs(self, handle: str, cursor: str, limit: int, *, final: bool = False) -> LogDelta: ...
     def request_cancel(self, handle: str) -> CancellationReceipt: ...
@@ -49,3 +59,4 @@ class NotebookEnv(Protocol):
     def collect_checkpoint(self, handle: str) -> dict[str, Any] | None:
         """Collect a hash-checked resumable checkpoint after confirmed termination."""
         ...
+    def monitor_policy(self, handle: str) -> MonitorPolicy: ...

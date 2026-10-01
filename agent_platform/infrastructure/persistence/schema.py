@@ -1,7 +1,7 @@
 """Small, app-managed SQLite migrations using only Python's sqlite3 module."""
 
-CATALOG_VERSION = 2
-WORKSPACE_VERSION = 4
+CATALOG_VERSION = 3
+WORKSPACE_VERSION = 6
 
 
 def _migrate(connection, steps, target_version: int) -> None:
@@ -61,6 +61,26 @@ CATALOG_MIGRATIONS = [
         "CREATE INDEX sessions_expiry ON sessions(expires_at)",
         "CREATE TABLE oauth_flows (state_hash TEXT PRIMARY KEY, verifier TEXT NOT NULL, expires_at TEXT NOT NULL)",
         "CREATE INDEX oauth_expiry ON oauth_flows(expires_at)",
+    ],
+    [
+        """CREATE TABLE account_snapshots (
+            account_ref TEXT PRIMARY KEY,
+            provider TEXT NOT NULL CHECK(provider='kaggle'),
+            state TEXT NOT NULL,
+            observed_at TEXT,
+            payload TEXT NOT NULL CHECK(json_valid(payload)),
+            updated_at TEXT NOT NULL
+        )""",
+        """CREATE TABLE account_refresh_jobs (
+            id TEXT PRIMARY KEY,
+            account_ref TEXT NOT NULL,
+            state TEXT NOT NULL CHECK(state IN ('pending','running','done','failed')),
+            lease_token TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            error TEXT
+        )""",
+        "CREATE INDEX account_refresh_jobs_claim ON account_refresh_jobs(state,created_at)",
     ],
 ]
 
@@ -137,6 +157,26 @@ WORKSPACE_MIGRATIONS = [
     ],
     [
         "CREATE TABLE run_log_ingestion (run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE, source_generation TEXT NOT NULL, source_cursor TEXT NOT NULL, updated_at TEXT NOT NULL)",
+    ],
+    [
+        """CREATE TABLE run_provider_operations (
+            run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+            operation TEXT NOT NULL CHECK(operation='cancel'),
+            state TEXT NOT NULL CHECK(state IN ('INTENT','ACKNOWLEDGED','UNCONFIRMED','TERMINAL')),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            detail TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(run_id,operation)
+        )""",
+        "CREATE INDEX run_provider_operations_state ON run_provider_operations(operation,state,updated_at)",
+    ],
+    [
+        "CREATE TABLE run_provider_operations_v6 (run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, operation TEXT NOT NULL CHECK(operation='cancel'), state TEXT NOT NULL CHECK(state IN ('INTENT','ACKNOWLEDGED','UNCONFIRMED','TERMINAL','NOT_SENT','RETRY_READY')), created_at TEXT NOT NULL, updated_at TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 1 CHECK(attempts BETWEEN 1 AND 3), PRIMARY KEY(run_id,operation))",
+        "INSERT INTO run_provider_operations_v6(run_id,operation,state,created_at,updated_at,detail) SELECT run_id,operation,state,created_at,updated_at,detail FROM run_provider_operations",
+        "DROP INDEX run_provider_operations_state",
+        "DROP TABLE run_provider_operations",
+        "ALTER TABLE run_provider_operations_v6 RENAME TO run_provider_operations",
+        "CREATE INDEX run_provider_operations_state ON run_provider_operations(operation,state,updated_at)",
     ],
 ]
 

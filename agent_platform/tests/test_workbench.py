@@ -41,6 +41,58 @@ def test_protected_bundle_and_real_local_runner(tmp_path):
     assert env.collect(receipt.handle).result["terminal_outcome"]=="SUCCEEDED"
     assert env.pull_logs(receipt.handle,0,20).entries
 
+
+def test_result_collection_verifies_bundle_without_local_runtime_equality(tmp_path,monkeypatch):
+    bundle,digest=create_bundle(tmp_path/"artifacts","run_"+"a"*32,_spec(),project_root=PROJECT)
+    execute_bundle(bundle,digest)
+    import agent_platform.execution.runner as runner
+    monkeypatch.setattr(runner,"verify_dependencies",lambda *args: (_ for _ in ()).throw(AssertionError("collector checked coordinator Python")))
+    result=validate_result(bundle/"output"/"result.json",digest)
+    assert result["terminal_outcome"]=="SUCCEEDED" and result["run_id"]=="run_"+"a"*32
+
+def test_legacy_local_result_without_runtime_fields_remains_collectable(tmp_path):
+    from agent_platform.execution.bundle import render_notebook, sha256
+    run_id="run_"+"9"*32
+    bundle,digest=create_bundle(tmp_path/"artifacts",run_id,_spec(run_id),project_root=PROJECT)
+    execute_bundle(bundle,digest)
+    manifest=json.loads((bundle/"manifest.json").read_text(encoding="utf-8"))
+    manifest.pop("target_runtime",None)
+    manifest_bytes=json.dumps(manifest,sort_keys=True,indent=2,allow_nan=False).encode()
+    (bundle/"manifest.json").write_bytes(manifest_bytes)
+    (bundle/"manifest.sha256").write_text(sha256(manifest_bytes),encoding="ascii")
+    legacy_digest=sha256(manifest_bytes)
+    notebook_bytes=json.dumps(render_notebook(run_id,manifest["config"],legacy_digest)).encode("utf-8")
+    (bundle/"notebook.ipynb").write_bytes(notebook_bytes)
+    result_path=bundle/"output"/"result.json"
+    result=json.loads(result_path.read_text(encoding="utf-8"))
+    result.pop("environment",None)
+    for item in result["artifacts"]:
+        if item["kind"]=="manifest":
+            item["sha256"]=legacy_digest
+            item["size_bytes"]=len(manifest_bytes)
+        elif item["kind"]=="notebook":
+            item["sha256"]=sha256(notebook_bytes)
+            item["size_bytes"]=len(notebook_bytes)
+    result_path.write_text(json.dumps(result),encoding="utf-8")
+    validated=validate_result(result_path,legacy_digest)
+    assert validated["run_id"]==run_id and "environment" not in validated
+
+def test_target_python_is_pinned_separately_and_checked_in_results(tmp_path):
+    run_id="run_"+"f"*32;target=f"{sys.version_info.major}.{sys.version_info.minor}"
+    spec=_spec(run_id,provider="kaggle",target_runtime={"provider":"kaggle","python":target})
+    bundle,digest=create_bundle(tmp_path/"artifacts",run_id,spec,project_root=PROJECT)
+    manifest=load_verified(bundle,digest)
+    assert manifest["dependencies"]["python"]==f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    assert manifest["target_runtime"]=={"provider":"kaggle","python":target}
+    execute_bundle(bundle,digest)
+    assert validate_result(bundle/"output"/"result.json",digest)["environment"]["python"].startswith(target+".")
+    result_path=bundle/"output"/"result.json";result=json.loads(result_path.read_text(encoding="utf-8"))
+    result["environment"]["python"]="3.1.0";result_path.write_text(json.dumps(result),encoding="utf-8")
+    with pytest.raises(ValueError,match="target runtime"):
+        validate_result(result_path,digest)
+    with pytest.raises(ValueError,match="pinned target_runtime"):
+        create_bundle(tmp_path/"other", "run_"+"e"*32, _spec("run_"+"e"*32,provider="kaggle"), project_root=PROJECT)
+
 def test_bundle_detects_rehashed_notebook_tampering_and_input_traversal(tmp_path):
     bundle,digest=create_bundle(tmp_path/"artifacts","run_"+"c"*32,_spec("run_"+"c"*32),project_root=PROJECT)
     notebook=json.loads((bundle/"notebook.ipynb").read_text())
@@ -98,6 +150,72 @@ def test_copied_bundle_runner_needs_no_coordinator_import(tmp_path):
     executed=subprocess.run([sys.executable,"-I","-c",code],cwd=tmp_path,env=notebook_env,capture_output=True,text=True,timeout=30)
     assert executed.returncode==0,executed.stderr[-1000:]
     assert validate_result(notebook_bundle/"output"/"result.json",notebook_digest)["run_id"]==notebook_id
+
+
+def test_kaggle_collection_stages_only_verified_nested_outputs_and_retries_atomically(tmp_path,monkeypatch):
+    from datetime import datetime,timezone
+    import shutil
+    from agent_platform.infrastructure.kaggle_notebook_env import KaggleNotebookEnv
+    from agent_platform.ports.notebook_env import RunObservation
+    run_id="run_"+"d"*32
+    bundle,digest=create_bundle(tmp_path/"artifacts",run_id,_spec(run_id),project_root=PROJECT)
+    deployment=tmp_path/"deployment";shutil.copytree(bundle,deployment)
+    execute_bundle(deployment,digest)
+    nested=deployment/"output"/"reports"/"model"/"summary.json"
+    nested.parent.mkdir(parents=True,exist_ok=True);nested.write_text('{"verified":true}',encoding="utf-8")
+    (deployment/"output"/"completion.json").write_text(json.dumps({"run_id":run_id,"terminal_outcome":"SUCCEEDED"}),encoding="utf-8")
+    (deployment/"output"/"runner.log").write_text("fixture completed\n",encoding="utf-8")
+    (deployment/"output"/"telemetry.jsonl").write_text('{"step":1}\n',encoding="utf-8")
+    result_path=deployment/"output"/"result.json"
+    result=json.loads(result_path.read_text(encoding="utf-8"))
+    result["artifacts"].append({"kind":"model","path":"output/reports/model/summary.json",
+        "sha256":hashlib.sha256(nested.read_bytes()).hexdigest(),"size_bytes":nested.stat().st_size})
+    result_path.write_text(json.dumps(result,sort_keys=True),encoding="utf-8")
+    contents={}
+    file_records=[]
+    for source in deployment.rglob("*"):
+        if not source.is_file() or "output" in source.relative_to(deployment).parts:continue
+        rel=source.relative_to(deployment).as_posix();file_records.append({"file_name":"ailab_bundle/"+rel,"url":"fixture://"+rel})
+    for source in (deployment/"output").rglob("*"):
+        if source.is_file():
+            rel=source.relative_to(deployment).as_posix();contents["fixture://"+rel]=source.read_bytes()
+            file_records.append({"file_name":"ailab_bundle/"+rel,"url":"fixture://"+rel})
+    class Client:
+        fail_nested=True
+        def identity(self):return {"active":True,"username":"alice"}
+        def output_page(self,username,slug,version,token):
+            assert token is None
+            return {"files":file_records,"next_page_token":""}
+        def download_output(self,url,*,max_bytes=8_000_000):
+            if url.endswith("reports/model/summary.json") and self.fail_nested:
+                self.fail_nested=False
+                raise TimeoutError("interrupted fixture download")
+            return contents[url]
+        def close(self):pass
+    cookie_file=tmp_path/"fixture-cookie.json";cookie_file.write_text('{"cookies":[]}',encoding="utf-8")
+    client=Client();env=KaggleNotebookEnv(tmp_path/"packages",lambda ref:None,lambda ref:{"api_token":"fixture","cookie_file":str(cookie_file)},client_factory=lambda *args:client)
+    import agent_platform.infrastructure.kaggle_notebook_env as adapter
+    from pathlib import PurePosixPath
+    snapshot={"status":"SUCCEEDED","kernel_session_id":125,"script_version_id":124,"files":[
+        {"full_path":record["file_name"],"name":PurePosixPath(record["file_name"]).name,
+         "url":record["url"],"size":len(contents[record["url"]])} for record in file_records if record["url"] in contents]}
+    monkeypatch.setattr(adapter,"_bounded_remote_call",lambda *args,**kwargs:snapshot)
+    env._handle=lambda handle:{"run_id":run_id,"version":1,"bundle_ref":str(bundle),"manifest_sha256":digest,
+        "username":"alice","slug":"alice/ailab-"+run_id[4:],"account_ref":"alice.txt",
+        "kernel_id":123,"script_version_id":124,"session_id":125}
+    env.inspect=lambda handle:RunObservation("SUCCEEDED",datetime.now(timezone.utc))
+    with pytest.raises(TimeoutError,match="interrupted fixture"):
+        env.collect("opaque")
+    assert all(not item.is_file() for item in (bundle/"output").rglob("*"))
+    collected=env.collect("opaque")
+    assert collected.result["run_id"]==run_id
+    assert (bundle/"output"/"reports"/"model"/"summary.json").is_file()
+    assert not (bundle/"output"/"summary.json").exists()
+    assert env.collect("opaque").result["run_id"]==run_id
+    (bundle/"output"/"reports"/"model"/"summary.json").write_text("tampered",encoding="utf-8")
+    with pytest.raises(RuntimeError,match="conflicts"):
+        env.collect("opaque")
+    assert (bundle/"output"/"reports"/"model"/"summary.json").read_text(encoding="utf-8")=="tampered"
 
 def test_pinned_offline_wheel_installs_in_isolated_environment(tmp_path):
     import base64,csv,hashlib,io,zipfile
@@ -175,6 +293,10 @@ def test_workspace_log_delta_and_cursor_commit_atomically(platform):
     assert reopened==after
     page=runtime.workbench.logs(run.id)
     assert [item["text"] for item in page["items"]]==["repeat","repeat"]
+    long_text="café"*1500;cursor=runtime.workbench.log_cursor(run.id)
+    assert runtime.workbench.ingest_log_delta(run.id,cursor,"source-A","opaque-cursor-3",[{"text":long_text}])
+    page=runtime.workbench.logs(run.id,2,10)
+    assert "".join(item["text"] for item in page["items"])==long_text
 
 def test_sqlite_log_retention_reports_pruned_cursor_gap(platform):
     platform.scheduler.stop();ws=platform.workspaces.create(name="Log retention",slug="log-retention",actor_id=platform.settings.local_user);runtime=platform.workspace(ws.id)
@@ -202,7 +324,7 @@ def test_monitor_drains_large_log_backlog_and_split_utf8_before_success(platform
         runtime.experiments.attach_code(exp.id,code_ref="local:custom-log",notebook_path=None,actor_id=platform.settings.local_user)
         run_id="run_"+"a"*32;spec=_spec(run_id,recipe="etc.processing_csv",task_subtype="Other",source_path=source.relative_to(PROJECT).as_posix(),source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),workspace_id=ws.id,experiment_id=exp.id,preflight=False)
         run=Run(workspace_id=ws.id,experiment_id=exp.id,provider="local",requested_by=platform.settings.local_user,spec_snapshot={"execution_spec":spec})
-        run.transition(RunStatus.QUEUED);runtime.run_repository.save(run)
+        run.transition(RunStatus.QUEUED);run.error_message="Previous submission was ambiguous";runtime.run_repository.save(run)
         job=runtime.jobs.enqueue("run.submit",{"run_id":run.id,"execution_spec":spec})
         claimed=runtime.jobs.dequeue(kind="run.submit",require_execution=True);assert claimed and claimed.id==job.id
         bundle,digest=create_bundle(platform.catalog.data_dir/"artifacts",run.id,spec,project_root=PROJECT)
@@ -213,6 +335,7 @@ def test_monitor_drains_large_log_backlog_and_split_utf8_before_success(platform
         runtime.execution.monitor(run.id,receipt.handle,claimed,digest,str(bundle))
         final=runtime.runs.require(run.id)
         assert final.status==RunStatus.SUCCEEDED
+        assert final.error_message is None
         lines=runtime.workbench.logs(run.id,limit=10000)["items"]
         texts=[item["text"] for item in lines]
         assert texts.count("repeated-row")==650
@@ -249,6 +372,10 @@ def test_api_real_local_training_and_truthful_waiting_request(platform):
         assert any(event["event_type"]=="run.observed" and "mse" in event["payload"]["metrics"] for event in history)
         artifacts=client.get(base+f"/runs/{run_id}/artifacts").json()
         assert {a["kind"] for a in artifacts} >= {"bundle","notebook","source","config","report","checkpoint"}
+        page_one=client.get(base+f"/runs/{run_id}/artifacts?after=0&limit=2").json()
+        page_two=client.get(base+f"/runs/{run_id}/artifacts?after=2&limit=2").json()
+        assert len(page_one)==2 and len(page_two)==2 and not ({a["id"] for a in page_one}&{a["id"] for a in page_two})
+        assert client.get(base+f"/runs/{run_id}/artifacts?limit=501").status_code==422
         source_artifact=next(a for a in artifacts if a["kind"]=="source" and a["relative_path"]=="workload.py")
         content=client.get(base+f"/runs/{run_id}/artifacts/{source_artifact['id']}/content")
         assert content.status_code==200 and b"def run" in content.content
@@ -266,9 +393,91 @@ def test_api_real_local_training_and_truthful_waiting_request(platform):
         assert client.post(base+f"/runs/{run_id}/notes",json={"body":"private durable note"}).status_code==204
         assert "private durable note" in client.get(base+f"/runs/{run_id}").json()["notes"]
         assert client.post(base+f"/runs/{run_id}/comments",json={"body":"workspace discussion"}).status_code==201
-        assert client.get(base+f"/runs/{run_id}/comments").json()[0]["body"]=="workspace discussion"
+        for body in ("second discussion", "third discussion"):
+            assert client.post(base+f"/runs/{run_id}/comments",json={"body":body}).status_code==201
+        all_comments=client.get(base+f"/runs/{run_id}/comments?limit=10").json()
+        first_comment=client.get(base+f"/runs/{run_id}/comments?after=0&limit=1").json()
+        second_comment=client.get(base+f"/runs/{run_id}/comments?after=1&limit=1").json()
+        assert len(all_comments)==3 and first_comment==all_comments[:1] and second_comment==all_comments[1:2]
+        assert client.get(base+f"/runs/{run_id}/comments?limit=501").status_code==422
         stored=platform.workspace(ws["id"]).workbench.list_requests()
         assert stored[0]["id"]==ask.json()["id"] and stored[0]["stages"][-1]["state"]=="WAITING_USER"
+
+
+def test_api_gated_kaggle_runtime_probe_persists_exact_intent_without_dispatch(platform,monkeypatch):
+    from fastapi.testclient import TestClient
+    from agent_platform.apps.api.main import create_app
+
+    # Keep the real temporary catalog/workspace repositories but stop dispatch:
+    # this verifies the public intent path without making an upstream request.
+    platform.scheduler.stop()
+    account={"account_ref":"fixture.txt","provider":"kaggle","username":"fixture-owner","identity_verified":True}
+    monkeypatch.setattr(platform.catalog,"account_snapshots",lambda:[account])
+    state={"ready":False,"enabled":False,"account_ref":"fixture.txt","target_python":"discover",
+           "reason":"Policy is disabled","max_runtime_seconds":60}
+    monkeypatch.setattr(platform.kaggle_gate,"status",lambda account_ref=None:dict(state))
+    with TestClient(create_app(platform=platform),base_url="http://127.0.0.1",client=("127.0.0.1",50117)) as client:
+        workspace=client.post("/v1/workspaces",json={"name":"Probe","slug":"probe"}).json()
+        base=f"/v1/workspaces/{workspace['id']}"
+        evaluation={"schema":"synthetic_mse","version":"1","metric":"mse","direction":"minimize",
+            "dataset":"synthetic","split":"held-out","scope":"one point","seed":17,
+            "synthetic_data_policy":"synthetic only"}
+        assert client.put(base+"/config",json={"baseline":{},"data":{},"evaluation":evaluation}).status_code==200
+        experiment=client.post(base+"/experiments",json={"name":"Bounded probe","objective":"discover runtime",
+            "code_ref":"built-in","config":{"recipe":"training.linear_synthetic","run_config":{"steps":20,"seed":17},"preflight":True}}).json()
+        endpoint=base+f"/experiments/{experiment['id']}/runs"
+        for body in ({"provider":"kaggle","account_ref":"fixture.txt"},
+                     {"provider":"kaggle"},
+                     {"provider":"kaggle","account_ref":"other.txt"},
+                     {"provider":"kaggle","account_ref":"fixture.txt","accelerator":"GPU"}):
+            rejected=client.post(endpoint,json=body)
+            assert rejected.status_code==422,rejected.text
+        runtime=platform.workspace(workspace["id"])
+        assert runtime.runs.list(workspace_id=workspace["id"])==[]
+        state.update(ready=True,enabled=True,reason="test-only reviewed policy")
+        accepted=client.post(endpoint,json={"provider":"kaggle","account_ref":"fixture.txt","accelerator":"CPU"},
+            headers={"Idempotency-Key":"g1-runtime-probe-intent"})
+        assert accepted.status_code==202,accepted.text
+        run=accepted.json();assert run["provider"]=="kaggle" and run["account_ref"]=="fixture.txt" and run["status"]=="QUEUED"
+        saved=platform.workspace(workspace["id"]).runs.require(run["id"])
+        execution=saved.spec_snapshot["execution_spec"]
+        assert execution["target_runtime"]=={"provider":"kaggle","python":"discover","mode":"runtime_probe"}
+        assert execution["account_username"]=="fixture-owner" and execution["config"]=={"steps":20,"seed":17}
+        assert execution["timeout_seconds"]==60 and execution["max_output_bytes"]==1_000_000
+        import sqlite3
+        with sqlite3.connect(platform.catalog.workspace_path(workspace["id"])) as db:
+            jobs=db.execute("SELECT kind,payload FROM jobs").fetchall()
+        assert len(jobs)==1 and jobs[0][0]=="run.submit"
+        assert json.loads(jobs[0][1])["execution_spec"]==execution
+        assert client.get(base+f"/runs/{run['id']}").json()["status"]=="QUEUED"
+
+
+def test_artifact_after_first_page_remains_downloadable_by_scoped_id(platform,tmp_path):
+    import hashlib
+    from fastapi.testclient import TestClient
+    from agent_platform.apps.api.main import create_app
+    ws=platform.workspaces.create(name="Paged evidence",slug="paged-evidence",actor_id=platform.settings.local_user)
+    runtime=platform.workspace(ws.id)
+    experiment=runtime.experiments.create(workspace_id=ws.id,name="Fixture",objective="page artifact metadata",
+        actor_id=platform.settings.local_user)
+    runtime.experiments.attach_code(experiment.id,code_ref="fixture",notebook_path=None,actor_id=platform.settings.local_user)
+    run=runtime.runs.launch(experiment.id,provider="local",account_ref=None,actor_id=platform.settings.local_user,
+        request_key="paged-artifact-fixture",execution_spec=None)
+    bundle=tmp_path/"bundle";bundle.mkdir()
+    runtime.workbench.save_execution(run.id,"SUCCEEDED","fixture-handle",manifest_sha256="a"*64,bundle_ref=str(bundle))
+    for index in range(101):
+        relative=f"output/item-{index:03}.txt";content=f"artifact-{index}".encode()
+        target=bundle/relative;target.parent.mkdir(exist_ok=True);target.write_bytes(content)
+        runtime.workbench.add_artifact(run.id,"output",relative,hashlib.sha256(content).hexdigest(),len(content))
+    pages=[]
+    with TestClient(create_app(platform=platform),base_url="http://127.0.0.1",client=("127.0.0.1",50081)) as client:
+        pages.append(client.get(f"/v1/workspaces/{ws.id}/runs/{run.id}/artifacts?limit=100").json())
+        pages.append(client.get(f"/v1/workspaces/{ws.id}/runs/{run.id}/artifacts?after=100&limit=100").json())
+        assert len(pages[0])==100 and len(pages[1])==1
+        last=pages[1][0]
+        response=client.get(f"/v1/workspaces/{ws.id}/runs/{run.id}/artifacts/{last['id']}/content")
+        assert response.status_code==200 and response.content==b"artifact-100"
+        assert client.get(f"/v1/workspaces/{ws.id}/runs/{run.id}/artifacts?after={2**100}").status_code==422
 
 def test_cancelled_run_checkpoint_resumes_as_linked_api_attempt(platform):
     with TestClient(create_app(platform=platform),base_url="http://127.0.0.1",client=("127.0.0.1",50002)) as client:
@@ -414,6 +623,63 @@ def test_local_telemetry_reads_latest_valid_record_after_large_history(tmp_path)
     finally:
         if env.inspect(receipt.handle).state=="RUNNING":env.request_cancel(receipt.handle)
 
+def test_local_inspection_waits_for_cancellation_receipt_after_tree_exit(tmp_path):
+    from threading import Event, Thread
+    run_id="run_"+"7"*32
+    spec=_spec(run_id,config={"steps":200,"seed":0,"step_delay_seconds":0.03},preflight=False)
+    bundle,digest=create_bundle(tmp_path/"artifacts",run_id,spec,project_root=PROJECT)
+    env=LocalNotebookEnv(PROJECT,tmp_path/"artifacts",timeout_seconds=30)
+    receipt=env.submit(env.prepare(str(bundle),run_id,digest))
+    deadline=time.monotonic()+15
+    while time.monotonic()<deadline and not (bundle/"output"/"checkpoint.json").is_file():time.sleep(.025)
+    assert (bundle/"output"/"checkpoint.json").is_file()
+    entered,release=Event(),Event();original=env._record_cancelled
+    def pause_before_receipt(value,path):
+        entered.set()
+        if not release.wait(10):raise TimeoutError("test did not release cancellation receipt")
+        original(value,path)
+    env._record_cancelled=pause_before_receipt
+    cancellation=[];observation=[]
+    cancel_thread=Thread(target=lambda:cancellation.append(env.request_cancel(receipt.handle)))
+    inspect_thread=Thread(target=lambda:observation.append(env.inspect(receipt.handle)))
+    cancel_thread.start()
+    try:
+        assert entered.wait(10),"cancellation did not reach the post-tree/pre-receipt boundary"
+        inspect_thread.start();time.sleep(.1)
+        assert inspect_thread.is_alive(),"inspect inferred loss before the durable cancellation receipt was written"
+    finally:
+        release.set();cancel_thread.join(10)
+        if inspect_thread.ident is not None:inspect_thread.join(10)
+    assert not cancel_thread.is_alive() and not inspect_thread.is_alive()
+    assert cancellation and cancellation[0].terminal_confirmed
+    assert observation and observation[0].state=="CANCELLED"
+    assert env.collect_checkpoint(receipt.handle)["kind"]=="checkpoint"
+
+def test_local_cancel_waits_for_exact_launch_receipt_after_final_guard(tmp_path):
+    from threading import Event, Thread
+    run_id="run_"+"6"*32
+    spec=_spec(run_id,config={"steps":200,"seed":0,"step_delay_seconds":0.03},preflight=False)
+    bundle,digest=create_bundle(tmp_path/"artifacts",run_id,spec,project_root=PROJECT)
+    env=LocalNotebookEnv(PROJECT,tmp_path/"artifacts",timeout_seconds=30)
+    handle=env.prepare(str(bundle),run_id,digest)
+    guard_passed,release=Event(),Event();submitted=[];cancelled=[]
+    def before_submit():
+        guard_passed.set()
+        if not release.wait(10):raise TimeoutError("test did not release final launch guard")
+    submit_thread=Thread(target=lambda:submitted.append(env.submit(handle,before_submit=before_submit)))
+    cancel_thread=Thread(target=lambda:cancelled.append(env.request_cancel(handle)))
+    submit_thread.start()
+    try:
+        assert guard_passed.wait(10)
+        cancel_thread.start();time.sleep(.1)
+        assert cancel_thread.is_alive(),"cancel treated the guarded spawn window as a missing process"
+    finally:
+        release.set();submit_thread.join(10)
+        if cancel_thread.ident is not None:cancel_thread.join(10)
+    assert not submit_thread.is_alive() and not cancel_thread.is_alive()
+    assert submitted and cancelled and cancelled[0].terminal_confirmed
+    assert env.inspect(submitted[0].handle).state=="CANCELLED"
+
 def test_failed_receipt_retains_verified_training_checkpoint(tmp_path):
     run_id="run_"+"c"*32
     spec=_spec(run_id,config={"steps":10,"seed":0,"step_delay_seconds":0},preflight=False)
@@ -458,6 +724,134 @@ def test_stale_submission_claim_cannot_commit_success(platform):
     runtime.execution.monitor(run.id,handle,claimed,digest,str(bundle))
     assert runtime.runs.require(run.id).status==RunStatus.RUNNING
     assert runtime.jobs.dequeue(kind="run.submit",require_execution=True) is None
+
+
+def test_verified_remote_terminal_settles_submit_and_recollection_is_idempotent(platform,tmp_path):
+    from datetime import datetime,timezone
+    from agent_platform.ports.notebook_env import LogDelta,MonitorPolicy,OutputManifest,RunObservation
+    from agent_platform.domain.enums import RunStatus
+    platform.scheduler.stop()
+    ws=platform.workspaces.create(name="Remote terminal",slug="remote-terminal",actor_id=platform.settings.local_user)
+    runtime=platform.workspace(ws.id)
+    run_id="run_"+"f"*32
+    spec={"evaluation":{"metric":"mse"}}
+    experiment=runtime.experiments.create(workspace_id=ws.id,name="Exact remote",objective="reconcile terminal evidence",actor_id=platform.settings.local_user)
+    run=Run(id=run_id,workspace_id=ws.id,experiment_id=experiment.id,provider="kaggle",
+        requested_by=platform.settings.local_user,spec_snapshot={"execution_spec":spec},
+        error_message="A prior SAVE response was ambiguous")
+    run.transition(RunStatus.QUEUED);run.transition(RunStatus.SUBMISSION_UNCERTAIN)
+    runtime.run_repository.save(run)
+    runtime.jobs.enqueue("run.submit",{"run_id":run_id})
+    claim=runtime.jobs.dequeue(kind="run.submit");assert claim
+    runtime.jobs.fail(claim,"ambiguous provider reply",retry=False)
+    handle='{"adapter":"fixture-exact-kaggle-handle"}'
+    manifest_sha="a"*64;bundle_ref=str(tmp_path/"bundle")
+    runtime.workbench.save_execution(run_id,"SUBMISSION_UNCERTAIN",handle,
+        manifest_sha256=manifest_sha,bundle_ref=bundle_ref)
+    class ExactCompletedEnv:
+        def monitor_policy(self,_handle):return MonitorPolicy(detached=True,initial_poll_seconds=3,maximum_poll_seconds=30)
+        def pull_logs(self,_handle,cursor,limit,*,final=False):
+            return LogDelta("fixture:v1:s9",cursor,(),False,datetime.now(timezone.utc))
+        def inspect(self,_handle):return RunObservation("SUCCEEDED",datetime.now(timezone.utc))
+        def collect(self,_handle):return OutputManifest(run_id,{"measurements":{"mse":1.25}},(
+            {"kind":"report","path":"output/report.md","sha256":"b"*64,"size_bytes":7},))
+    runtime.execution.notebook_env=ExactCompletedEnv()
+    add_artifact=runtime.workbench.add_artifact
+    def fail_after_artifact(*args,**kwargs):
+        add_artifact(*args,**kwargs)
+        raise RuntimeError("Injected evidence transaction failure")
+    runtime.workbench.add_artifact=fail_after_artifact
+    import pytest
+    with pytest.raises(RuntimeError,match="Injected evidence transaction failure"):
+        runtime.execution.monitor(run_id,handle,None,manifest_sha,bundle_ref)
+    runtime.workbench.add_artifact=add_artifact
+    assert runtime.runs.require(run_id).status==RunStatus.SUBMISSION_UNCERTAIN
+    assert runtime.runs.require(run_id).error_message=="A prior SAVE response was ambiguous"
+    with runtime.session.connection() as db:
+        row=db.execute("SELECT state,attempts FROM jobs WHERE kind='run.submit' AND json_extract(payload,'$.run_id')=?",(run_id,)).fetchone()
+    assert tuple(row)==("failed",1)
+    assert not any(event.event_type=="run.succeeded" for event in runtime.events.list(ws.id,aggregate_id=run_id))
+    assert runtime.workbench.artifacts(run_id,0,100)==[]
+
+    runtime.execution.monitor(run_id,handle,None,manifest_sha,bundle_ref)
+    assert runtime.runs.require(run_id).status==RunStatus.SUCCEEDED
+    assert runtime.runs.require(run_id).error_message is None
+    assert runtime.workbench.artifacts(run_id,0,100)[0]["relative_path"]=="output/report.md"
+    with runtime.session.connection() as db:
+        row=db.execute("SELECT state,attempts FROM jobs WHERE kind='run.submit' AND json_extract(payload,'$.run_id')=?",(run_id,)).fetchone()
+    assert tuple(row)==("done",1)
+    runtime.execution.monitor(run_id,handle,None,manifest_sha,bundle_ref)
+    assert len([event for event in runtime.events.list(ws.id,aggregate_id=run_id)
+                if event.event_type=="run.succeeded"])==1
+    assert len(runtime.workbench.artifacts(run_id,0,100))==1
+    with runtime.session.connection() as db:
+        row=db.execute("SELECT state,attempts FROM jobs WHERE kind='run.submit' AND json_extract(payload,'$.run_id')=?",(run_id,)).fetchone()
+    assert tuple(row)==("done",1)
+
+def test_late_success_observation_cannot_overwrite_failed_terminal_run(platform,tmp_path):
+    from datetime import datetime,timezone
+    from agent_platform.ports.notebook_env import LogDelta,MonitorPolicy,OutputManifest,RunObservation
+    platform.scheduler.stop()
+    ws=platform.workspaces.create(name="Contradictory terminal",slug="contradictory-terminal",actor_id=platform.settings.local_user)
+    runtime=platform.workspace(ws.id);run_id="run_"+"e"*32
+    experiment=runtime.experiments.create(workspace_id=ws.id,name="Terminal guard",objective="keep terminal outcome immutable",actor_id=platform.settings.local_user)
+    run=Run(id=run_id,workspace_id=ws.id,experiment_id=experiment.id,provider="kaggle",requested_by=platform.settings.local_user,
+        spec_snapshot={"execution_spec":{"evaluation":{"metric":"mse"}}})
+    run.transition(RunStatus.QUEUED);run.transition(RunStatus.STARTING);run.transition(RunStatus.RUNNING);run.transition(RunStatus.FAILED,error="Verified failure")
+    runtime.run_repository.save(run)
+    runtime.jobs.enqueue("run.submit",{"run_id":run_id});claim=runtime.jobs.dequeue(kind="run.submit");assert claim
+    runtime.jobs.fail(claim,"failed attempt",retry=False)
+    handle='{"adapter":"fixture-exact-handle"}';manifest_sha="c"*64;bundle_ref=str(tmp_path/"bundle")
+    runtime.workbench.save_execution(run_id,"FAILED",handle,manifest_sha256=manifest_sha,bundle_ref=bundle_ref)
+    class ContradictorySuccessEnv:
+        def monitor_policy(self,_handle):return MonitorPolicy(detached=True)
+        def pull_logs(self,_handle,cursor,limit,*,final=False):return LogDelta("g1",cursor,(),False,datetime.now(timezone.utc))
+        def inspect(self,_handle):return RunObservation("SUCCEEDED",datetime.now(timezone.utc))
+        def collect(self,_handle):return OutputManifest(run_id,{"measurements":{"mse":0.0}},())
+    runtime.execution.notebook_env=ContradictorySuccessEnv()
+    runtime.execution.monitor(run_id,handle,claim,manifest_sha,bundle_ref)
+    assert runtime.runs.require(run_id).status==RunStatus.FAILED
+    assert runtime.runs.require(run_id).error_message=="Verified failure"
+    assert runtime.workbench.execution(run_id).state=="FAILED"
+    assert not any(event.event_type=="run.succeeded" for event in runtime.events.list(ws.id,aggregate_id=run_id))
+    with runtime.session.connection() as db:
+        row=db.execute("SELECT state,attempts FROM jobs WHERE kind='run.submit' AND json_extract(payload,'$.run_id')=?",(run_id,)).fetchone()
+    assert tuple(row)==("failed",1)
+
+@pytest.mark.parametrize("provider_state,expected",[("CANCELLED",RunStatus.CANCELLED),("FAILED",RunStatus.FAILED),("SUCCEEDED",RunStatus.SUCCEEDED)])
+def test_exact_remote_terminal_status_survives_log_transport_failure(platform,tmp_path,provider_state,expected):
+    from datetime import datetime,timezone
+    from agent_platform.ports.notebook_env import MonitorPolicy,OutputManifest,RunObservation
+    platform.scheduler.stop()
+    ws=platform.workspaces.create(name=f"Log outage {provider_state}",slug=f"log-outage-{provider_state.lower()}",actor_id=platform.settings.local_user)
+    runtime=platform.workspace(ws.id);run_id="run_"+hashlib.sha256(provider_state.encode()).hexdigest()[:32]
+    experiment=runtime.experiments.create(workspace_id=ws.id,name="Exact terminal",objective="terminal status survives log outage",actor_id=platform.settings.local_user)
+    run=Run(id=run_id,workspace_id=ws.id,experiment_id=experiment.id,provider="kaggle",requested_by=platform.settings.local_user,
+        spec_snapshot={"execution_spec":{"evaluation":{"metric":"mse"}}})
+    run.transition(RunStatus.QUEUED);run.transition(RunStatus.STARTING);run.transition(RunStatus.RUNNING);runtime.run_repository.save(run)
+    runtime.jobs.enqueue("run.submit",{"run_id":run_id});claim=runtime.jobs.dequeue(kind="run.submit");assert claim
+    runtime.jobs.fail(claim,"ambiguous saved submit",retry=False)
+    handle='{"adapter":"fixture-terminal"}';manifest_sha="d"*64;bundle_ref=str(tmp_path/provider_state)
+    runtime.workbench.save_execution(run_id,"RUNNING",handle,manifest_sha256=manifest_sha,bundle_ref=bundle_ref)
+    class LogUnavailableEnv:
+        def monitor_policy(self,_handle):return MonitorPolicy(detached=True)
+        def pull_logs(self,*_args,**_kwargs):raise TimeoutError("injected log outage")
+        def inspect(self,_handle):return RunObservation(provider_state,datetime.now(timezone.utc))
+        def collect(self,_handle):return OutputManifest(run_id,{"measurements":{"mse":1.0}},())
+        def collect_checkpoint(self,_handle):return None
+    runtime.execution.notebook_env=LogUnavailableEnv()
+    runtime.execution.monitor(run_id,handle,None,manifest_sha,bundle_ref)
+    assert runtime.runs.require(run_id).status==expected
+    assert runtime.workbench.execution(run_id).state==expected.value
+    terminal_event={RunStatus.CANCELLED:"run.cancelled",RunStatus.FAILED:"run.failed",RunStatus.SUCCEEDED:"run.succeeded"}[expected]
+    count=sum(event.event_type==terminal_event for event in runtime.events.list(ws.id,aggregate_id=run_id))
+    assert count==1
+    runtime.execution.monitor(run_id,handle,None,manifest_sha,bundle_ref)
+    assert runtime.runs.require(run_id).status==expected
+    assert sum(event.event_type==terminal_event for event in runtime.events.list(ws.id,aggregate_id=run_id))==1
+    with runtime.session.connection() as db:
+        job=db.execute("SELECT state,attempts FROM jobs WHERE kind='run.submit' AND json_extract(payload,'$.run_id')=?",(run_id,)).fetchone()
+    assert tuple(job)==("done",1)
 
 @pytest.mark.parametrize("expiry_stage",["preparation","environment_install","bundle_recording","before_launch"])
 def test_expired_submit_claim_never_crosses_local_launch_boundary(platform,expiry_stage):
@@ -541,6 +935,71 @@ def test_cancel_or_lost_claim_during_environment_install_never_launches(platform
     else:
         assert current.status==RunStatus.QUEUED
         assert runtime.jobs.dequeue(kind="run.submit",require_execution=True) is None
+
+@pytest.mark.parametrize("outcome",["cancel_before_send","cancel_during_ambiguous_send"])
+def test_kaggle_launch_boundary_distinguishes_unsent_cancel_from_ambiguous_save(platform,outcome):
+    from threading import Event,Thread
+    from datetime import datetime,timezone
+    from agent_platform.ports.notebook_env import LaunchReceipt
+
+    platform.scheduler.stop()
+    identity_ready=Event();continue_submit=Event();save_sent=Event();save_response=Event();state={"saves":0}
+    class BoundaryKaggle:
+        def prepare(self,bundle_ref,run_id,manifest_sha256,context=None):return "opaque-attempt"
+        def monitor_policy(self,handle):
+            from agent_platform.ports.notebook_env import MonitorPolicy
+            return MonitorPolicy(detached=True)
+        def submit(self,handle,*,before_submit=None):
+            # Model the potentially slow identity/package/policy work before
+            # the final durable fence, then the single mutating SAVE boundary.
+            identity_ready.set()
+            assert continue_submit.wait(5)
+            if before_submit:before_submit()
+            state["saves"]+=1;save_sent.set()
+            if outcome=="cancel_during_ambiguous_send":
+                assert save_response.wait(5)
+                raise TimeoutError("SAVE response was lost after transmission")
+            return LaunchReceipt(run_id,"opaque-attempt",datetime.now(timezone.utc))
+
+    platform.notebook_env=BoundaryKaggle()
+    ws=platform.workspaces.create(name=f"Boundary {outcome}",slug=f"boundary-{outcome}",actor_id=platform.settings.local_user)
+    runtime=platform.workspace(ws.id)
+    exp=runtime.experiments.create(workspace_id=ws.id,name="Pinned remote",objective="verify launch fencing",actor_id=platform.settings.local_user)
+    runtime.experiments.attach_code(exp.id,code_ref="fixture:remote",notebook_path=None,actor_id=platform.settings.local_user)
+    run_id="run_"+hashlib.sha256(outcome.encode()).hexdigest()[:32]
+    spec=_spec(run_id,workspace_id=ws.id,experiment_id=exp.id,account_username="alice",target_runtime={"provider":"kaggle","python":"3.12"})
+    run=Run(workspace_id=ws.id,experiment_id=exp.id,provider="kaggle",account_ref="alice.txt",
+            requested_by=platform.settings.local_user,spec_snapshot={"execution_spec":spec})
+    run.transition(RunStatus.QUEUED);runtime.run_repository.save(run)
+    runtime.jobs.enqueue("run.submit",{"run_id":run.id,"execution_spec":spec})
+    claimed=runtime.jobs.dequeue(kind="run.submit",require_execution=True);assert claimed
+    worker=Thread(target=runtime.execution.execute_submission,args=(claimed,),daemon=True);worker.start()
+    try:
+        assert identity_ready.wait(10)
+        if outcome=="cancel_during_ambiguous_send":
+            # Let the final guard pass and prove SAVE was crossed before the
+            # response blocks. Cancellation cannot make this FAILED or safe
+            # to submit again because the external outcome is now ambiguous.
+            continue_submit.set();assert save_sent.wait(10)
+            runtime.runs.request_cancel(run.id,actor_id=platform.settings.local_user)
+            save_response.set()
+        else:
+            runtime.runs.request_cancel(run.id,actor_id=platform.settings.local_user)
+            continue_submit.set()
+        worker.join(10);assert not worker.is_alive()
+        current=runtime.runs.require(run.id)
+        if outcome=="cancel_before_send":
+            assert current.status==RunStatus.CANCELLED
+            assert state["saves"]==0
+            assert runtime.workbench.execution(run.id).state=="CANCELLED"
+        else:
+            assert current.status==RunStatus.SUBMISSION_UNCERTAIN
+            assert current.status!=RunStatus.FAILED
+            assert state["saves"]==1
+    finally:
+        continue_submit.set()
+        save_response.set()
+        worker.join(5)
 
 def test_failed_prelaunch_prepare_retains_pinned_code_and_configuration(platform):
     platform.scheduler.stop()
@@ -665,20 +1124,25 @@ def test_local_runner_rejects_malformed_etc_payload_types(tmp_path,subtype,paylo
     finally:source.unlink(missing_ok=True)
 
 def test_unacknowledged_cancel_feedback_does_not_claim_adapter_acceptance():
+    from contextlib import nullcontext
     class Jobs:
         def renew(self,job):pass
         def ack(self,job):pass
+        def fail(self,job,error,retry=False):pass
     class Runs:
         def get(self,run_id):return type("Run",(),{"status":RunStatus.CANCEL_REQUESTED})()
     class Evidence:
         messages=[]
         def execution(self,run_id):return type("Execution",(),{"handle":"opaque-handle"})()
         def append_log(self,run_id,message):self.messages.append(message)
+        def cancel_operation_state(self,run_id):return None
+        def begin_cancel_operation(self,run_id):return "INTENT",True
+        def finish_cancel_operation(self,run_id,state,detail=""):return True
     class Adapter:
         def request_cancel(self,handle):return CancellationReceipt(False,False)
-    service=object.__new__(RunExecutionService);service.jobs=Jobs();service.runs=Runs();service.evidence=Evidence();service.notebook_env=Adapter()
+    service=object.__new__(RunExecutionService);service.jobs=Jobs();service.runs=Runs();service.evidence=Evidence();service.notebook_env=Adapter();service.uow=type("Uow",(),{"transaction":staticmethod(nullcontext)})()
     service.process_cancel(type("Job",(),{"payload":{"run_id":"run_test"}})())
-    assert service.evidence.messages==["Local adapter did not confirm the cancellation request; run remains CANCEL_REQUESTED while status is reconciled."]
+    assert service.evidence.messages==["Cancellation was not confirmed; exact provider status is still being checked."]
 
 def test_declared_training_module_uses_pinned_generic_result_contract(tmp_path):
     source=PROJECT/"agent_platform"/"workloads"/"_test_generic_training.py"
@@ -757,8 +1221,10 @@ def test_killed_training_attempt_resumes_to_uninterrupted_result(tmp_path):
     with pytest.raises(ValueError,match="Resume checkpoint"):
         execute_bundle(resumed,resume_hash)
 
-def test_cli_json_errors_and_literal_double_dash(capsys):
-    from agent_platform.apps.cli.__main__ import main
+def test_cli_json_errors_and_literal_double_dash(capsys,monkeypatch):
+    from agent_platform.apps.cli import __main__ as cli
+    main=cli.main
+    monkeypatch.setattr(cli,"read_config",lambda project:{})
     code=main(["--json","run","start"])
     parsed=json.loads(capsys.readouterr().out)
     assert code==2 and parsed["exit_code"]==2 and "required" in parsed["error"]
@@ -911,3 +1377,192 @@ def test_scoped_cli_real_api_run_survives_owned_server_restart(tmp_path):
             assert client.get("/").status_code==200
     finally:
         stop(process)
+
+
+def test_acked_kaggle_restart_resumes_exact_monitor_without_resubmitting(tmp_path,monkeypatch):
+    import json
+    from datetime import datetime,timezone
+    from agent_platform.apps import bootstrap
+    from agent_platform.ports.notebook_env import LaunchReceipt,LogDelta,MonitorPolicy,RunObservation
+    state={"submits":0,"inspects":0}
+    class FakeKaggle:
+        def __init__(self,*args,**kwargs):pass
+        def prepare(self,bundle_ref,run_id,manifest_sha256,context=None):
+            return json.dumps({"adapter":"kaggle-v1","attempt_id":"fixture","run_id":run_id,
+                               "bundle_ref":bundle_ref,"manifest_sha256":manifest_sha256},sort_keys=True)
+        def submit(self,handle,*,before_submit=None):
+            if before_submit:before_submit()
+            state["submits"]+=1
+            return LaunchReceipt(json.loads(handle)["run_id"],handle,datetime.now(timezone.utc))
+        def monitor_policy(self,handle):return MonitorPolicy(detached=True,initial_poll_seconds=.02,maximum_poll_seconds=.05)
+        def inspect(self,handle):
+            state["inspects"]+=1
+            return RunObservation("RUNNING",datetime.now(timezone.utc))
+        def pull_logs(self,handle,cursor,limit,*,final=False):
+            raise TimeoutError("Fixture output endpoint is unavailable")
+        def request_cancel(self,handle):return CancellationReceipt(False,False,not_sent=True)
+        def collect(self,handle):raise AssertionError("A RUNNING fixture must not collect outputs")
+        def collect_checkpoint(self,handle):return None
+    monkeypatch.setattr(bootstrap,"KaggleNotebookEnv",FakeKaggle)
+    settings=Settings(catalog_path=tmp_path/"catalog.sqlite3")
+    first=Platform(settings);second=None
+    try:
+        first.initialize();ws=first.workspaces.create(name="Kaggle restart",slug="kaggle-restart",actor_id=settings.local_user)
+        rt=first.workspace(ws.id)
+        exp=rt.experiments.create(workspace_id=ws.id,name="Pinned remote attempt",objective="verify restart",actor_id=settings.local_user)
+        rt.experiments.attach_code(exp.id,code_ref="fixture:remote",notebook_path=None,actor_id=settings.local_user)
+        run_id="run_"+"e"*32
+        spec=_spec(run_id,workspace_id=ws.id,experiment_id=exp.id,account_username="alice",target_runtime={"provider":"kaggle","python":"3.12"})
+        run=rt.runs.launch(exp.id,provider="kaggle",account_ref="alice.txt",actor_id=settings.local_user,
+                           request_key="acked-remote-restart",execution_spec=spec)
+        deadline=time.monotonic()+15;saved=None
+        while time.monotonic()<deadline:
+            saved=rt.workbench.execution(run.id)
+            if saved and saved.state=="RUNNING":break
+            time.sleep(.05)
+        assert saved and saved.state=="RUNNING" and state["submits"]==1
+        # Exact status remains observable while the saved app state is
+        # deliberately uncertain; only monitor adoption may restore it.
+        rt.runs.mark_submission_uncertain(run.id,reason="restart fixture uncertainty")
+        first.close()
+        second=Platform(settings);second.initialize();rt2=second.workspace(ws.id)
+        deadline=time.monotonic()+8
+        while time.monotonic()<deadline and rt2.runs.require(run.id).status!=RunStatus.RUNNING:time.sleep(.03)
+        assert rt2.runs.require(run.id).status==RunStatus.RUNNING
+        assert state["submits"]==1 and state["inspects"]>=2
+        assert rt2.workbench.execution(run.id).state=="RUNNING"
+    finally:
+        if second is not None:second.close()
+        else:first.close()
+
+
+def test_ambiguous_save_cancel_intent_survives_restart_and_exact_running_recovery(tmp_path,monkeypatch):
+    from threading import Event,Thread
+    from datetime import datetime,timezone
+    from agent_platform.apps import bootstrap
+    from agent_platform.ports.notebook_env import LaunchReceipt,LogDelta,MonitorPolicy,RunObservation
+    state={"submits":0,"cancels":0,"block_save":Event(),"allow_response":Event()}
+    class FakeKaggle:
+        def __init__(self,*args,**kwargs):pass
+        def prepare(self,bundle_ref,run_id,manifest_sha256,context=None):
+            return json.dumps({"adapter":"kaggle-v1","attempt_id":"fixture-"+run_id,
+                "run_id":run_id,"account_ref":"alice.txt","username":"alice","slug":"alice/ailab-"+run_id[-32:],
+                "bundle_ref":bundle_ref,"manifest_sha256":manifest_sha256,"version":None})
+        def submit(self,handle,*,before_submit=None):
+            if before_submit:before_submit()
+            state["submits"]+=1;state["block_save"].set()
+            assert state["allow_response"].wait(5)
+            raise TimeoutError("SAVE response lost after request transmission")
+        def monitor_policy(self,handle):return MonitorPolicy(detached=True,initial_poll_seconds=.02,maximum_poll_seconds=.05)
+        def inspect(self,handle):return RunObservation("RUNNING",datetime.now(timezone.utc))
+        def pull_logs(self,handle,cursor,limit,*,final=False):return LogDelta("fixture:v1",str(cursor),(),False,datetime.now(timezone.utc))
+        def request_cancel(self,handle):
+            state["cancels"]+=1
+            return CancellationReceipt(False,False,not_sent=True)
+        def collect(self,handle):raise AssertionError("running fixture cannot collect")
+        def collect_checkpoint(self,handle):return None
+    monkeypatch.setattr(bootstrap,"KaggleNotebookEnv",FakeKaggle)
+    settings=Settings(catalog_path=tmp_path/"catalog.sqlite3")
+    first=Platform(settings);second=None;worker=None
+    try:
+        first.initialize();first.scheduler.stop()
+        first.notebook_env=FakeKaggle()
+        ws=first.workspaces.create(name="Ambiguous cancel",slug="ambiguous-cancel",actor_id=settings.local_user)
+        runtime=first.workspace(ws.id)
+        exp=runtime.experiments.create(workspace_id=ws.id,name="Pinned remote",objective="preserve cancel after lost response",actor_id=settings.local_user)
+        runtime.experiments.attach_code(exp.id,code_ref="fixture:remote",notebook_path=None,actor_id=settings.local_user)
+        run_id="run_"+"c"*32;spec=_spec(run_id,workspace_id=ws.id,experiment_id=exp.id,account_username="alice",target_runtime={"provider":"kaggle","python":"3.12"})
+        run=Run(workspace_id=ws.id,experiment_id=exp.id,provider="kaggle",account_ref="alice.txt",requested_by=settings.local_user,spec_snapshot={"execution_spec":spec})
+        run.transition(RunStatus.QUEUED);runtime.run_repository.save(run)
+        runtime.jobs.enqueue("run.submit",{"run_id":run.id,"execution_spec":spec})
+        submit_job=runtime.jobs.dequeue(kind="run.submit",require_execution=True);assert submit_job
+        worker=Thread(target=runtime.execution.execute_submission,args=(submit_job,),daemon=True);worker.start()
+        assert state["block_save"].wait(10)
+        runtime.runs.request_cancel(run.id,actor_id=settings.local_user)
+        state["allow_response"].set();worker.join(10);assert not worker.is_alive()
+        assert runtime.runs.require(run.id).status==RunStatus.SUBMISSION_UNCERTAIN
+        assert runtime.workbench.cancel_operation_state(run.id)=="NOT_SENT"
+        cancel_job=runtime.jobs.dequeue(kind="run.cancel");assert cancel_job
+        runtime.execution.process_cancel(cancel_job)
+        assert runtime.workbench.cancel_operation_state(run.id)=="NOT_SENT"
+        saved=runtime.workbench.execution(run.id);assert saved and saved.handle
+        first.close()
+        second=Platform(settings);second.initialize();runtime2=second.workspace(ws.id)
+        deadline=time.monotonic()+8
+        while time.monotonic()<deadline and runtime2.runs.require(run.id).status!=RunStatus.CANCEL_REQUESTED:
+            time.sleep(.03)
+        assert runtime2.runs.require(run.id).status==RunStatus.CANCEL_REQUESTED
+        assert state["submits"]==1
+        assert runtime2.workbench.cancel_operation_state(run.id) in {"NOT_SENT","INTENT","RETRY_READY"}
+    finally:
+        state["allow_response"].set()
+        if worker is not None:worker.join(5)
+        if second is not None:second.close()
+        else:first.close()
+
+
+@pytest.mark.parametrize("provider_state",["ACKNOWLEDGED","UNCONFIRMED"])
+def test_cancel_intent_marker_never_overwrites_a_sent_or_ambiguous_operation(platform,provider_state):
+    platform.scheduler.stop()
+    ws=platform.workspaces.create(name=f"Cancel marker {provider_state}",slug=f"cancel-marker-{provider_state.lower()}",actor_id=platform.settings.local_user)
+    runtime=platform.workspace(ws.id)
+    exp=runtime.experiments.create(workspace_id=ws.id,name="Cancellation identity",objective="preserve provider operation state",actor_id=platform.settings.local_user)
+    runtime.experiments.attach_code(exp.id,code_ref="fixture:remote",notebook_path=None,actor_id=platform.settings.local_user)
+    run=Run(workspace_id=ws.id,experiment_id=exp.id,provider="kaggle",requested_by=platform.settings.local_user)
+    run.transition(RunStatus.QUEUED);runtime.run_repository.save(run)
+    state,created=runtime.workbench.begin_cancel_operation(run.id);assert created and state=="INTENT"
+    assert runtime.workbench.finish_cancel_operation(run.id,provider_state,"existing provider operation")
+    assert not runtime.workbench.ensure_cancel_not_sent(run.id,"preserve user intent")
+    assert runtime.workbench.cancel_operation_state(run.id)==provider_state
+
+
+def test_remote_monitor_pool_deduplicates_per_run_and_observes_more_handles_than_slots():
+    from threading import Event,Lock
+    from types import SimpleNamespace
+    from agent_platform.ports.notebook_env import MonitorPolicy
+    platform=object.__new__(Platform)
+    platform._stopping=False
+    platform._remote_monitor_workers={};platform._remote_monitor_queue={};platform._remote_monitor_after={}
+    platform._remote_monitor_lock=Lock()
+    platform.notebook_env=SimpleNamespace(monitor_policy=lambda handle:MonitorPolicy(True,3,30))
+    counts={};active=0;peak=0;gate=Event();lock=Lock()
+    class Execution:
+        def monitor(self,run_id,*args):
+            nonlocal active,peak
+            with lock:
+                counts[run_id]=counts.get(run_id,0)+1;active+=1;peak=max(peak,active)
+            if run_id.endswith("1"):gate.wait(2)
+            else:time.sleep(.03)
+            with lock:active-=1
+    class Runs:
+        def require(self,run_id):return SimpleNamespace(status=RunStatus.RUNNING)
+    runtime=SimpleNamespace(execution=Execution(),runs=Runs())
+    try:
+        args=(runtime,"run_1","opaque-1",None,"d","bundle")
+        platform._queue_remote_monitor(*args,force=True)
+        deadline=time.monotonic()+2
+        while time.monotonic()<deadline:
+            with platform._remote_monitor_lock:
+                if "run_1" in platform._remote_monitor_workers:break
+            time.sleep(.005)
+        platform._queue_remote_monitor(*args,force=True)
+        for suffix in ("2","3"):
+            platform._queue_remote_monitor(runtime,"run_"+suffix,"opaque-"+suffix,None,"d","bundle",force=True)
+        time.sleep(.1)
+        gate.set()
+        deadline=time.monotonic()+3
+        while time.monotonic()<deadline:
+            with platform._remote_monitor_lock:
+                if not platform._remote_monitor_workers and not platform._remote_monitor_queue:break
+            time.sleep(.01)
+        assert counts=={"run_1":1,"run_2":1,"run_3":1}
+        assert peak<=2
+        with platform._remote_monitor_lock:
+            platform._stopping=True
+            platform._remote_monitor_queue["run_4"]=(runtime,"opaque-4",None,"d","bundle")
+            platform._fill_remote_monitor_slots_locked()
+        assert counts.get("run_4",0)==0
+    finally:
+        gate.set()
+        with platform._remote_monitor_lock:workers=list(platform._remote_monitor_workers.values())
+        for worker in workers:worker.join(timeout=2)

@@ -1,0 +1,527 @@
+"""Pinned Kaggle SDK boundary with explicit account credentials and finite I/O."""
+from __future__ import annotations
+
+import time
+import multiprocessing
+import importlib
+from typing import Any
+
+KAGGLE_LOGS_BASE_URL = "https://www.kaggle.com/api/v1"
+
+
+class KaggleResponseLimitError(RuntimeError):
+    """Safe rejection for oversized, redirected or overdue SDK responses."""
+
+
+class KaggleSdkAccountClient:
+    """A single-account client. Credentials are arguments, never process globals."""
+
+    def __init__(self, username: str, api_token: str, *, connect_timeout: float = 3.0,
+                 read_timeout: float = 12.0, operation_timeout: float = 20.0,
+                 max_response_bytes: int = 4_000_000, client: Any | None = None,
+                 _direct: bool = False) -> None:
+        if not username or not api_token:
+            raise ValueError("An explicitly verified Kaggle username and API token are required")
+        if not (0 < connect_timeout <= 10 and 0 < read_timeout <= 30):
+            raise ValueError("Kaggle request deadlines exceed the supported bound")
+        if not (0 < operation_timeout <= 30) or not (1024 <= max_response_bytes <= 8_000_000):
+            raise ValueError("Kaggle response limits exceed the supported bound")
+        self.username = username
+        self._timeout = (connect_timeout, read_timeout)
+        self._operation_timeout = operation_timeout
+        self._max_response_bytes = max_response_bytes
+        self._closed = False
+        self._direct = _direct or client is not None
+        self._username = username
+        self._api_token = api_token
+        if client is None:
+            from kagglesdk.kaggle_env import KaggleEnv
+            from kagglesdk.kaggle_http_client import KaggleHttpClient
+            from kagglesdk.kernels.services.kernels_api_service import KernelsApiClient
+
+            http = KaggleHttpClient(env=KaggleEnv.PROD, username=username, api_token=api_token,
+                                    user_agent="ailab-agent-platform/0.1")
+            # Initialize with explicit credentials, then disable ambient proxy,
+            # netrc, and environment authentication/settings before any request.
+            http._init_session()
+            http._session.trust_env = False
+            raw_send=http._session.send
+            http._session.send = _deadline_send(raw_send,self._timeout,
+                                                operation_timeout,max_response_bytes)
+            self._http = http
+            self._raw_send=raw_send
+            self._api = KernelsApiClient(http)
+        else:
+            # Test seam for offline request-contract tests.
+            self._http = None
+            self._raw_send=None
+            self._api = client
+
+    def save_kernel(self, request: dict[str, Any]) -> dict[str, Any]:
+        self._ensure_open()
+        if not self._direct:
+            return self._in_child("save_kernel", (request,))
+        return self._save_kernel(request)
+
+    def identity(self) -> dict[str, Any]:
+        """Introspect this exact OAuth credential; never trust registry labels."""
+        self._ensure_open()
+        if not self._direct:
+            return self._in_child("identity", ())
+        if self._http is None and callable(getattr(self._api, "identity", None)):
+            return self._api.identity()
+        return self._identity()
+
+    def get_kernel(self, username: str, slug: str, version: int | None = None) -> dict[str, Any]:
+        """Read one exact owner/slug, optionally pinned to a version label."""
+        self._ensure_open()
+        self._assert_owner(username)
+        if not isinstance(slug, str) or not slug or "/" in slug or len(slug) > 64:
+            raise ValueError("Kaggle kernel lookup requires the saved exact slug")
+        if version is not None and (type(version) is not int or version < 1):
+            raise ValueError("Kaggle kernel lookup version must be positive")
+        if not self._direct:
+            return self._in_child("get_kernel", (username, slug, version))
+        return self._get_kernel(username, slug, version)
+
+    def _get_kernel(self, username: str, slug: str, version: int | None = None) -> dict[str, Any]:
+        from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest
+        self._assert_owner(username)
+        request = ApiGetKernelRequest()
+        request.user_name, request.kernel_slug = username, slug
+        if version is not None:
+            request.version_label = str(version)
+        response = self._api.get_kernel(request)
+        metadata = getattr(response, "metadata", None)
+        blob = getattr(response, "blob", None)
+        ref = getattr(metadata, "ref", "")
+        author = getattr(metadata, "author", "")
+        private = getattr(metadata, "is_private", False)
+        current_version = getattr(metadata, "current_version_number", 0)
+        source = getattr(blob, "source", "")
+        blob_slug = getattr(blob, "slug", "")
+        if (not metadata or not blob or ref != f"{username}/{slug}" or author != username
+                or private is not True or type(current_version) is not int or current_version < 1
+                or not isinstance(source, str) or not source or blob_slug not in {slug, ref}):
+            raise RuntimeError("Kaggle exact kernel lookup returned incomplete or mismatched private metadata")
+        if version is not None and current_version != version:
+            raise RuntimeError("Kaggle exact kernel version differs from the pinned version")
+        if len(source.encode("utf-8")) > 32_000_000:
+            raise KaggleResponseLimitError("Kaggle kernel source exceeds the configured content bound")
+        return {"ref": ref, "author": author, "is_private": True,
+                "version_number": current_version, "kernel_id": getattr(metadata, "id", None),
+                "source": source}
+
+    def _identity(self) -> dict[str, Any]:
+        from kagglesdk.kaggle_client import KaggleClient
+        from kagglesdk.kaggle_env import KaggleEnv
+        from kagglesdk.security.types.oauth_service import IntrospectTokenRequest
+
+        client = KaggleClient(env=KaggleEnv.PROD, username=self.username, api_token=self._api_token,
+                              user_agent="ailab-agent-platform/0.1")
+        http = client.http_client()
+        http._init_session()
+        http._session.trust_env = False
+        http._session.send = _deadline_send(http._session.send, self._timeout,
+                                            self._operation_timeout, self._max_response_bytes)
+        try:
+            request = IntrospectTokenRequest()
+            request.token = self._api_token
+            response = client.security.oauth_client.introspect_token(request)
+            actual_username = getattr(response, "username", None)
+            active = getattr(response, "active", False)
+            if active is not True or not isinstance(actual_username, str) or not actual_username:
+                raise RuntimeError("Kaggle credential identity was not active")
+            return {"username": actual_username, "active": True}
+        finally:
+            http._session.close()
+
+    def _save_kernel(self, request: dict[str, Any]) -> dict[str, Any]:
+        from kagglesdk.kernels.types.kernels_api_service import ApiSaveKernelRequest
+        from kagglesdk.kernels.types.kernels_enums import KernelExecutionType
+        body = ApiSaveKernelRequest()
+        for key, value in request.items():
+            if key not in {"slug", "new_title", "text", "kernel_type", "language", "is_private", "enable_internet",
+                           "enable_gpu", "enable_tpu", "machine_shape", "session_timeout_seconds",
+                           "kernel_execution_type", "dataset_data_sources", "competition_data_sources",
+                           "kernel_data_sources", "model_data_sources"}:
+                raise ValueError("Unsupported field in Kaggle kernel request")
+            if key in {"dataset_data_sources", "competition_data_sources", "kernel_data_sources", "model_data_sources"}:
+                if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+                    raise ValueError("Kaggle source attachments must be a list of version-pinned references")
+                if value:
+                    # Kaggle's save request source refs do not pin source versions.
+                    # The deployment archive carries hash-pinned inputs instead.
+                    raise ValueError("Unversioned Kaggle source attachments are refused; package approved inputs by hash")
+            if key == "kernel_execution_type" and isinstance(value, str):
+                try:
+                    value = KernelExecutionType[value]
+                except KeyError as exc:
+                    raise ValueError("Unsupported Kaggle kernel execution mode") from exc
+            setattr(body, key, value)
+        if not body.slug.startswith(self.username + "/"):
+            raise ValueError("Kaggle kernel slug must use the pinned account identity")
+        response = self._api.save_kernel(body)
+        result = _fields(response, ("ref", "url", "version_number", "kernel_id", "error",
+                                    "invalid_tags",
+                                    "invalid_arguments", "invalid_competition_sources",
+                                    "invalid_dataset_sources", "invalid_kernel_sources",
+                                    "invalid_model_sources"))
+        if result.get("error") or any(result.get(key) for key in result if key.startswith("invalid_")):
+            raise RuntimeError("Kaggle rejected the saved kernel request; inspect the pinned request configuration")
+        if (result.get("ref") != body.slug or type(result.get("version_number")) is not int
+                or result["version_number"] < 1):
+            raise RuntimeError("Kaggle save response lacks an exact kernel ref and version; reconcile this attempt")
+        return result
+
+    def status(self, username: str, slug: str, version: int) -> dict[str, Any]:
+        self._ensure_open()
+        if not self._direct:
+            return self._in_child("status", (username, slug, version))
+        return self._status(username, slug, version)
+
+    def session_logs(self, session_id: int) -> list[dict[str, Any]]:
+        self._ensure_open()
+        if type(session_id) is not int or session_id <= 0:
+            raise ValueError("Kaggle log reads require the pinned positive session ID")
+        if not self._direct:
+            return self._in_child("session_logs", (session_id,))
+        return self._session_logs(session_id)
+
+    def _session_logs(self, session_id: int) -> list[dict[str, Any]]:
+        import requests
+        url=f"{KAGGLE_LOGS_BASE_URL}/kernels/sessions/{session_id}/logs/stream"
+        request=requests.Request("GET",url,headers={"Accept":"application/json, text/event-stream"})
+        prepared=self._http._session.prepare_request(request)
+        response=self._raw_send(prepared,allow_redirects=False,stream=True,timeout=self._timeout)
+        try:
+            if response.status_code>=300:
+                raise RuntimeError(f"Kaggle session log request returned HTTP {response.status_code}")
+            content_type=response.headers.get("Content-Type","").lower()
+            advertised=response.headers.get("Content-Length")
+            if advertised and int(advertised)>1_000_000:
+                raise KaggleResponseLimitError("Kaggle session log snapshot exceeds 1 MB")
+            body=bytearray();started=time.monotonic();deadline=started+min(self._operation_timeout,3.0)
+            if "event-stream" in content_type:
+                try:response.raw._fp.fp.raw._sock.settimeout(min(self._timeout[1],1.0))
+                except AttributeError:pass
+                try:
+                    # Small SSE records may be flushed without a 4 KiB frame;
+                    # consume them promptly while the bounded child owns the
+                    # hard operation deadline.
+                    for chunk in response.iter_content(chunk_size=1):
+                        if time.monotonic()>=deadline:break
+                        if chunk:body.extend(chunk)
+                        if len(body)>1_000_000:raise KaggleResponseLimitError("Kaggle session log stream exceeds 1 MB")
+                except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError):
+                    pass
+                return _parse_session_logs(bytes(body),"text/event-stream")
+            expected=int(advertised) if advertised else None
+            try:
+                for chunk in response.iter_content(chunk_size=64*1024):
+                    if time.monotonic()>=deadline:
+                        raise KaggleResponseLimitError("Kaggle session log snapshot exceeded its read window")
+                    if not chunk:continue
+                    body.extend(chunk)
+                    if len(body)>1_000_000:raise KaggleResponseLimitError("Kaggle session log snapshot exceeds 1 MB")
+                    if expected is not None and len(body)>=expected:break
+            except requests.exceptions.ReadTimeout as exc:
+                raise KaggleResponseLimitError("Kaggle session log snapshot did not finish within its read window") from exc
+            if expected is not None and len(body)!=expected:
+                raise KaggleResponseLimitError("Kaggle session log snapshot ended before its advertised length")
+            return _parse_session_logs(bytes(body),content_type)
+        finally:response.close()
+
+    def _status(self, username: str, slug: str, version: int) -> dict[str, Any]:
+        from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest
+        self._assert_owner(username)
+        request = ApiGetKernelSessionStatusRequest()
+        request.user_name, request.kernel_slug, request.version_label = username, slug, str(version)
+        response = self._api.get_kernel_session_status(request)
+        return _fields(response, ("status", "failure_message"))
+
+    def output_page(self, username: str, slug: str, version: int,
+                    page_token: str | None) -> dict[str, Any]:
+        self._ensure_open()
+        if not self._direct:
+            return self._in_child("output_page", (username, slug, version, page_token))
+        return self._output_page(username, slug, version, page_token)
+
+    def download_output(self, url: str, *, max_bytes: int = 8_000_000) -> bytes:
+        self._ensure_open()
+        if type(max_bytes) is not int or not 1 <= max_bytes <= 8_000_000:
+            raise ValueError("Kaggle output size is outside the supported bound")
+        if not self._direct:
+            return self._in_child("download_output", (url, max_bytes))
+        return self._download_output(url, max_bytes)
+
+    def _download_output(self, url: str, max_bytes: int) -> bytes:
+        from urllib.parse import urlparse
+        import requests
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or parsed.hostname not in {"www.kaggle.com", "kaggle.com", "storage.googleapis.com", "www.kaggleusercontent.com"}:
+            raise ValueError("Kaggle output URL is outside the approved HTTPS hosts")
+        request = requests.Request("GET", url).prepare()
+        response = self._http._session.send(request, allow_redirects=False, stream=True,
+            timeout=self._timeout)
+        try:
+            if response.status_code >= 300:
+                raise RuntimeError("Kaggle output download was not directly authorized")
+            advertised = response.headers.get("Content-Length")
+            if advertised and int(advertised) > max_bytes:
+                raise KaggleResponseLimitError("Kaggle output exceeds the configured artifact byte limit")
+            body=bytearray()
+            for chunk in response.iter_content(chunk_size=64*1024):
+                if not chunk:continue
+                body.extend(chunk)
+                if len(body)>max_bytes:raise KaggleResponseLimitError("Kaggle output exceeds the configured artifact byte limit")
+            return bytes(body)
+        finally:response.close()
+
+    def _output_page(self, username: str, slug: str, version: int,
+                     page_token: str | None) -> dict[str, Any]:
+        from kagglesdk.kernels.types.kernels_api_service import ApiListKernelSessionOutputRequest
+        self._assert_owner(username)
+        request = ApiListKernelSessionOutputRequest()
+        request.user_name, request.kernel_slug, request.version_label = username, slug, str(version)
+        request.page_size = 100
+        if page_token is not None:
+            request.page_token = page_token
+        response = self._api.list_kernel_session_output(request)
+        raw_files=getattr(response,"files",[]) or []
+        if len(raw_files)>100:raise RuntimeError("Kaggle output page exceeded the file-count limit")
+        files=[]
+        for item in raw_files:
+            file_name=getattr(item,"file_name","")
+            url=getattr(item,"url","")
+            if (not isinstance(file_name,str) or not isinstance(url,str)
+                    or len(file_name)>255 or len(url)>2048):
+                raise RuntimeError("Kaggle output page contained an invalid file record")
+            files.append({"file_name":file_name,"url":url})
+        log=getattr(response,"log","")
+        log_truncated=False
+        if not isinstance(log,str):log=""
+        if len(log.encode("utf-8",errors="replace"))>256_000:
+            raw=log.encode("utf-8",errors="replace")[-256_000:]
+            log="\n[older provider log bytes omitted]\n"+raw.decode("utf-8",errors="replace")
+            log_truncated=True
+        return {"files":files,"log":log,"log_truncated":log_truncated,
+                "next_page_token":getattr(response,"next_page_token","") or ""}
+
+    def cancel_session(self, session_id: int) -> None:
+        self._ensure_open()
+        if not self._direct:
+            self._in_child("cancel_session", (session_id,))
+            return
+        self._cancel_session(session_id)
+
+    def _cancel_session(self, session_id: int) -> None:
+        from kagglesdk.kernels.types.kernels_api_service import ApiCancelKernelSessionRequest
+        if type(session_id) is not int or session_id <= 0:
+            raise ValueError("Cancellation requires an exact positive Kaggle session ID")
+        request = ApiCancelKernelSessionRequest()
+        request.kernel_session_id = session_id
+        self._api.cancel_kernel_session(request)
+
+    def _assert_owner(self, username: str) -> None:
+        if username != self.username:
+            raise ValueError("Kaggle account identity does not match the saved attempt")
+
+    def _ensure_open(self):
+        if self._closed:
+            raise RuntimeError("Kaggle account client is closed")
+
+    def _in_child(self, method: str, args: tuple[Any, ...]):
+        result = _bounded_child_call("agent_platform.infrastructure.kaggle_sdk_client:_sdk_child_call",
+            (self._username, self._api_token, method, args, self._timeout,
+             self._operation_timeout, self._max_response_bytes), self._operation_timeout)
+        ok, value = result
+        if not ok:
+            if isinstance(value, dict):
+                status = value.get("http_status")
+                category = value.get("category")
+                if type(status) is int and isinstance(category, str):
+                    raise RuntimeError(
+                        f"Kaggle {method} request returned HTTP {status} ({category}); "
+                        "the exact attempt outcome may be ambiguous and must be reconciled before retrying"
+                    )
+            raise RuntimeError(f"Kaggle {method} request failed ({value}); reconcile this exact attempt before retrying")
+        return value
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._http is not None and self._http._session is not None:
+            self._http._session.close()
+
+
+def _fields(value: Any, names: tuple[str, ...]) -> dict[str, Any]:
+    result = {}
+    for name in names:
+        item = getattr(value, name, None)
+        if item not in (None, "", [], {}):
+            result[name] = item
+    return result
+
+
+def _parse_session_logs(body: bytes, content_type: str) -> list[dict[str, Any]]:
+    """Decode the observed JSON replay and SSE representations without dedupe."""
+    import json, math
+    if not isinstance(body,bytes) or len(body)>1_000_000:
+        raise KaggleResponseLimitError("Kaggle session log snapshot exceeds 1 MB")
+    try:text=body.decode("utf-8")
+    except UnicodeDecodeError as exc:raise RuntimeError("Kaggle session log snapshot is not UTF-8") from exc
+    records=[]
+    if "json" in content_type.lower():
+        try:raw=json.loads(text)
+        except ValueError as exc:raise RuntimeError("Kaggle session log JSON is malformed") from exc
+        if not isinstance(raw,list) or len(raw)>2000:
+            raise RuntimeError("Kaggle session log page is not a bounded record list")
+        records=raw
+    elif "event-stream" in content_type.lower():
+        for line in text.splitlines(keepends=True):
+            if not line.endswith(("\n","\r")):continue
+            if not line.startswith("data:"):continue
+            payload=line[5:].strip()
+            try:records.append(json.loads(payload))
+            except ValueError:records.append({"stream_name":"unknown","time":0.0,"data":payload})
+            if len(records)>2000:raise RuntimeError("Kaggle session log page exceeds its record limit")
+    else:
+        raise RuntimeError("Kaggle session log response has an unsupported content type")
+    safe=[];total=0
+    for record in records:
+        if not isinstance(record,dict):raise RuntimeError("Kaggle session log record is malformed")
+        stream=record.get("stream_name");stamp=record.get("time");data=record.get("data")
+        if (not isinstance(stream,str) or not stream or len(stream)>64
+                or isinstance(stamp,bool) or not isinstance(stamp,(int,float)) or not math.isfinite(stamp)
+                or not isinstance(data,str) or len(data.encode("utf-8"))>16_000):
+            raise RuntimeError("Kaggle session log record exceeds its bounded shape")
+        total+=len(data.encode("utf-8"))
+        if total>1_000_000:raise KaggleResponseLimitError("Kaggle session log data exceeds 1 MB")
+        safe.append({"stream_name":stream,"time":float(stamp),"data":data})
+    return safe
+
+
+def _deadline_send(send, timeout, operation_timeout, max_response_bytes):
+    def bounded_send(request, **kwargs):
+        import requests
+        started = time.monotonic()
+        deadline = started + operation_timeout
+        from urllib3.util import Timeout
+        kwargs["timeout"] = Timeout(connect=timeout[0], read=timeout[1], total=operation_timeout)
+        kwargs["allow_redirects"] = False
+        kwargs["stream"] = True
+        response = send(request, **kwargs)
+        try:
+            if 300 <= response.status_code < 400:
+                raise KaggleResponseLimitError("Kaggle response redirected; refusing unpinned authentication forwarding")
+            advertised = response.headers.get("Content-Length")
+            if advertised and int(advertised) > max_response_bytes:
+                raise KaggleResponseLimitError("Kaggle response exceeds the configured byte limit")
+            chunks=bytearray();total=0
+            # The owning child process supplies the hard operation interrupt,
+            # including a peer that drips headers/body indefinitely.
+            try:
+                for chunk in response.iter_content(chunk_size=64 * 1024):
+                    remaining=deadline-time.monotonic()
+                    if remaining <= 0:
+                        raise KaggleResponseLimitError("Kaggle response exceeded the whole-operation deadline")
+                    if not chunk:continue
+                    total+=len(chunk)
+                    if total>max_response_bytes:
+                        raise KaggleResponseLimitError("Kaggle response exceeds the configured byte limit")
+                    chunks.extend(chunk)
+                    # requests' read timeout is an inactivity cap. Tighten the
+                    # active socket after each chunk; an operation process still
+                    # supplies the hard interrupt for headers or a stalled read.
+                    try:
+                        response.raw._fp.fp.raw._sock.settimeout(min(timeout[1], remaining))
+                    except AttributeError:
+                        pass
+            except requests.RequestException as exc:
+                raise KaggleResponseLimitError("Kaggle response read failed or exceeded its deadline") from exc
+            response._content=bytes(chunks)
+            response._content_consumed=True
+            response.close()
+            return response
+        except BaseException:
+            response.close()
+            raise
+    return bounded_send
+
+
+def _sdk_child_call(username, api_token, method, args, timeout, operation_timeout, max_response_bytes):
+    client = KaggleSdkAccountClient(username, api_token, connect_timeout=timeout[0], read_timeout=timeout[1],
+                                    operation_timeout=operation_timeout, max_response_bytes=max_response_bytes,
+                                    _direct=True)
+    try:
+        return getattr(client, "_" + method)(*args)
+    finally:
+        client.close()
+
+
+def _child_entry(connection, target, args):
+    try:
+        module_name, function_name = target.split(":",1)
+        function=getattr(importlib.import_module(module_name),function_name)
+        connection.send((True,function(*args)))
+    except BaseException as exc:
+        # Exception messages can include upstream URLs/headers. Return only
+        # a bounded status/category projection; never return exception text,
+        # response bodies, headers, URLs or credential material.
+        try:connection.send((False,_safe_failure(exc)))
+        except Exception:pass
+    finally:
+        connection.close()
+
+
+def _safe_failure(exc: BaseException) -> str | dict[str, Any]:
+    response = getattr(exc, "response", None)
+    candidates = (getattr(response, "status_code", None),
+                  getattr(exc, "status_code", None), getattr(exc, "code", None))
+    status = next((value for value in candidates
+                   if type(value) is int and 100 <= value <= 599), None)
+    if status is None:
+        return type(exc).__name__ if type(exc).__name__ in {
+            "HTTPError", "TimeoutError", "ValueError", "JSONDecodeError",
+            "URLError", "RuntimeError", "HTTPException", "ConnectionError",
+        } else "ProviderError"
+    category = ("authentication_required" if status == 401 else
+                "permission_denied" if status == 403 else
+                "exact_resource_not_found" if status == 404 else
+                "rate_limited" if status == 429 else
+                "provider_unavailable" if status >= 500 else
+                "request_rejected")
+    return {"http_status": status, "category": category}
+
+
+def _bounded_child_call(target: str, args: tuple[Any, ...], timeout: float):
+    """Hard wall-clock deadline for SDK calls, including response headers/body."""
+    if not (0 < timeout <= 30):
+        raise ValueError("Kaggle operation deadline exceeds the supported bound")
+    ctx=multiprocessing.get_context("spawn")
+    parent,child=ctx.Pipe(duplex=False)
+    process=ctx.Process(target=_child_entry,args=(child,target,args),name="ailab-kaggle-request",daemon=True)
+    deadline=time.monotonic()+timeout
+    process.start();child.close()
+    try:
+        remaining=deadline-time.monotonic()
+        if remaining<=0 or not parent.poll(remaining):
+            if process.is_alive():
+                process.terminate();process.join(timeout=1)
+            if process.is_alive():
+                process.kill();process.join(timeout=1)
+            raise KaggleResponseLimitError("Kaggle request exceeded its whole-operation deadline; exact attempt outcome may be unknown")
+        try:
+            return parent.recv()
+        except EOFError as exc:
+            raise KaggleResponseLimitError("Kaggle request process exited without a response") from exc
+    finally:
+        parent.close()
+        process.join(timeout=1)
+        if process.is_alive():
+            process.terminate();process.join(timeout=1)
+        if process.is_alive():
+            process.kill();process.join(timeout=1)
+        process.close()

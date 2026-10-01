@@ -1,11 +1,13 @@
 """Production composition root: selects concrete stdlib SQLite adapters."""
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import logging
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Lock, Thread, current_thread
 import time
 
+from agent_platform.application.account_service import AccountService
 from agent_platform.application.collaboration_service import CollaborationService
 from agent_platform.application.coordinator_scheduler import CoordinatorScheduler
 from agent_platform.application.experiment_service import ExperimentService
@@ -14,7 +16,13 @@ from agent_platform.application.run_execution_service import RunExecutionService
 from agent_platform.application.workspace_service import WorkspaceService
 from agent_platform.domain.events import DomainEvent
 from agent_platform.domain.enums import RunStatus
+from agent_platform.infrastructure.kaggle_account_inventory import LocalKaggleAccountInventory
+from agent_platform.infrastructure.kaggle_notebook_env import KaggleNotebookEnv
+from agent_platform.infrastructure.kaggle_gate import KaggleLaunchGate
+from agent_platform.infrastructure.kaggle_quota import refresh_quota
+from agent_platform.infrastructure.kaggle_sessions import refresh_active_sessions
 from agent_platform.infrastructure.local_notebook_env import LocalNotebookEnv
+from agent_platform.infrastructure.notebook_env_router import NotebookEnvRouter
 from agent_platform.infrastructure.persistence.bundle_store import LocalBundleStore
 from agent_platform.infrastructure.persistence.catalog import Catalog
 from agent_platform.infrastructure.persistence.coordinator_lock import CoordinatorLock
@@ -26,6 +34,61 @@ from agent_platform.infrastructure.persistence.session import SQLiteSession
 from agent_platform.infrastructure.persistence.workbench import WorkbenchStore
 
 logger = logging.getLogger(__name__)
+
+
+def build_kaggle_gate(project_root: Path, catalog_path: Path | None = None) -> KaggleLaunchGate:
+    """Compose the local G1 policy/credential boundary without starting the app."""
+    root=Path(project_root).resolve()
+    data_dir=(Path(catalog_path).expanduser().resolve().parent if catalog_path else root/".runtime"/"platform")
+    return KaggleLaunchGate(data_dir,root)
+
+
+def kaggle_gate_status(project_root: Path, catalog_path: Path) -> dict:
+    from agent_platform.infrastructure.kaggle_account_inventory import LocalKaggleAccountInventory
+    gate=build_kaggle_gate(project_root,catalog_path);result=gate.status()
+    try:
+        row=next((item for item in LocalKaggleAccountInventory(project_root).discover()
+                  if item.get("account_ref")==result.get("account_ref")),{})
+        gate.credential(result.get("account_ref"),row.get("username","") if isinstance(row,dict) else "")
+        result["credential_ready"]=True
+    except (OSError,ValueError,RuntimeError,TypeError):result["credential_ready"]=False
+    return result
+
+
+def configure_kaggle_gate(project_root: Path,catalog_path: Path,account_ref: str,*,max_runs: int=2,
+                          max_runtime_seconds: int=900,max_package_bytes: int=1_000_000,
+                          target_python: str|None=None,enable:bool=False,launch_authorized:bool=False) -> dict:
+    from agent_platform.infrastructure.kaggle_account_inventory import LocalKaggleAccountInventory
+    gate=build_kaggle_gate(project_root,catalog_path)
+    row=next((item for item in LocalKaggleAccountInventory(project_root).discover()
+              if item.get("account_ref")==account_ref),None)
+    if not isinstance(row,dict) or not isinstance(row.get("username"),str):
+        raise RuntimeError("The account must have a registered username in ignored accounts.json")
+    gate.credential(account_ref,row["username"])
+    result=gate.configure(account_ref,row["username"],enable=enable,launch_authorized=launch_authorized,max_runs=max_runs,
+        max_runtime_seconds=max_runtime_seconds,max_package_bytes=max_package_bytes,target_python=target_python)
+    result["credential_ready"]=True
+    result["message"]=("Smoke policy saved disabled; no external launch is enabled" if not enable else
+        "Exact G1-B policy enabled; this only permits the separately requested run through durable run/job/event intent")
+    return result
+
+
+def verify_kaggle_account(project_root: Path,catalog_path: Path,account_ref: str) -> dict:
+    from agent_platform.infrastructure.kaggle_account_inventory import LocalKaggleAccountInventory
+    from agent_platform.infrastructure.kaggle_sdk_client import KaggleSdkAccountClient
+    gate=build_kaggle_gate(project_root,catalog_path)
+    row=next((item for item in LocalKaggleAccountInventory(project_root).discover()
+              if item.get("account_ref")==account_ref),None)
+    username=row.get("username") if isinstance(row,dict) else None
+    if not username:raise RuntimeError("Register the intended username in ignored accounts.json before verification")
+    credential=gate.credential(account_ref,username)
+    client=KaggleSdkAccountClient(username,credential["api_token"])
+    try:identity=client.identity()
+    finally:client.close()
+    result=gate.record_verified_identity(account_ref,username,credential["api_token"],
+        identity.get("username"),identity.get("active") is True)
+    result["message"]="Exact account token verified; no notebook was uploaded or launched"
+    return result
 
 
 @dataclass
@@ -60,11 +123,41 @@ class Platform:
         self._initialized = False
         project_root = Path(__file__).resolve().parents[2]
         self.project_root = project_root
-        self.notebook_env = LocalNotebookEnv(project_root, self.catalog.data_dir / "artifacts")
+        local_env = LocalNotebookEnv(project_root, self.catalog.data_dir / "artifacts")
+        self.kaggle_gate = build_kaggle_gate(project_root,self.catalog.path)
+        self.kaggle_env = KaggleNotebookEnv(
+            self.catalog.data_dir / "kaggle-packages",
+            lambda account_ref: next((row for row in self.catalog.account_snapshots()
+                                      if row.get("account_ref") == account_ref), None),
+            lambda account_ref: self.kaggle_gate.credential(account_ref,
+                next((row.get("username") for row in self.catalog.account_snapshots()
+                      if row.get("account_ref") == account_ref), "")),
+            remote_launch_enabled=self.kaggle_gate.status().get("enabled") is True,
+            launch_gate=self.kaggle_gate,
+        )
+        self.notebook_env = NotebookEnvRouter({"local": local_env, "kaggle": self.kaggle_env})
+        def refresh_account_quota(account_ref, username):
+            credential=self.kaggle_gate.credential(account_ref,username)
+            cookie_file=credential.get("cookie_file")
+            if not cookie_file:
+                raise RuntimeError("Complete the existing Kaggle web-session login for this exact account before refreshing quota")
+            quota=refresh_quota(cookie_file,username)
+            sessions=refresh_active_sessions(cookie_file,username)
+            return {"quota":quota,"sessions":sessions,"sessions_observed_at":datetime.now(timezone.utc).isoformat()}
+        self.accounts = AccountService(self.catalog, LocalKaggleAccountInventory(
+            project_root,identity_proof=self.kaggle_gate.identity_verified,
+            quota_refresh=refresh_account_quota,
+            launch_readiness=lambda account_ref: self.kaggle_gate.status(account_ref).get("ready") is True))
+        self._account_workers: dict[str, Thread] = {}
+        self._account_workers_lock = Lock()
         self._workers: dict[str, Thread] = {}
         self._workers_lock = Lock()
         self._cancel_workers:dict[str,Thread]={}
         self._cancel_workers_lock=Lock()
+        self._remote_monitor_workers:dict[str,Thread]={}
+        self._remote_monitor_queue:dict[str,tuple]={}
+        self._remote_monitor_after:dict[str,float]={}
+        self._remote_monitor_lock=Lock()
         self._stopping = False
         self.scheduler = CoordinatorScheduler(self._recover_interrupted_submissions, self._reconcile_expired_submissions, self._dispatch_jobs)
 
@@ -74,6 +167,8 @@ class Platform:
         self.coordinator_lock.acquire()
         try:
             self.catalog.initialize()
+            self.catalog.reset_account_refresh_claims()
+            self.accounts.discover_local()
             if self.settings.auth_mode == "local":
                 self.catalog.ensure_user(self.settings.local_user, self.settings.local_user)
             self.scheduler.start()
@@ -107,6 +202,10 @@ class Platform:
             workers = list(self._workers.values())
         with self._cancel_workers_lock:
             workers.extend(self._cancel_workers.values())
+        with self._account_workers_lock:
+            workers.extend(self._account_workers.values())
+        with self._remote_monitor_lock:
+            workers.extend(self._remote_monitor_workers.values())
         for worker in workers:
             worker.join(timeout=10)
         if any(worker.is_alive() for worker in workers):
@@ -122,6 +221,13 @@ class Platform:
                     for run in runtime.runs.list(status=status):
                         saved = runtime.workbench.execution(run.id)
                         if saved and saved.handle:
+                            if run.provider == "kaggle":
+                                # The exact durable handle is enough to resume
+                                # observation. Never turn an ACKED submission
+                                # into a new submit claim on process restart.
+                                self._queue_remote_monitor(runtime,run.id,saved.handle,None,
+                                    saved.manifest_sha256,saved.bundle_ref,force=True)
+                                continue
                             observed = self.notebook_env.inspect(saved.handle)
                             if observed.state in {"RUNNING", "SUCCEEDED", "FAILED", "TIMED_OUT", "CANCELLED"}:
                                 recovered_job=runtime.jobs.adopt_submission(run.id)
@@ -135,6 +241,13 @@ class Platform:
         for workspace_id in self.catalog.ready_workspace_ids():
             try:
                 runtime = self.workspace(workspace_id)
+                for status in (RunStatus.STARTING,RunStatus.RUNNING,RunStatus.CANCEL_REQUESTED,RunStatus.SUBMISSION_UNCERTAIN):
+                    for run in runtime.runs.list(status=status):
+                        if run.provider!="kaggle":continue
+                        saved=runtime.workbench.execution(run.id)
+                        if saved and saved.handle:
+                            self._queue_remote_monitor(runtime,run.id,saved.handle,None,saved.manifest_sha256,
+                                saved.bundle_ref)
                 # A run can be quarantined if the exact local process-tree
                 # query is briefly unavailable during coordinator restart.
                 # Reclaim that same intent only after a later adapter query
@@ -142,20 +255,91 @@ class Platform:
                 for run in runtime.runs.list(status=RunStatus.SUBMISSION_UNCERTAIN):
                     saved=runtime.workbench.execution(run.id)
                     if not saved or not saved.handle:continue
+                    if run.provider == "kaggle":
+                        continue
                     observed=self.notebook_env.inspect(saved.handle)
                     if observed.state not in {"RUNNING","SUCCEEDED","FAILED","TIMED_OUT","CANCELLED"}:continue
                     reconciled=runtime.jobs.reconcile_submission(run.id)
                     if reconciled:self._spawn_monitor(runtime,run.id,saved.handle,reconciled,saved.manifest_sha256,saved.bundle_ref)
                 for run_id in runtime.jobs.expired_submission_run_ids():
                     saved = runtime.workbench.execution(run_id)
+                    run=runtime.runs.require(run_id)
+                    if run.provider == "kaggle":
+                        continue
                     if saved and saved.handle and self.notebook_env.inspect(saved.handle).state == "RUNNING":
                         continue
                     runtime.runs.reconcile_interrupted_submissions([run_id], include_starting=False)
             except Exception:
                 logger.exception("Could not inspect expired submissions for workspace %s", workspace_id)
 
+    def _queue_remote_monitor(self,runtime,run_id,handle,job,manifest_sha256,bundle_ref,*,force=False):
+        with self._remote_monitor_lock:
+            if self._stopping:return
+            active=self._remote_monitor_workers.get(run_id)
+            if active and active.is_alive():
+                return
+            pending=self._remote_monitor_queue.get(run_id)
+            if pending is not None:
+                # Preserve a useful adopted lease if a duplicate reconciliation
+                # races with initial dispatch; never create a second monitor.
+                if pending[2] is None and job is not None:
+                    self._remote_monitor_queue[run_id]=(runtime,handle,job,manifest_sha256,bundle_ref)
+                return
+            now=time.monotonic()
+            if not force and now<self._remote_monitor_after.get(run_id,0):return
+            policy=self.notebook_env.monitor_policy(handle)
+            delay=max(3.0,float(policy.initial_poll_seconds))
+            self._remote_monitor_after[run_id]=now+delay
+            self._remote_monitor_queue[run_id]=(runtime,handle,job,manifest_sha256,bundle_ref)
+            self._fill_remote_monitor_slots_locked()
+
+    def _fill_remote_monitor_slots_locked(self):
+        if self._stopping:return
+        self._remote_monitor_workers={key:thread for key,thread in self._remote_monitor_workers.items() if thread.is_alive()}
+        for run_id in list(self._remote_monitor_queue):
+            current=self._remote_monitor_workers.get(run_id)
+            if current and current.is_alive():
+                self._remote_monitor_queue.pop(run_id,None)
+                continue
+            if len(self._remote_monitor_workers)>=2:return
+            runtime,handle,job,digest,bundle_ref=self._remote_monitor_queue.pop(run_id)
+            thread=Thread(target=self._monitor_remote,args=(runtime,run_id,handle,job,digest,bundle_ref),
+                name=f"ailab-kaggle-monitor-{run_id[-8:]}",daemon=False)
+            self._remote_monitor_workers[run_id]=thread
+            thread.start()
+
+    def _monitor_remote(self,runtime,run_id,handle,job,digest,bundle_ref):
+        try:
+            runtime.execution.monitor(run_id,handle,job,digest,bundle_ref,lambda:self._stopping)
+        finally:
+            with self._remote_monitor_lock:
+                if self._remote_monitor_workers.get(run_id) is current_thread():
+                    self._remote_monitor_workers.pop(run_id,None)
+                    self._remote_monitor_queue.pop(run_id,None)
+                    try:
+                        if runtime.runs.require(run_id).status.terminal:
+                            self._remote_monitor_after.pop(run_id,None)
+                    except Exception:pass
+                self._fill_remote_monitor_slots_locked()
+
+    def _process_submission(self,runtime,job):
+        request=runtime.execution.execute_submission(job,lambda:self._stopping)
+        if request:
+            run_id,handle,digest,bundle_ref=request
+            self._queue_remote_monitor(runtime,run_id,handle,None,digest,bundle_ref)
+
     def _dispatch_jobs(self):
         if self._stopping:return
+        with self._remote_monitor_lock:self._fill_remote_monitor_slots_locked()
+        with self._account_workers_lock:
+            self._account_workers={key:value for key,value in self._account_workers.items() if value.is_alive()}
+            account_slots=max(0,2-len(self._account_workers))
+        while account_slots:
+            job=self.catalog.claim_account_refresh()
+            if job is None:break
+            thread=Thread(target=self.accounts.process_job,args=(job,),name=f"ailab-account-refresh-{job['id'][-8:]}",daemon=False)
+            with self._account_workers_lock:self._account_workers[job["id"]]=thread
+            thread.start();account_slots-=1
         with self._cancel_workers_lock:
             self._cancel_workers={key:value for key,value in self._cancel_workers.items() if value.is_alive()}
             cancel_available=max(0,2-len(self._cancel_workers))
@@ -175,7 +359,7 @@ class Platform:
             while available>0:
                 job=runtime.jobs.dequeue(kind="run.submit",require_execution=True)
                 if job is None:break
-                thread=Thread(target=runtime.execution.execute_submission,args=(job,lambda: self._stopping),name=f"ailab-run-{job.payload.get('run_id','')[-8:]}",daemon=False)
+                thread=Thread(target=self._process_submission,args=(runtime,job),name=f"ailab-run-{job.payload.get('run_id','')[-8:]}",daemon=False)
                 with self._workers_lock:self._workers[job.id]=thread
                 thread.start();available-=1
 

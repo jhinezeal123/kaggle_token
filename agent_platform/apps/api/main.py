@@ -22,7 +22,7 @@ from agent_platform.execution.bundle import RECIPES, load_verified, sha256
 from agent_platform.domain.enums import RunStatus
 from agent_platform.ports.errors import ApplicationError, ConflictError, NotFoundError, PermissionDeniedError
 from .auth import Actor, GitHubIdentity, actor, router as auth_router
-from .schemas import AskCreate, CommentCreate, ExperimentCreate, MemberGrant, ResumeCreate, RunCreate, WorkspaceConfigUpdate, WorkspaceCreate
+from .schemas import AskCreate, AccountRefreshCreate, CommentCreate, ExperimentCreate, MemberGrant, ResumeCreate, RunCreate, WorkspaceConfigUpdate, WorkspaceCreate
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +112,40 @@ def create_app(*, platform=None, settings=None, github_identity=None):
                 "execution_enabled": True, "execution": "local recipes only",
                 "team_access_needs_live_validation": True}
 
+    def require_local_account_owner(current):
+        if current.settings.auth_mode != "local":
+            raise HTTPException(status_code=403,detail="Kaggle account inventory is local-owner-only until workspace account grants are implemented")
+
+    @app.get("/v1/accounts")
+    def list_accounts(request: Request, who: Actor = Depends(actor)):
+        current=request.app.state.platform;require_local_account_owner(current)
+        # Cached SQLite snapshots only; never authenticates or calls Kaggle from a read path.
+        return jsonable_encoder(current.accounts.list())
+
+    @app.get("/v1/accounts/discovery")
+    def account_discovery_status(request: Request, who: Actor = Depends(actor)):
+        current=request.app.state.platform;require_local_account_owner(current)
+        return jsonable_encoder(current.accounts.discovery_status())
+
+    @app.post("/v1/accounts/refresh", status_code=202)
+    def refresh_account(body: AccountRefreshCreate, request: Request, who: Actor = Depends(actor)):
+        current=request.app.state.platform;require_local_account_owner(current)
+        job_id = current.accounts.request_refresh(body.account_ref)
+        return {"id": job_id, "account_ref": body.account_ref, "state": "pending"}
+
+    @app.get("/v1/accounts/refresh")
+    def list_account_refresh_jobs(request: Request, limit: int=Query(default=50,ge=1,le=100), who: Actor = Depends(actor)):
+        current=request.app.state.platform;require_local_account_owner(current)
+        return jsonable_encoder(current.accounts.refresh_jobs(limit))
+
+    @app.get("/v1/accounts/refresh/{job_id}")
+    def account_refresh_status(job_id: str, request: Request, who: Actor = Depends(actor)):
+        current=request.app.state.platform;require_local_account_owner(current)
+        job = current.accounts.refresh_job(job_id)
+        if job is None:
+            raise NotFoundError("Account refresh job not found")
+        return jsonable_encoder(job)
+
     @app.get("/v1/me")
     def me(request: Request, who: Actor = Depends(actor)):
         return {"id": who.id, "csrf_token": who.csrf_token, "mode": request.app.state.platform.settings.auth_mode}
@@ -196,10 +230,24 @@ def create_app(*, platform=None, settings=None, github_identity=None):
                    idempotency_key: str | None = Header(default=None, max_length=160), who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who, write=True)
         experiment = rt.experiments.require(experiment_id)
-        if body.provider != "local":
+        kaggle_policy=None;kaggle_username=None
+        if body.provider=="local":
+            if body.account_ref is not None or body.accelerator is not None:
+                raise HTTPException(status_code=422,detail="Local CPU execution does not accept provider account or accelerator selectors.")
+        elif body.provider=="kaggle":
+            if not body.account_ref or body.accelerator not in {None,"CPU"}:
+                raise HTTPException(status_code=422,detail="Kaggle launch requires one exact account_ref and supports CPU only in this gated checkpoint.")
+            platform=request.app.state.platform
+            kaggle_policy=platform.kaggle_gate.status(body.account_ref)
+            if (not kaggle_policy.get("ready") or kaggle_policy.get("account_ref")!=body.account_ref):
+                raise HTTPException(status_code=422,detail="Kaggle launch is unavailable: "+str(kaggle_policy.get("reason","local policy is not ready")))
+            account=next((row for row in platform.catalog.account_snapshots() if row.get("account_ref")==body.account_ref),None)
+            if (not isinstance(account,dict) or account.get("provider")!="kaggle"
+                    or account.get("identity_verified") is not True or not isinstance(account.get("username"),str)):
+                raise HTTPException(status_code=422,detail="The selected Kaggle account has no current verified identity snapshot.")
+            kaggle_username=account["username"]
+        else:
             raise HTTPException(status_code=422,detail="No execution adapter is configured for this provider; this checkpoint supports local CPU jobs only.")
-        if body.account_ref is not None or body.accelerator is not None:
-            raise HTTPException(status_code=422,detail="Local CPU execution does not accept provider account or accelerator selectors.")
         recipe = experiment.config.get("recipe")
         execution_spec = None
         if not recipe:
@@ -278,6 +326,25 @@ def create_app(*, platform=None, settings=None, github_identity=None):
                 "data_spec": workspace_config.get("data", {}), "data_path": data_path,"data_path_sha256":data_path_sha256,"preflight": effective_preflight,
                 "timeout_seconds": int(experiment.config.get("timeout_seconds",1800)),
                 "max_output_bytes": int(experiment.config.get("max_output_bytes",8_000_000))}
+            if body.provider=="kaggle":
+                target_python=kaggle_policy.get("target_python")
+                if target_python=="discover":
+                    probe_evaluation={"schema":"synthetic_mse","version":"1","metric":"mse","direction":"minimize",
+                        "dataset":"synthetic","split":"held-out","scope":"one point","synthetic_data_policy":"synthetic only"}
+                    if (recipe!="training.linear_synthetic" or effective_subtype!="Training"
+                            or run_config.get("steps")!=20 or run_config.get("seed")!=17
+                            or run_config.get("step_delay_seconds",0)!=0 or effective_preflight is not True
+                            or any(evaluation.get(key)!=value for key,value in probe_evaluation.items())
+                            or source_files or pinned_dependencies or data_path):
+                        raise HTTPException(status_code=422,detail="The first Kaggle launch is only the reviewed 20-step, seed-17 built-in synthetic CPU runtime probe with preflight and no dependencies or external data.")
+                    execution_spec["target_runtime"]={"provider":"kaggle","python":"discover","mode":"runtime_probe"}
+                elif isinstance(target_python,str):
+                    execution_spec["target_runtime"]={"provider":"kaggle","python":target_python}
+                else:
+                    raise HTTPException(status_code=422,detail="Kaggle runtime is not pinned by an authorized local policy.")
+                execution_spec["account_username"]=kaggle_username
+                execution_spec["timeout_seconds"]=int(kaggle_policy["max_runtime_seconds"])
+                execution_spec["max_output_bytes"]=min(int(experiment.config.get("max_output_bytes",1_000_000)),1_000_000)
         payload = body.model_dump(exclude={"preflight", "task_subtype", "steps", "seed"})
         return jsonable_encoder(rt.runs.launch(experiment_id, actor_id=who.id, request_key=idempotency_key,
             execution_spec=execution_spec, **payload))
@@ -335,10 +402,10 @@ def create_app(*, platform=None, settings=None, github_identity=None):
         return jsonable_encoder(rt.workbench.logs(run_id, after, limit))
 
     @app.get("/v1/workspaces/{workspace_id}/runs/{run_id}/artifacts")
-    def run_artifacts(workspace_id: str, run_id: str, request: Request, who: Actor = Depends(actor)):
+    def run_artifacts(workspace_id: str, run_id: str, request: Request, after: int = Query(0, ge=0, le=1_000_000_000), limit: int = Query(100, ge=1, le=500), who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who)
         rt.runs.require(run_id)
-        return jsonable_encoder(rt.workbench.artifacts(run_id))
+        return jsonable_encoder(rt.workbench.artifacts(run_id,after,limit))
 
     @app.get("/v1/workspaces/{workspace_id}/runs/{run_id}/compare/{other_run_id}")
     def compare_run_records(workspace_id: str, run_id: str, other_run_id: str, request: Request, who: Actor = Depends(actor)):
@@ -352,7 +419,7 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     def run_artifact_content(workspace_id: str, run_id: str, artifact_id: str, request: Request, who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who)
         rt.runs.require(run_id)
-        record=next((item for item in rt.workbench.artifacts(run_id) if item["id"]==artifact_id),None)
+        record=rt.workbench.artifact(run_id,artifact_id)
         execution=rt.workbench.execution(run_id)
         if record is None or execution is None:
             raise NotFoundError("Run artifact was not found")
@@ -383,9 +450,9 @@ def create_app(*, platform=None, settings=None, github_identity=None):
         return jsonable_encoder(rt.runs.request_cancel(run_id, actor_id=who.id))
 
     @app.get("/v1/workspaces/{workspace_id}/runs/{run_id}/comments")
-    def list_comments(workspace_id: str, run_id: str, request: Request, who: Actor = Depends(actor)):
+    def list_comments(workspace_id: str, run_id: str, request: Request, after: int = Query(0, ge=0, le=1_000_000_000), limit: int = Query(100, ge=1, le=500), who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who)
-        return jsonable_encoder(rt.collaboration.list_run_comments(run_id))
+        return jsonable_encoder(rt.collaboration.list_run_comments(run_id,after=after,limit=limit))
 
     @app.post("/v1/workspaces/{workspace_id}/runs/{run_id}/comments", status_code=201)
     def create_comment(workspace_id: str, run_id: str, body: CommentCreate, request: Request, who: Actor = Depends(actor)):

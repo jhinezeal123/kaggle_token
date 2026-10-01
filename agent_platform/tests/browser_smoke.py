@@ -1,4 +1,4 @@
-"""Optional real-browser M2 acceptance against disposable SQLite and a local CPU job.
+"""Optional real-browser acceptance against disposable SQLite and a local CPU job.
 
 Install Playwright as a QA-only dependency, build agent_platform/frontend, then run:
   python -m agent_platform.tests.browser_smoke --api-python .venv/Scripts/python.exe
@@ -30,7 +30,7 @@ def _request(url, method="GET", body=None):
 
 
 def main(argv=None):
-    parser=argparse.ArgumentParser(description="Real M2 desktop browser smoke using temporary SQLite")
+    parser=argparse.ArgumentParser(description="Desktop browser smoke using temporary SQLite and offline account fixtures")
     parser.add_argument("--api-python",type=Path,default=Path(sys.executable),help="Python interpreter for the owned API process")
     parser.add_argument("--browser-channel",help="Playwright desktop channel, for example msedge or chrome")
     parser.add_argument("--browser-executable",type=Path,help="Explicit desktop browser executable path")
@@ -78,6 +78,16 @@ def main(argv=None):
             if record["status"] in {"SUCCEEDED","FAILED","TIMED_OUT"}:break
             time.sleep(.2)
         if not record or record["status"]!="SUCCEEDED":raise AssertionError(f"Real local run did not succeed: {record}")
+        from agent_platform.infrastructure.persistence.catalog import Catalog
+        catalog=Catalog(Path(env["AGENT_CATALOG_PATH"]))
+        with catalog._connect() as connection:
+            connection.execute("DELETE FROM account_snapshots")
+        catalog.save_local_account_snapshot({"account_ref":"browser-fixture.txt","provider":"kaggle","alias":"browser-fixture",
+            "username":None,"credential_present":False,"identity_verified":False,"state":"CREDENTIAL_MISSING",
+            "required_action":"Restore the registered Kaggle API token through the existing account setup flow",
+            "capabilities":{"remote_execution":"DISABLED_UNTIL_G1","checkpoint":"UNVERIFIED","live_logs":"UNVERIFIED","cancel":"UNVERIFIED"}})
+        account_cache=_request(origin+"/v1/accounts")
+        assert account_cache and all(not row.get("identity_verified") and row.get("capabilities",{}).get("remote_execution")!="AVAILABLE" for row in account_cache),account_cache
         page_errors=[]
         with sync_playwright() as playwright:
             launch={"headless":True}
@@ -92,6 +102,14 @@ def main(argv=None):
             page.get_by_text("SUCCEEDED",exact=True).first.wait_for(timeout=20000)
             page.get_by_text("Measured results",exact=True).wait_for(timeout=10000)
             page.get_by_text("report.md",exact=False).wait_for(timeout=10000)
+            page.get_by_role("button",name="Resources").click()
+            page.get_by_text("browser-fixture.txt",exact=False).wait_for(timeout=10000)
+            page.get_by_text("Credential missing",exact=True).wait_for(timeout=10000)
+            page.get_by_role("button",name="Refresh cached view").click()
+            page.get_by_role("button",name="Experiments").click()
+            enabled=page.locator('option[value="kaggle"]').evaluate("element=>element.disabled")
+            assert enabled,"Kaggle selector enabled without a verified ready account"
+            assert page.get_by_label("Run provider").input_value()=="local"
             page.get_by_role("button",name="Switch to light theme").click()
             page.screenshot(path=str(args.screenshots/f"desktop-{args.width}-light.png"),full_page=True)
             page.get_by_role("button",name="Switch to dark theme").click()

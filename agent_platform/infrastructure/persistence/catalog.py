@@ -15,6 +15,7 @@ from .schema import CATALOG_VERSION, WORKSPACE_VERSION, migrate_catalog, migrate
 from .session import connect, transaction
 
 _WORKSPACE_ID = re.compile(r"ws_[0-9a-f]{32}\Z")
+_WORKSPACE_SAFE_ACCOUNT_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 
 
 def _stamp(value):
@@ -218,6 +219,191 @@ class Catalog:
                     )
         except sqlite3.IntegrityError as exc:
             raise NotFoundError("workspace not found") from exc
+
+    def save_local_account_snapshot(self, snapshot):
+        account_ref = snapshot.get("account_ref")
+        if not isinstance(account_ref, str) or not _WORKSPACE_SAFE_ACCOUNT_REF.fullmatch(account_ref):
+            raise ValueError("Invalid canonical account reference")
+        if snapshot.get("provider") != "kaggle":
+            raise ValueError("Unsupported account provider")
+        now = _stamp(utcnow())
+        payload = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, allow_nan=False)
+        with closing(self._connect()) as connection, transaction(connection):
+            row = connection.execute("SELECT payload FROM account_snapshots WHERE account_ref=?", (account_ref,)).fetchone()
+            if row is None:
+                connection.execute(
+                    "INSERT INTO account_snapshots(account_ref,provider,state,observed_at,payload,updated_at) VALUES(?,'kaggle',?,?,?,?)",
+                    (account_ref,snapshot["state"],snapshot.get("observed_at"),payload,now),
+                )
+                return
+            prior = json.loads(row["payload"])
+            incoming = dict(prior)
+            incoming.pop("stale", None)
+            incoming.pop("discovery_error", None)
+            if not snapshot.get("credential_present"):
+                incoming.update({"credential_present":False,"identity_verified":False,"state":"CREDENTIAL_MISSING",
+                                 "required_action":"Restore the registered Kaggle API token through the existing account setup flow"})
+                incoming.pop("quota",None);incoming["quota_stale"]=True;incoming.pop("quota_error",None)
+            elif prior.get("username") != snapshot.get("username"):
+                incoming.update({"credential_present":True,"identity_verified":False,"state":"IDENTITY_RECHECK_REQUIRED",
+                                 "required_action":"Verify this exact Kaggle identity during the authorized account setup step"})
+                incoming["alias"] = snapshot.get("alias", incoming.get("alias"))
+                incoming.pop("quota",None);incoming["quota_stale"]=True;incoming.pop("quota_error",None)
+            elif snapshot.get("identity_verified") is True:
+                incoming.update({"credential_present":True,"identity_verified":True,"state":"IDENTITY_VERIFIED",
+                                 "required_action":"Smoke launch remains disabled until separately authorized"})
+                incoming["alias"] = snapshot.get("alias", incoming.get("alias"))
+            elif prior.get("identity_verified") is True:
+                incoming.update({"credential_present":True,"identity_verified":False,"state":"IDENTITY_RECHECK_REQUIRED",
+                                 "required_action":"Verify this exact Kaggle identity during the authorized account setup step"})
+                incoming["alias"] = snapshot.get("alias", incoming.get("alias"))
+                incoming.pop("quota",None);incoming["quota_stale"]=True;incoming.pop("quota_error",None)
+            else:
+                incoming["credential_present"] = True
+                incoming["alias"] = snapshot.get("alias", incoming.get("alias"))
+            updated = json.dumps(incoming,ensure_ascii=False,sort_keys=True,allow_nan=False)
+            connection.execute("UPDATE account_snapshots SET state=?,payload=?,updated_at=? WHERE account_ref=?",
+                               (incoming["state"],updated,now,account_ref))
+
+    def mark_account_discovery_stale(self, safe_reason):
+        """Keep cached identity evidence while surfacing a safe registry error."""
+        allowed = {
+            "Cannot read the local Kaggle account registry; check its file permissions",
+            "The local Kaggle account registry is not valid UTF-8; repair accounts.json",
+            "The local Kaggle account registry is malformed JSON; repair accounts.json",
+            "The local Kaggle account registry has an invalid structure; expected an accounts object",
+            "The local Kaggle account registry contains an invalid account entry; repair its key and metadata",
+            "The local Kaggle account registry contains duplicate canonical references",
+            "Registered account metadata is invalid; repair its alias and username fields",
+            "Local account discovery failed; check accounts.json and its file permissions",
+        }
+        if safe_reason not in allowed:
+            raise ValueError("Unsupported safe account discovery reason")
+        now = _stamp(utcnow())
+        with closing(self._connect()) as connection, transaction(connection):
+            rows = connection.execute("SELECT account_ref,payload FROM account_snapshots").fetchall()
+            for row in rows:
+                payload = json.loads(row["payload"])
+                payload["stale"] = True
+                payload["discovery_error"] = safe_reason
+                connection.execute("UPDATE account_snapshots SET payload=?,updated_at=? WHERE account_ref=?",
+                                   (json.dumps(payload, ensure_ascii=False, sort_keys=True), now, row["account_ref"]))
+
+    def account_snapshots(self):
+        with closing(self._connect()) as connection:
+            rows = connection.execute("SELECT payload FROM account_snapshots ORDER BY account_ref").fetchall()
+            return [json.loads(row["payload"]) for row in rows]
+
+    def mark_account_missing(self, account_ref):
+        """Keep historical identity, but make a removed credential unusable/stale."""
+        now=_stamp(utcnow())
+        with closing(self._connect()) as connection, transaction(connection):
+            row=connection.execute("SELECT payload FROM account_snapshots WHERE account_ref=?",(account_ref,)).fetchone()
+            if row is None:return
+            payload=json.loads(row["payload"])
+            payload.update(credential_present=False,identity_verified=False,state="CREDENTIAL_MISSING",
+                stale=True,quota_stale=True,sessions_stale=True,
+                discovery_error="This account is no longer registered in the local account file",
+                required_action="Restore the registered Kaggle API token through the existing account setup flow")
+            payload["capabilities"]={"remote_execution":"DISABLED_UNTIL_G1","checkpoint":"UNVERIFIED",
+                "live_logs":"UNVERIFIED","cancel":"UNVERIFIED"}
+            connection.execute("UPDATE account_snapshots SET state=?,payload=?,updated_at=? WHERE account_ref=?",
+                ("CREDENTIAL_MISSING",json.dumps(payload,ensure_ascii=False,sort_keys=True),now,account_ref))
+
+    def reset_account_refresh_claims(self):
+        with closing(self._connect()) as connection, transaction(connection):
+            connection.execute(
+                "UPDATE account_refresh_jobs SET state='pending',lease_token=NULL,updated_at=? WHERE state='running'",
+                (_stamp(utcnow()),),
+            )
+
+    def account_refresh_job(self, job_id):
+        with closing(self._connect()) as connection:
+            row = connection.execute("SELECT * FROM account_refresh_jobs WHERE id=?", (job_id,)).fetchone()
+        return dict(row) if row else None
+
+    def account_refresh_jobs(self, limit=50):
+        if type(limit) is not int or not 1<=limit<=100:
+            raise ValueError("Account refresh history limit is outside the supported bound")
+        with closing(self._connect()) as connection:
+            rows=connection.execute("SELECT id,account_ref,state,updated_at,error FROM account_refresh_jobs ORDER BY updated_at DESC,id DESC LIMIT ?",(limit,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def enqueue_account_refresh(self, account_ref):
+        if not isinstance(account_ref, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", account_ref):
+            raise ValueError("Invalid canonical account reference")
+        job_id, now = "ar_" + secrets.token_hex(16), _stamp(utcnow())
+        with closing(self._connect()) as connection, transaction(connection):
+            existing = connection.execute(
+                "SELECT id FROM account_refresh_jobs WHERE account_ref=? AND state IN ('pending','running') ORDER BY created_at LIMIT 1",
+                (account_ref,),
+            ).fetchone()
+            if existing:
+                return existing["id"]
+            connection.execute(
+                "INSERT INTO account_refresh_jobs(id,account_ref,state,created_at,updated_at) VALUES(?,?,'pending',?,?)",
+                (job_id, account_ref, now, now),
+            )
+        return job_id
+
+    def claim_account_refresh(self):
+        now = _stamp(utcnow())
+        with closing(self._connect()) as connection, transaction(connection):
+            row = connection.execute(
+                "SELECT id,account_ref FROM account_refresh_jobs WHERE state='pending' ORDER BY created_at,id LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return None
+            lease = secrets.token_urlsafe(24)
+            updated = connection.execute(
+                "UPDATE account_refresh_jobs SET state='running',lease_token=?,updated_at=? WHERE id=? AND state='pending'",
+                (lease,now,row["id"]),
+            )
+            return {"id": row["id"], "account_ref": row["account_ref"], "lease_token":lease} if updated.rowcount == 1 else None
+
+    def finish_account_refresh(self, job_id, account_ref, lease_token, snapshot):
+        now = _stamp(utcnow())
+        saved_snapshot=dict(snapshot,quota_stale=False)
+        saved_snapshot.pop("quota_error",None)
+        if "sessions" in saved_snapshot:
+            saved_snapshot["sessions_stale"]=False
+            saved_snapshot.pop("sessions_error",None)
+        payload = json.dumps(saved_snapshot, ensure_ascii=False, sort_keys=True, allow_nan=False)
+        with closing(self._connect()) as connection, transaction(connection):
+            row = connection.execute(
+                "SELECT state,account_ref,lease_token FROM account_refresh_jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            if (row is None or row["state"] != "running" or row["account_ref"] != account_ref
+                    or row["lease_token"] != lease_token or snapshot.get("account_ref") != account_ref
+                    or snapshot.get("provider") != "kaggle"):
+                return False
+            connection.execute(
+                """INSERT INTO account_snapshots(account_ref,provider,state,observed_at,payload,updated_at)
+                   VALUES(?,'kaggle',?,?,?,?) ON CONFLICT(account_ref) DO UPDATE SET
+                   state=excluded.state,observed_at=excluded.observed_at,payload=excluded.payload,updated_at=excluded.updated_at""",
+                (account_ref, snapshot["state"], snapshot.get("observed_at"), payload, now),
+            )
+            connection.execute("UPDATE account_refresh_jobs SET state='done',lease_token=NULL,updated_at=?,error=NULL WHERE id=? AND lease_token=?",
+                               (now, job_id, lease_token))
+        return True
+
+    def fail_account_refresh(self, job_id, lease_token, message):
+        if message != "Kaggle account refresh failed; verify the registered token and exact web session, then retry":
+            raise ValueError("Unsupported safe account refresh failure")
+        now=_stamp(utcnow())
+        with closing(self._connect()) as connection, transaction(connection):
+            updated=connection.execute(
+                "UPDATE account_refresh_jobs SET state='failed',lease_token=NULL,updated_at=?,error=? WHERE id=? AND state='running' AND lease_token=?",
+                (now, message, job_id, lease_token),
+            )
+            if updated.rowcount!=1:return False
+            row=connection.execute("SELECT account_ref,payload FROM account_snapshots WHERE account_ref=(SELECT account_ref FROM account_refresh_jobs WHERE id=?)",(job_id,)).fetchone()
+            if row:
+                payload=json.loads(row["payload"]);payload["quota_stale"]=True;payload["quota_error"]=message
+                if "sessions" in payload:payload["sessions_stale"]=True;payload["sessions_error"]=message
+                connection.execute("UPDATE account_snapshots SET payload=?,updated_at=? WHERE account_ref=?",
+                    (json.dumps(payload,ensure_ascii=False,sort_keys=True),now,row["account_ref"]))
+            return True
 
     def create_session(self, user_id):
         token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)

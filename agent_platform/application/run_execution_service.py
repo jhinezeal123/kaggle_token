@@ -9,7 +9,7 @@ from agent_platform.domain.events import DomainEvent
 from agent_platform.ports.errors import ConflictError
 from agent_platform.ports.events import EventPublisher
 from agent_platform.ports.jobs import Job, JobQueue
-from agent_platform.ports.notebook_env import NotebookEnv
+from agent_platform.ports.notebook_env import MonitorPolicy, NotebookEnv
 from agent_platform.ports.repositories import RunRepository
 from agent_platform.ports.transactions import UnitOfWork
 from agent_platform.ports.workbench import BundleStore, LogCursor, RunEvidenceStore
@@ -21,11 +21,22 @@ class RunExecutionService:
         self.runs,self.jobs,self.events,self.uow=runs,jobs,events,unit_of_work
         self.evidence,self.bundles,self.notebook_env=evidence,bundles,notebook_env
 
+    def _monitor_policy(self,handle):
+        policy=getattr(self.notebook_env,"monitor_policy",None)
+        value=policy(handle) if callable(policy) else MonitorPolicy()
+        return value if isinstance(value,MonitorPolicy) else MonitorPolicy()
+
     def _event(self,run,name,extra=None):
         payload={"experiment_id":run.experiment_id,"status":run.status.value,"progress":run.progress,"metrics":dict(run.metrics)}
         if extra:payload.update(extra)
         self.events.publish(DomainEvent(workspace_id=run.workspace_id,event_type=name,aggregate_type="run",aggregate_id=run.id,
             actor_id=run.requested_by,payload=payload))
+
+    @staticmethod
+    def _pause(seconds,should_stop):
+        deadline=time.monotonic()+seconds
+        while time.monotonic()<deadline and not should_stop():
+            time.sleep(min(.2,max(0,deadline-time.monotonic())))
 
     def _save_observation(self,run,observed,job=None):
         progress=observed.progress
@@ -72,7 +83,7 @@ class RunExecutionService:
         return True
 
     def execute_submission(self,job,should_stop=lambda:False):
-        run_id=job.payload["run_id"];handle=None;started=False
+        run_id=job.payload["run_id"];handle=None;started=False;submission_started=False
         try:
             self.jobs.renew(job)
             run=self.runs.get(run_id)
@@ -84,7 +95,8 @@ class RunExecutionService:
             spec=job.payload.get("execution_spec")
             if not isinstance(spec,dict) or spec!=run.spec_snapshot.get("execution_spec"):
                 raise ValueError("Queued execution spec differs from immutable run snapshot")
-            prepared=self.bundles.create(run.id,spec)
+            bundle_spec={**spec,"provider":run.provider}
+            prepared=self.bundles.create(run.id,bundle_spec)
             with self.uow.transaction():
                 self.jobs.renew(job)
                 current=self.runs.get(run_id)
@@ -103,7 +115,10 @@ class RunExecutionService:
                     current.transition(RunStatus.CANCELLED);self.runs.save(current)
                     self.evidence.save_execution(run_id,"CANCELLED","",manifest_sha256=prepared.manifest_sha256,bundle_ref=prepared.ref)
                     self.jobs.ack(job);self._event(current,"run.cancelled");return
-            handle=self.notebook_env.prepare(prepared.ref,run.id,prepared.manifest_sha256)
+            handle=self.notebook_env.prepare(prepared.ref,run.id,prepared.manifest_sha256,{
+                "provider":run.provider,"account_ref":run.account_ref,
+                "account_username":spec.get("account_username"),"accelerator":run.accelerator,
+            })
             with self.uow.transaction():
                 self.jobs.renew(job)
                 current=self.runs.get(run_id)
@@ -133,13 +148,43 @@ class RunExecutionService:
                     self.jobs.ack(job);self._event(current,"run.cancelled");return
                 if current.status!=RunStatus.STARTING:
                     raise ConflictError("Run intent changed while preparing the local environment")
-            receipt=self.notebook_env.submit(handle);started=True;handle=receipt.handle
+            monitor_policy=self._monitor_policy(handle)
+            def final_launch_guard():
+                nonlocal submission_started
+                cancelled_before_send=False
+                with self.uow.transaction():
+                    self.jobs.renew(job)
+                    current=self.runs.get(run_id)
+                    if current is None:raise ConflictError("Run disappeared before the provider launch boundary")
+                    if current.status==RunStatus.CANCEL_REQUESTED:
+                        current.transition(RunStatus.CANCELLED);self.runs.save(current)
+                        self.evidence.save_execution(run_id,"CANCELLED",handle,manifest_sha256=prepared.manifest_sha256,bundle_ref=prepared.ref)
+                        self.jobs.ack(job);self._event(current,"run.cancelled",{"provider_launch":"not sent"})
+                        cancelled_before_send=True
+                    elif current.status!=RunStatus.STARTING:
+                        raise ConflictError("Run intent changed before the provider launch boundary")
+                    else:
+                        # Set before releasing the transaction lock so a
+                        # concurrent cancellation cannot race this boundary.
+                        submission_started=True
+                if cancelled_before_send:
+                    # Raise after commit: raising inside the transaction would
+                    # roll back the durable cancellation and job acknowledgement.
+                    raise ConflictError("Cancellation won before the provider launch boundary")
+            receipt=self.notebook_env.submit(handle,before_submit=final_launch_guard);started=True;handle=receipt.handle
             with self.uow.transaction():
                 current=self.runs.get(run_id)
                 if current.status==RunStatus.STARTING:current.transition(RunStatus.RUNNING);self.runs.save(current)
                 self.evidence.save_execution(run_id,"RUNNING",handle,manifest_sha256=prepared.manifest_sha256,bundle_ref=prepared.ref)
                 self._event(current,"run.running")
+                if monitor_policy.detached:
+                    # Provider submission is complete. Release the submit
+                    # claim; remote observation has its own bounded worker pool.
+                    self.jobs.ack(job)
+            if monitor_policy.detached:
+                return (run_id,handle,prepared.manifest_sha256,prepared.ref)
             self.monitor(run_id,handle,job,prepared.manifest_sha256,prepared.ref,should_stop)
+            return None
         except BaseException as exc:
             if isinstance(exc,ConflictError):
                 # The current claim owner or startup reconciliation now owns
@@ -148,14 +193,22 @@ class RunExecutionService:
             try:
                 current=self.runs.get(run_id)
                 if current is None:return
-                if started or handle is not None and current.status in {RunStatus.STARTING,RunStatus.RUNNING}:
-                    self._uncertain(current,"Local launch outcome is ambiguous: "+str(exc)[:500],job)
+                if current.status==RunStatus.CANCEL_REQUESTED and not submission_started:
+                    with self.uow.transaction():
+                        current=self.runs.get(run_id)
+                        if current and current.status==RunStatus.CANCEL_REQUESTED:
+                            current.transition(RunStatus.CANCELLED);self.runs.save(current)
+                            if handle is not None:self.evidence.save_execution(run_id,"CANCELLED",handle,manifest_sha256=prepared.manifest_sha256,bundle_ref=prepared.ref)
+                            self.jobs.ack(job);self._event(current,"run.cancelled",{"provider_launch":"not sent"})
+                elif started or submission_started or handle is not None and current.status in {RunStatus.STARTING,RunStatus.RUNNING}:
+                    self._uncertain(current,"Provider launch outcome is ambiguous: "+str(exc)[:500],job)
                 elif not current.status.terminal:
                     with self.uow.transaction():
                         current.transition(RunStatus.FAILED,error=str(exc)[:1000]);self.runs.save(current)
                         self.evidence.append_log(run_id,"Local preparation failed: "+str(exc)[:3000],"ERROR")
                         self.jobs.fail(job,str(exc)[:1000],retry=False);self._event(current,"run.failed")
             except Exception:pass
+            return None
 
     def process_cancel(self, job):
         """Send a durable cancellation intent to the exact saved attempt.
@@ -167,7 +220,10 @@ class RunExecutionService:
         try:
             self.jobs.renew(job)
             run=self.runs.get(run_id)
-            if run is None or run.status!=RunStatus.CANCEL_REQUESTED:
+            if run is None or run.status not in {RunStatus.CANCEL_REQUESTED,RunStatus.SUBMISSION_UNCERTAIN}:
+                self.jobs.ack(job)
+                return
+            if run.status==RunStatus.SUBMISSION_UNCERTAIN and self.evidence.cancel_operation_state(run_id) is None:
                 self.jobs.ack(job)
                 return
             saved=self.evidence.execution(run_id)
@@ -177,21 +233,42 @@ class RunExecutionService:
                 # mark an unidentifiable outcome uncertain.
                 self.jobs.ack(job)
                 return
-            receipt=self.notebook_env.request_cancel(saved.handle)
-            if receipt.terminal_confirmed:
-                message="Local adapter confirmed process-tree termination; monitor will commit the terminal state."
-            elif receipt.acknowledged:
-                message="Local adapter acknowledged cancellation; waiting for verified process-tree termination."
-            else:
-                message="Local adapter did not confirm the cancellation request; run remains CANCEL_REQUESTED while status is reconciled."
-            self.evidence.append_log(run_id,message)
-            self.jobs.ack(job)
-            # Deliberately do not mark the run terminal from this receipt.
-            _=receipt
+            cancel_state,created=self.evidence.begin_cancel_operation(run_id)
+            if not created:
+                # A prior worker may have sent the request and crashed before
+                # recording its response. Never repeat a potentially ambiguous
+                # provider mutation; the status monitor reconciles the intent.
+                if cancel_state=="NOT_SENT":
+                    retry_attempt=self.evidence.rearm_cancel_operation(run_id)
+                    if retry_attempt is not None:
+                        cancel_state,created=self.evidence.begin_cancel_operation(run_id)
+                if not created:
+                    self.jobs.ack(job)
+                    return
+            try:
+                receipt=self.notebook_env.request_cancel(saved.handle)
+                state=("NOT_SENT" if getattr(receipt,"not_sent",False) else
+                       "TERMINAL" if receipt.terminal_confirmed else
+                       "ACKNOWLEDGED" if receipt.acknowledged else "UNCONFIRMED")
+                message=("Cancellation was not sent because the exact provider session is unavailable; reconciliation will retry only after it is safely resolved." if getattr(receipt,"not_sent",False) else
+                         "Adapter confirmed termination; monitor will commit terminal status." if receipt.terminal_confirmed else
+                         "Adapter acknowledged cancellation; waiting for exact terminal status." if receipt.acknowledged else
+                         "Cancellation was not confirmed; exact provider status is still being checked.")
+            except Exception:
+                # A timeout may occur after Kaggle accepted the operation.
+                # Preserve the single intent and rely on exact status polling.
+                state="UNCONFIRMED"
+                message="Cancellation outcome is unknown; the exact attempt remains under status reconciliation and will not be cancelled twice."
+            with self.uow.transaction():
+                self.jobs.renew(job)
+                self.evidence.finish_cancel_operation(run_id,state,message)
+                self.evidence.append_log(run_id,message)
+                self.jobs.ack(job)
+            # Even a provider acknowledgement never makes the run terminal.
         except ConflictError:
-            return
+            return None
         except Exception as exc:
-            try:self.jobs.fail(job,str(exc)[:1000],retry=True)
+            try:self.jobs.fail(job,str(exc)[:1000],retry=False)
             except ConflictError:pass
 
     def _ingest_logs(self,run_id,handle,*,final=False,max_batches=4):
@@ -207,61 +284,118 @@ class RunExecutionService:
         return True,False
 
     def monitor(self,run_id,handle,job,manifest_sha256,bundle_ref,should_stop=lambda:False):
-        last_renew=time.monotonic();cancel_confirmed=False
+        policy=self._monitor_policy(handle)
+        last_renew=time.monotonic();remote=policy.detached
         while not should_stop():
             run=self.runs.get(run_id)
             if run is None:return
-            if run.status==RunStatus.CANCEL_REQUESTED and not cancel_confirmed:
-                receipt=self.notebook_env.request_cancel(handle);cancel_confirmed=receipt.terminal_confirmed
-                message=("Cancellation confirmed; waiting for monitor reconciliation." if receipt.terminal_confirmed else
-                         "Cancellation acknowledged; waiting for verified process-tree termination." if receipt.acknowledged else
-                         "Cancellation request was not acknowledged; run remains CANCEL_REQUESTED while status is reconciled.")
-                self.evidence.append_log(run_id,message)
-            log_claim_owned,logs_drained=self._ingest_logs(run_id,handle)
+            if remote and run.status==RunStatus.CANCEL_REQUESTED:
+                retry_attempt=self.evidence.rearm_cancel_operation(run_id)
+                if retry_attempt is not None:
+                    # This is permitted only after the adapter durably proved
+                    # the prior request was not sent. The attempt number gives
+                    # the retry its own bounded, idempotent queue key.
+                    with self.uow.transaction():
+                        self.jobs.enqueue("run.cancel",{"run_id":run_id},
+                                          dedup_key=f"cancel:{run_id}:retry:{retry_attempt}")
+            try:log_claim_owned,logs_drained=self._ingest_logs(run_id,handle)
+            except Exception:
+                if not remote:raise
+                # Log transport and exact-version status are independent
+                # observations. A temporary output endpoint failure must not
+                # hide a healthy status transition; final success still waits
+                # for required output collection below.
+                log_claim_owned,logs_drained=True,False
             if not log_claim_owned:return
-            observed=self.notebook_env.inspect(handle)
+            try:
+                observed=self.notebook_env.inspect(handle)
+            except Exception:
+                if not remote:raise
+                return
+            if remote and observed.state=="RUNNING" and run.status in {RunStatus.STARTING,RunStatus.SUBMISSION_UNCERTAIN}:
+                cancel_state=self.evidence.cancel_operation_state(run_id)
+                with self.uow.transaction():
+                    current=self.runs.get(run_id)
+                    if current and current.status in {RunStatus.STARTING,RunStatus.SUBMISSION_UNCERTAIN}:
+                        current.transition(RunStatus.RUNNING)
+                        if cancel_state in {"NOT_SENT","RETRY_READY","INTENT","ACKNOWLEDGED","UNCONFIRMED"}:
+                            current.transition(RunStatus.CANCEL_REQUESTED)
+                        self.runs.save(current)
+                        if current.status==RunStatus.CANCEL_REQUESTED and cancel_state in {"NOT_SENT","RETRY_READY"}:
+                            retry_attempt=self.evidence.rearm_cancel_operation(run_id)
+                            if retry_attempt is not None:
+                                self.jobs.enqueue("run.cancel",{"run_id":run_id},
+                                    dedup_key=f"cancel:{run_id}:retry:{retry_attempt}")
+                        self._event(current,"run.cancel_requested" if current.status==RunStatus.CANCEL_REQUESTED else "run.running",
+                                    {"recovered_exact_attempt":True,"cancel_intent_preserved":current.status==RunStatus.CANCEL_REQUESTED})
+                run=self.runs.get(run_id)
             if not self._save_observation(run,observed,job):return
             if job and time.monotonic()-last_renew>=20:
                 try:self.jobs.renew(job);last_renew=time.monotonic()
                 except Exception:
                     return
-            if observed.state=="RUNNING":time.sleep(.2);continue
-            # A terminal adapter state is only committed after every currently
-            # available log byte (including a final partial UTF-8 line) is
-            # durably ingested. Continue polling if a bounded batch remains.
-            log_claim_owned,logs_drained=self._ingest_logs(run_id,handle,final=True,max_batches=64)
+            if observed.state=="RUNNING":
+                if remote:
+                    return
+                else:self._pause(.2,should_stop)
+                continue
+            # Drain terminal logs when possible, but transport failure must not
+            # hide exact terminal status or prevent checkpoint collection.
+            try:log_claim_owned,logs_drained=self._ingest_logs(run_id,handle,final=True,max_batches=64)
+            except Exception:
+                if not remote:raise
+                log_claim_owned,logs_drained=True,False
             if not log_claim_owned:return
             if not logs_drained:
-                time.sleep(.05);continue
+                if remote:
+                    if observed.state not in {"SUCCEEDED","CANCELLED","FAILED","TIMED_OUT"}:return
+                    self.evidence.append_log(run_id,"Exact provider terminal status is available, but final log replay is pending or unavailable.","WARNING")
+                else:
+                    time.sleep(.05);continue
             run=self.runs.get(run_id)
             if observed.state=="SUCCEEDED":
                 output=self.notebook_env.collect(handle)
                 try:
                     with self.uow.transaction():
                         if job:self.jobs.ack(job)
+                        else:self.jobs.settle_submission(run_id)
                         run=self.runs.get(run_id)
-                        primary_metric=(run.spec_snapshot.get("execution_spec",{}).get("evaluation",{}).get("metric"))
-                        for key,value in output.result.get("measurements",{}).items():run.record_metric(key,float(value),primary=(key==primary_metric))
-                        run.update_progress(1.0,0)
-                        if run.status in {RunStatus.STARTING,RunStatus.QUEUED}:run.transition(RunStatus.RUNNING)
-                        if not run.status.terminal:run.transition(RunStatus.SUCCEEDED)
-                        self.runs.save(run)
+                        already_succeeded=run.status==RunStatus.SUCCEEDED
+                        # A late contradictory provider observation must not
+                        # rewrite a different terminal outcome as success.
+                        if run.status.terminal and not already_succeeded:
+                            raise ConflictError("Run already has a different terminal outcome")
+                        if not already_succeeded:
+                            primary_metric=(run.spec_snapshot.get("execution_spec",{}).get("evaluation",{}).get("metric"))
+                            for key,value in output.result.get("measurements",{}).items():run.record_metric(key,float(value),primary=(key==primary_metric))
+                            run.update_progress(1.0,0)
+                            if run.status in {RunStatus.STARTING,RunStatus.QUEUED}:run.transition(RunStatus.RUNNING)
+                            if not run.status.terminal:run.transition(RunStatus.SUCCEEDED)
+                            run.error_message=None
+                            self.runs.save(run)
                         for artifact in output.artifacts:self.evidence.add_artifact(run_id,artifact.get("kind","output"),artifact["path"],artifact["sha256"],artifact["size_bytes"],artifact)
                         self.evidence.save_execution(run_id,"SUCCEEDED",handle,manifest_sha256=manifest_sha256,bundle_ref=bundle_ref)
-                        self._event(run,"run.succeeded")
+                        self.evidence.finish_cancel_operation(run_id,"TERMINAL","Exact provider version completed; success won the cancellation race.")
+                        if not already_succeeded:self._event(run,"run.succeeded")
                 except ConflictError:return
                 return
-            if run.status in {RunStatus.CANCEL_REQUESTED,RunStatus.SUBMISSION_UNCERTAIN} and (cancel_confirmed or observed.state=="CANCELLED"):
+            if observed.state=="CANCELLED":
                 checkpoint=None
                 try:checkpoint=self.notebook_env.collect_checkpoint(handle)
                 except Exception as exc:self.evidence.append_log(run_id,"Stopped checkpoint was not usable for resume: "+str(exc)[:500],"WARNING")
                 try:
                     with self.uow.transaction():
+                        run=self.runs.get(run_id)
+                        if run.status.terminal and run.status!=RunStatus.CANCELLED:
+                            raise ConflictError("Exact cancellation conflicts with an existing terminal run outcome")
                         if job:self.jobs.ack(job)
-                        run=self.runs.get(run_id);run.transition(RunStatus.CANCELLED);self.runs.save(run)
+                        elif run.status!=RunStatus.CANCELLED:self.jobs.settle_submission(run_id)
+                        already_cancelled=run.status==RunStatus.CANCELLED
+                        if not already_cancelled:run.transition(RunStatus.CANCELLED);self.runs.save(run)
+                        self.evidence.finish_cancel_operation(run_id,"TERMINAL","Exact provider status confirmed the cancelled attempt.")
                         if checkpoint:self.evidence.add_artifact(run_id,checkpoint["kind"],checkpoint["path"],checkpoint["sha256"],checkpoint["size_bytes"],{"resume_state":"verified-after-process-tree-termination"})
                         self.evidence.save_execution(run_id,"CANCELLED",handle,manifest_sha256=manifest_sha256,bundle_ref=bundle_ref)
-                        self._event(run,"run.cancelled")
+                        if not already_cancelled:self._event(run,"run.cancelled")
                 except ConflictError:return
                 return
             if observed.state in {"TIMED_OUT","FAILED"}:
@@ -270,13 +404,19 @@ class RunExecutionService:
                 except Exception as exc:self.evidence.append_log(run_id,"Stopped checkpoint was not usable for resume: "+str(exc)[:500],"WARNING")
                 try:
                     with self.uow.transaction():
-                        if job:self.jobs.fail(job,observed.detail or "Local process failed",retry=False)
                         run=self.runs.get(run_id)
+                        if run.status.terminal and run.status!=RunStatus.FAILED:
+                            raise ConflictError("Exact failed status conflicts with an existing terminal run outcome")
+                        if job:self.jobs.fail(job,observed.detail or "Local process failed",retry=False)
+                        elif not run.status.terminal:self.jobs.settle_submission(run_id)
+                        already_failed=run.status==RunStatus.FAILED
                         if not run.status.terminal:run.transition(RunStatus.FAILED,error=observed.detail or "Local process failed");self.runs.save(run)
                         if checkpoint:self.evidence.add_artifact(run_id,checkpoint["kind"],checkpoint["path"],checkpoint["sha256"],checkpoint["size_bytes"],{"resume_state":"verified-after-process-tree-termination"})
                         self.evidence.save_execution(run_id,"FAILED",handle,manifest_sha256=manifest_sha256,bundle_ref=bundle_ref)
-                        self._event(run,"run.failed")
+                        if not already_failed:self._event(run,"run.failed")
                 except ConflictError:return
+                return
+            if remote:
                 return
             self._uncertain(run,observed.detail or "Local process disappeared without validated completion evidence.",job)
             return
@@ -285,6 +425,8 @@ class RunExecutionService:
         with self.uow.transaction():
             current=self.runs.get(run.id)
             if current and current.status in {RunStatus.QUEUED,RunStatus.STARTING,RunStatus.RUNNING,RunStatus.CANCEL_REQUESTED}:
+                if current.status==RunStatus.CANCEL_REQUESTED:
+                    self.evidence.ensure_cancel_not_sent(current.id,"User cancellation retained while launch outcome is reconciled")
                 current.transition(RunStatus.SUBMISSION_UNCERTAIN,error=reason);self.runs.save(current)
                 self.jobs.quarantine_submission(current.id,reason)
                 self.evidence.append_log(current.id,reason,"ERROR")

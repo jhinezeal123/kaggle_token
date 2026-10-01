@@ -15,3 +15,13 @@
 
 .comparison-select{display:flex;align-items:center;gap:.6rem;margin:.6rem 0;color:var(--text);font-size:12px}.comparison-select select{min-width:0;max-width:100%;padding:.45rem .6rem;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--text);font:inherit}
 .theme-light .footer a{color:#286b32}
+
+.account-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));align-items:stretch}
+.account-card{display:grid;grid-template-columns:30px minmax(0,1fr);align-content:start;align-items:start;min-height:190px}
+.account-card>div:nth-child(2){flex:initial;min-width:0}
+.account-card>span.pill,.account-card>button{grid-column:2;justify-self:start}
+.account-card>span.pill{max-width:100%;white-space:normal;font-size:11px;font-weight:600;line-height:1.35;letter-spacing:0}
+.account-card>button{margin-top:1px}
+.account-card strong{font-size:13px;line-height:1.35;overflow-wrap:anywhere}
+.account-card small{font-size:12px;line-height:1.4;overflow-wrap:anywhere}
+.run-target{display:grid;grid-template-columns:minmax(150px,.7fr) minmax(200px,1fr);gap:10px;align-items:end;padding:10px;margin:0 0 12px;background:var(--panel2);border:1px solid var(--line);border-radius:6px}.run-target label{display:grid;gap:5px;color:var(--muted);font-size:12px}.run-target select{width:100%;min-width:0;padding:8px;border:1px solid var(--line);border-radius:5px;background:var(--panel);color:var(--text);font:inherit}.run-target>.muted{grid-column:1/-1;margin-top:-3px}@media(max-width:700px){.run-target{grid-template-columns:1fr}}

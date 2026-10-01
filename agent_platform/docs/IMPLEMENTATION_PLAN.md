@@ -129,7 +129,7 @@ Earlier M2 verification runs, 2026-10-01 (partial runs superseded by final accep
   --screenshots .runtime/m2-final-browser`: PASS, local API/SQLite/CPU run, no script errors or
   horizontal overflow, owned temp state cleaned. These do not constitute final M2 acceptance.
 
-- Earlier worker verification, 2026-10-01: `\.venv\Scripts\python.exe -m pytest
+- Earlier worker verification, 2026-10-01: `.\.venv\Scripts\python.exe -m pytest
   agent_platform/tests -q`: **75 passed, 1 skipped**, one upstream Starlette/httpx
   deprecation warning, 110.78 s. The skip is the POSIX-only process-group cancellation test
   on this Windows host; Windows Job Object containment tests ran. This run includes real
@@ -139,7 +139,7 @@ Earlier M2 verification runs, 2026-10-01 (partial runs superseded by final accep
 - Earlier frontend build sample: `npm.cmd run build` in `agent_platform/frontend` passed
   (TypeScript and Vite 8.3.1; output `index-BaqCXSFw.js`, 176.36 kB).
 - Final accepted M2 verification, 2026-10-01:
-  - `.\.venv\Scripts\python.exe -m pytest agent_platform/tests -q`: **84 passed, 1 skipped**,
+  - `..\.venv\Scripts\python.exe -m pytest agent_platform/tests -q`: **84 passed, 1 skipped**,
     one upstream Starlette/httpx deprecation warning, 78.62 s. The skipped test is the POSIX
     process-group descendant-cancel case on this Windows host; Windows Job Object containment
     tests passed. The Linux CI execution of the POSIX-specific case remains pending and is not
@@ -193,10 +193,93 @@ Earlier M2 verification runs, 2026-10-01 (partial runs superseded by final accep
 - [ ] KRun-style project packaging, per-child account credentials, exact handle and outputs validated.
 - [ ] Measure refresh/submit/status latency before/after real upstream operations.
 - [ ] Contract suite plus authorized credentialed smoke run/cancel/collect.
-- [ ] Record legacy test_sessions.py and test_proxy_pool.py results.
+- [x] Record legacy test_sessions.py and test_proxy_pool.py results.
 
-**G1 manual:** owner supplies credential, allowed data/competition/quota and smoke authorization/policy.
-Stop dependent external training if missing; continue independent local work. Never touch unrelated sessions.
+**G1-A manual — completed 2026-10-01:** using the already registered account in the M3 worktree,
+`python -m agent_platform.apps.cli --project <M3-worktree> --json kaggle verify iyppxm.txt` returned
+`verified: true` for canonical account reference `iyppxm.txt` and Kaggle username `iyppmx`. G1-A was
+one bounded, read-only identity introspection. The owner later approved one private CPU synthetic
+runtime diagnostic, with no internet, dependencies or data attachments, 20 steps, seed 17,
+preflight, 60 seconds and 1 MB package/output. One normal CLI/API submission was accepted into the
+durable SQLite run/job/event path (`run_ff6420bb2f54480e81839ea582ed0e6f`, idempotency key
+`g1b-probe-iyppxm-20261001`). The approved run later reached actual terminal `SUCCEEDED` and produced
+17 actual session log records. This latest owner-provided evidence supersedes the earlier ambiguous
+SAVE/HTTP 403 status recorded below; no new Kaggle SAVE or cancellation was performed for this update.
+The one-run allowance remains a separate policy fact and no unrelated sessions were touched.
+
+**M3 preparation evidence, 2026-10-01 — not M3 acceptance:**
+
+- Focused session-resolution, runtime-discovery reservation and gated API intent checks passed:
+  **5 passed**, one upstream Starlette warning. The public test rejects disabled/mismatched account,
+  missing account, GPU, wrong probe steps and preflight-off before creating a run; an enabled test
+  policy queues only the ordinary SQLite run/job/event intent and makes no SDK call.
+- Parent’s actual API/temp-SQLite browser checks passed: existing Resources flow **28/28** and
+  refresh reload/pause/pending flow **9/9**. The reload check rehydrates a running refresh job,
+  disables only its account row, resumes polling only while Resources is visible, and exposes a
+  bounded history with no lease token. These are local metadata fixtures, not Kaggle calls.
+- Parent’s actual quota-refresh acceptance used the saved gate identity and composed read-only quota
+  adapter: refresh was accepted in **16 ms**, completed in **2.219 s**, and eight later GETs reused
+  SQLite state without another Kaggle query. Only safe GPU/TPU quota projections were persisted;
+  launch policy remained disabled. This is quota-read evidence, not execution acceptance.
+- Parent’s actual local deployment-copy check executed protected CONFIG/INSTALL/RUN/RESULT cells;
+  all four passed and emitted a real CPU synthetic result (MSE `1.2809149409224787`) with the
+  pinned run ID. The original bundle manifest remained unchanged. This verifies the local wrapper,
+  not Kaggle’s runtime, quota, kernel status, cancellation, logs or downloads.
+- Parent’s SDK boundary probes used local loopback fixtures only: **8/8** operation-deadline,
+  response-size, exact version request and no-retry checks passed; no Kaggle request was made.
+  Parent also passed **14/14** malformed gate/identity JSON cases as disabled/unverified and **6/6**
+  CLI setup/error cases, including project-specific `AGENT_CATALOG_PATH` and structured errors.
+- Final project-venv command `.venv\Scripts\python.exe -m pytest agent_platform/tests -q` passed
+  **134 passed, 1 skipped, 1 warning in 152.05 seconds**. The skipped test is POSIX-specific and
+  is expected on this Windows host; Linux CI must execute it. The sole warning is upstream
+  Starlette's deprecation notice for its httpx TestClient integration.
+- `..\.venv\Scripts\python.exe test_sessions.py`: **30 assertions passed, 0 failed**;
+  `..\.venv\Scripts\python.exe test_proxy_pool.py`: **passed**. These preserve legacy
+  entrypoint behavior but do not establish Kaggle adapter parity.
+- `npm.cmd run build` in `agent_platform/frontend` passed: TypeScript and Vite 8.3.1 / Node 24
+  (2.58 seconds). `git diff --check` passed after the final edits. Earlier base checkpoint M2 CI at
+  [run 36807305000](https://github.com/jhinezeal123/kaggle_token/actions/runs/36807305000) passed
+  its Ubuntu backend (85 tests, one warning) and frontend build. No M3 CI run is claimed.
+- Parent’s blocked-provider startup probe used temporary SQLite: startup returned in **31 ms**,
+  the remote attempt stayed quarantined without redispatch, and a local synthetic run succeeded
+  while the exact remote inspection was blocked. This verifies startup isolation only.
+- Parent’s AST scan found **36 application/domain/ports modules** with zero imports of SQLite,
+  SQLAlchemy, HTTP/FastAPI, Kaggle SDK or concrete adapters. This is a limited structural check.
+- Parent’s real local runtime-probe producer/collector test passed **13/13**: exact built-in source,
+  discovered Python validation, one-use consumption across restart, malformed-output rejection,
+  and idempotent recovery after an interrupted profile write. It did not contact Kaggle. Parent’s
+  real API intent test passed **13/13** with temporary SQLite and no upstream/network request;
+  it used one explicitly injected offline SDK fixture call to exercise the normal adapter path. A disabled review
+  package and exact workspace/experiment records are stored under ignored `.runtime/m3-g1-review`;
+  `review.json` records sizes, hashes, command path and stop conditions. It contains no provider run.
+- The gate CLI requires both `--enable` and `--authorize-launch` to change policy state. Current
+  local `kaggle gate-status` confirms the policy is disabled, `max_runs=1`, `used_runs=1`, and
+  `remaining_runs=0`; the runtime profile pins Kaggle Python 3.12.13. The owner-reported approved
+  run above succeeded and yielded 17 actual session log records. No new SAVE or cancellation was
+  issued for this GUI/account update.
+- Remaining unchecked M3 acceptance includes provider cancellation terminal proof and checkpoint
+  collection (`KaggleNotebookEnv.collect_checkpoint` remains unsupported), full live log parity,
+  measured upstream latency and terminal output collection acceptance. Provider ACK or absence from
+  an active list is not terminal evidence. M3 is not complete.
+
+**Latest account GUI checkpoint — 2026-10-02:**
+
+- Account capability snapshots expose Kaggle launch as available only when the exact token identity
+  is verified and the local one-run gate is ready. The API still validates the same gate before
+  persisting launch intent. GUI states cover missing credentials, unverified/recheck identity,
+  stale local registry, bounded quota/session snapshots and refresh job progress/errors. Active-list
+  rows retain their `LISTED_ACTIVE` meaning; they do not become terminal evidence.
+- `.\.venv\Scripts\python.exe -m pytest agent_platform/tests -q`: **150 passed, 2 skipped,
+  1 warning in 142.37 seconds** on Windows. Skips are platform-specific; the warning is Starlette's
+  httpx TestClient deprecation. The Windows collection fixture now supplies exact cookie/session
+  evidence through a bounded-call fixture, and a CLI test now isolates ignored project config.
+- `npm.cmd run build`: passed with TypeScript and Vite 8.3.1 / Node 24. Browser smoke with Microsoft
+  Edge at 1440 px passed against temporary SQLite: local CPU run succeeded, account recovery state
+  rendered, cached account refresh worked, Kaggle stayed disabled without a verified ready account,
+  no horizontal overflow or page errors. No Kaggle request was made by the browser smoke.
+- `test_sessions.py`: **30 assertions passed, 0 failed**. `test_proxy_pool.py`: passed.
+  `git diff --check`: passed. The account rows used by browser validation were temporary SQLite
+  fixtures; credential files and launch policy were not modified.
 
 ## M4 — research from a real request
 

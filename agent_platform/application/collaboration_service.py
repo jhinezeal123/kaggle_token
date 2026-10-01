@@ -38,6 +38,8 @@ class CollaborationService:
             ))
         return comment
 
-    def list_run_comments(self, run_id: str):
+    def list_run_comments(self, run_id: str, *, after: int = 0, limit: int = 100):
+        if type(after) is not int or not 0<=after<=1_000_000_000 or type(limit) is not int or not 1<=limit<=500:
+            raise ValueError("Comment page bounds are invalid")
         self._runs.require(run_id)
-        return self._comments.list_for_run(run_id)
+        return self._comments.list_for_run(run_id,after=after,limit=limit)

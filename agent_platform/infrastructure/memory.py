@@ -66,8 +66,10 @@ class InMemoryArtifactRepository(_Repo):
 
 
 class InMemoryCommentRepository(_Repo):
-    def list_for_run(self, run_id: str):
-        return [x for x in self._values() if x.run_id == run_id]
+    def list_for_run(self, run_id: str, after: int = 0, limit: int = 100):
+        if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("Comment page bounds are invalid")
+        return [x for x in self._values() if x.run_id == run_id][after:after + limit]
 
 
 class InMemoryAgentTaskRepository(_Repo):
@@ -184,3 +186,17 @@ class InMemoryJobQueue:
             job.lease_token=uuid4().hex
             self._inflight[job.id]=deepcopy(job)
             return deepcopy(job)
+
+    def settle_submission(self,run_id: str) -> int:
+        with self._lock:
+            before=sum(1 for job in self._pending
+                if job.kind=="run.submit" and job.payload.get("run_id")==run_id)
+            before+=sum(1 for job in self._inflight.values()
+                if job.kind=="run.submit" and job.payload.get("run_id")==run_id)
+            self._pending=deque(job for job in self._pending
+                if not (job.kind=="run.submit" and job.payload.get("run_id")==run_id))
+            for job_id,job in list(self._inflight.items()):
+                if job.kind=="run.submit" and job.payload.get("run_id")==run_id:
+                    self._inflight.pop(job_id,None)
+            if self._quarantined.pop(run_id,None) is not None:before+=1
+            return before

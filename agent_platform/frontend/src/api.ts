@@ -23,6 +23,15 @@ export type Run = {
   spec_snapshot?: Record<string, unknown>;
 };
 
+export type KaggleAccount = {
+  account_ref:string; provider:"kaggle"; alias:string; username:string|null; credential_present:boolean;
+  identity_verified:boolean; state:string; observed_at?:string|null; required_action?:string;
+  refresh_detail?:string; capabilities?:Record<string,string>; quota?:Record<string,{used_h:number;remaining_h:number;total_h:number}>; quota_stale?:boolean; quota_error?:string; stale?:boolean; discovery_error?:string;
+  sessions?:Array<{kernel_id:number;session_id:number;version:number;type:string;accelerator:string;source_type:string;observed_state:"LISTED_ACTIVE"}>;
+  session_count?:number;sessions_observed_at?:string|null;sessions_stale?:boolean;sessions_error?:string;
+};
+export type AccountRefreshJob = {id:string;account_ref:string;state:string;error?:string|null;updated_at:string};
+
 export type Provider = {
   name: string;
   accounts: Array<{ account_ref: string; display_name: string; available: boolean; metadata: Record<string, unknown> }>;

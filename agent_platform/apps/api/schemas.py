@@ -37,6 +37,10 @@ class RunCreate(Payload):
     steps: int | None = Field(default=None, ge=1, le=10000)
     seed: int | None = Field(default=None, ge=0, le=2147483647)
 
+class AccountRefreshCreate(Payload):
+    account_ref: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
 class ResumeCreate(Payload):
     additional_steps: int = Field(default=40, ge=1, le=10000)
 

@@ -169,8 +169,37 @@ def create_bundle(root:Path,run_id:str,spec:dict,*,project_root:Path|None=None):
           or not set(result_schema["required_payload_fields"]).issubset(result_schema["required_payload_types"])
           or any(value not in {"integer","number","boolean","string","object","array"} for value in result_schema["required_payload_types"].values())):
         raise ValueError("ETC result schema must pin a supported scalar/container type for every required payload field")
+    provider=spec.get("provider","local")
+    local_python=f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    target_runtime=spec.get("target_runtime")
+    if target_runtime is None:
+        if provider!="local":raise ValueError("Remote bundles require a pinned target_runtime before packaging")
+        target_runtime={"provider":"local","python":local_python}
+    runtime_probe=(provider=="kaggle" and target_runtime is not None
+        and target_runtime.get("python")=="discover" and target_runtime.get("mode")=="runtime_probe"
+        and recipe=="training.linear_synthetic") if isinstance(target_runtime,dict) else False
+    if runtime_probe:
+        if (declared_source!="agent_platform/workloads/training_linear.py" or resume_root
+                or declared_modules or spec.get("data_path") or input_files
+                or dependency_records or spec.get("resume_state") is not None
+                or spec.get("parent_run_id") is not None or task_subtype!="Training"
+                or notebook_type!="TRAINING" or config.get("step_delay_seconds",0)!=0
+                or set(config)-{"steps","seed","learning_rate"}
+                or type(config.get("steps")) is not int or not 1<=config["steps"]<=20
+                or type(config.get("seed")) is not int or not 0<=config["seed"]<=2_147_483_647
+                or timeout>60 or max_output_bytes>1_000_000 or spec.get("preflight",True) is not True):
+            raise ValueError("Runtime discovery is limited to the pinned built-in synthetic CPU recipe, no dependencies/inputs/resume, at most 20 steps, 60 seconds, and 1 MB output")
+    if (not isinstance(target_runtime,dict) or target_runtime.get("provider")!=provider
+            or not isinstance(target_runtime.get("python"),str)
+            or not (re.fullmatch(r"\d{1,2}\.\d{1,2}(?:\.\d{1,3})?",target_runtime["python"]) or runtime_probe)):
+        raise ValueError("target_runtime must pin a supported provider and Python version before packaging")
+    if "mode" in target_runtime and not runtime_probe:
+        raise ValueError("Only the built-in synthetic CPU runtime diagnostic may use discovery mode")
+    if provider=="local" and target_runtime["python"]!=local_python:
+        raise ValueError("Local bundles must pin the exact coordinator Python patch version")
     manifest={"schema_version":1,"run_id":run_id,"logical_run_id":spec.get("logical_run_id") or spec.get("parent_run_id") or run_id,"workspace_id":spec.get("workspace_id"),"experiment_id":spec.get("experiment_id"),
         "recipe":recipe,"notebook_type":notebook_type,"task_subtype":task_subtype,
+        "target_runtime":target_runtime,
         "source":{"path":declared_source,"sha256":sha256(source)},"config":json.loads(config_bytes),"config_sha256":sha256(config_bytes),
         "source_files":source_records,
         "baseline":spec.get("baseline",{}),"baseline_sha256":sha256(json.dumps(spec.get("baseline",{}),sort_keys=True,separators=(",",":"),allow_nan=False).encode()),"data_sha256":data_sha,"inputs":{"kind":"file" if spec.get("data_path") else "synthetic","label":spec.get("data_path") or "deterministic synthetic CPU sample","files":input_files,"declared":spec.get("data_spec",inputs)},
@@ -183,7 +212,7 @@ def create_bundle(root:Path,run_id:str,spec:dict,*,project_root:Path|None=None):
     compatibility={"source_sha256":manifest["source"]["sha256"],"source_files":source_records,
         "inputs":[item for item in input_files if item.get("kind")!="checkpoint"],"data_sha256":data_sha,
         "dependencies":dependency_records,"evaluation_sha256":manifest["evaluation_sha256"],
-        "config":compatibility_config,"python":manifest["dependencies"]["python"]}
+        "config":compatibility_config,"target_runtime":target_runtime}
     manifest["compatibility_sha256"]=sha256(json.dumps(compatibility,sort_keys=True,separators=(",",":"),allow_nan=False).encode())
     resume_bytes=None
     if spec.get("resume_state") is not None:

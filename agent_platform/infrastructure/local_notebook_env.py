@@ -5,14 +5,25 @@ import json, math, os, signal, subprocess, sys, threading, time, uuid
 from pathlib import Path
 from agent_platform.execution.bundle import load_verified, sha256
 from agent_platform.execution.runner import install_bundle_dependencies, validate_result
-from agent_platform.ports.notebook_env import CancellationReceipt, LaunchReceipt, LogDelta, OutputManifest, RunObservation
+from agent_platform.ports.notebook_env import CancellationReceipt, LaunchReceipt, LogDelta, OutputManifest, RunObservation, MonitorPolicy
 
 def _now(): return datetime.now(timezone.utc)
 
 class LocalNotebookEnv:
     def __init__(self, project_root:Path, artifact_root:Path, *, timeout_seconds=1800, max_output_bytes=8_000_000):
         self.project_root=project_root.resolve(); self.artifact_root=artifact_root.resolve()
-        self.timeout_seconds=timeout_seconds; self.max_output_bytes=max_output_bytes; self._active={}; self._lock=threading.RLock()
+        self.timeout_seconds=timeout_seconds; self.max_output_bytes=max_output_bytes; self._active={}; self._lock=threading.RLock(); self._attempt_locks={}
+
+    def _attempt_lock(self,execution_id):
+        with self._lock:
+            lock=self._attempt_locks.get(execution_id)
+            if lock is None:
+                lock=threading.RLock();self._attempt_locks[execution_id]=lock
+            return lock
+
+    def monitor_policy(self,handle:str)->MonitorPolicy:
+        self._decode(handle)
+        return MonitorPolicy()
 
     def _decode(self,handle):
         try: value=json.loads(handle)
@@ -22,7 +33,7 @@ class LocalNotebookEnv:
         if bundle.parent!=self.artifact_root: raise ValueError("Execution handle escapes local artifact root")
         return value,bundle
 
-    def prepare(self,bundle_ref:str,run_id:str,manifest_sha256:str)->str:
+    def prepare(self,bundle_ref:str,run_id:str,manifest_sha256:str,context=None)->str:
         bundle=Path(bundle_ref).resolve()
         if bundle.parent!=self.artifact_root: raise ValueError("Bundle must be a generated direct child of artifact root")
         manifest=load_verified(bundle,manifest_sha256)
@@ -43,8 +54,17 @@ class LocalNotebookEnv:
         env.update({"PYTHONPATH":str(bundle/"harness"),"PYTHONNOUSERSITE":"1","AILAB_EXPECTED_MANIFEST_SHA256":manifest_sha256,"AILAB_EXECUTION_ID":execution_id,"AILAB_BUNDLE_PATH":str(bundle)})
         return env
 
-    def submit(self,handle:str)->LaunchReceipt:
-        value,bundle=self._decode(handle); manifest=load_verified(bundle,value["manifest_sha256"]); token=value["execution_id"]
+    def submit(self,handle:str,*,before_submit=None)->LaunchReceipt:
+        value,bundle=self._decode(handle)
+        # Preparation is intentionally outside this lock. Once the application
+        # has passed its final cancellation/claim guard, hold the attempt lock
+        # until the exact process identity and launch receipt are durable so a
+        # concurrent cancel cannot mistake the short spawn window for loss.
+        with self._attempt_lock(value["execution_id"]):
+            return self._submit_locked(handle,value,bundle,before_submit)
+
+    def _submit_locked(self,handle,value,bundle,before_submit):
+        manifest=load_verified(bundle,value["manifest_sha256"]); token=value["execution_id"]
         python=value.get("python_executable")
         if not isinstance(python,str) or not Path(python).is_file():raise RuntimeError("Prepared local Python environment is missing; prepare the exact bundle before launch")
         args=[python,"-m","agent_platform.execution.supervisor","--bundle",str(bundle),"--manifest-sha256",value["manifest_sha256"],"--execution-id",token,
@@ -55,6 +75,7 @@ class LocalNotebookEnv:
         kwargs={"cwd":bundle,"env":child_env,"stdin":subprocess.DEVNULL,"stdout":subprocess.DEVNULL,"stderr":subprocess.STDOUT}
         if os.name=="nt":kwargs["creationflags"]=subprocess.CREATE_NEW_PROCESS_GROUP|0x00000004  # CREATE_SUSPENDED
         else:kwargs["start_new_session"]=True
+        if before_submit is not None:before_submit()
         process=subprocess.Popen(args,**kwargs)
         active={"process":process,"bundle":bundle,"handle":value}
         if os.name=="nt":
@@ -311,7 +332,12 @@ class LocalNotebookEnv:
         except (OSError,ValueError,TypeError,KeyError,OverflowError):return None,None,None
 
     def inspect(self,handle:str)->RunObservation:
-        value,bundle=self._decode(handle); pids=self._owned_pids(value)
+        value,bundle=self._decode(handle)
+        with self._attempt_lock(value["execution_id"]):
+            return self._inspect_locked(handle,value,bundle)
+
+    def _inspect_locked(self,handle,value,bundle)->RunObservation:
+        pids=self._owned_pids(value)
         if pids is None:return RunObservation("UNKNOWN",_now(),detail="Could not verify the exact local process-tree identity")
         if pids:
             if time.time()>value["deadline_epoch"]:
@@ -379,7 +405,12 @@ class LocalNotebookEnv:
         return LogDelta(generation,str(next_offset),tuple(entries),has_more,_now(),gap=gap)
 
     def request_cancel(self,handle:str)->CancellationReceipt:
-        value,bundle=self._decode(handle); pids=self._owned_pids(value)
+        value,bundle=self._decode(handle)
+        with self._attempt_lock(value["execution_id"]):
+            return self._request_cancel_locked(handle,value,bundle)
+
+    def _request_cancel_locked(self,handle,value,bundle)->CancellationReceipt:
+        pids=self._owned_pids(value)
         if pids is None:return CancellationReceipt(False,False)
         if not pids:
             if self._cancel_confirmed(value,bundle):return CancellationReceipt(True,True)

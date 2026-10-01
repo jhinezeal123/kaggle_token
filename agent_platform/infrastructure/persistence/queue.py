@@ -113,6 +113,15 @@ class JobQueue:
             connection.execute("UPDATE jobs SET state='running',lease_token=?,leased_until=?,last_error=NULL WHERE id=? AND state='failed'",(token,leased_until,row["id"]))
             return _job(connection.execute("SELECT * FROM jobs WHERE id=?",(row["id"],)).fetchone())
 
+    def settle_submission(self,run_id):
+        """Mark the exact submit intent done after its terminal result was collected and validated."""
+        with self.session.transaction(),self.session.connection() as connection:
+            cursor=connection.execute(
+                """UPDATE jobs SET state='done',last_error=NULL,lease_token=NULL,leased_until=NULL
+                   WHERE kind='run.submit' AND json_extract(payload,'$.run_id')=?
+                     AND state IN ('pending','running','failed')""",(run_id,))
+            return cursor.rowcount
+
     def _complete(self, job, *, state, error=None, available_at=None, renew_until=None):
         if not job.lease_token:
             raise ConflictError("Job has no active lease")

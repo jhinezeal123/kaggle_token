@@ -1,14 +1,39 @@
 """Protected harness shared by generated notebooks and the scoped local process."""
 from __future__ import annotations
 import hashlib, importlib.util, json, math, os, shutil, subprocess, sys, tempfile, time, venv, uuid
+import re
 from pathlib import Path
 from .bundle import load_verified, sha256
 
+def _python_pin_matches(actual, expected, *, major_minor=False):
+    if not isinstance(actual,str) or not re.fullmatch(r"\d{1,2}\.\d{1,2}\.\d{1,3}",actual):return False
+    if not isinstance(expected,str):return False
+    if major_minor and re.fullmatch(r"\d{1,2}\.\d{1,2}",expected):
+        return actual.split(".")[:2]==expected.split(".")
+    return actual==expected
+
+def _target_python_matches(manifest,actual):
+    runtime=manifest.get("target_runtime",{})
+    if runtime.get("mode")=="runtime_probe":
+        return (runtime.get("provider")=="kaggle" and runtime.get("python")=="discover"
+            and manifest.get("recipe")=="training.linear_synthetic"
+            and manifest.get("dependencies",{}).get("packages")==[]
+            and isinstance(actual,str) and bool(re.fullmatch(r"\d{1,2}\.\d{1,2}\.\d{1,3}",actual)))
+    return _python_pin_matches(actual,runtime.get("python"),major_minor=runtime.get("provider")=="kaggle")
+
 def verify_dependencies(bundle:Path, expected_manifest_sha256:str):
     manifest=load_verified(bundle,expected_manifest_sha256)
-    python_pin=manifest["dependencies"].get("python")
+    runtime=manifest.get("target_runtime",{})
+    python_pin=(runtime.get("python") if runtime.get("provider")=="kaggle"
+                else manifest["dependencies"].get("python"))
     actual=f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-    if python_pin not in {"stdlib","current-venv",actual}: raise RuntimeError("Unsupported pinned Python environment: expected "+str(python_pin)+", running "+actual)
+    probe=(runtime.get("mode")=="runtime_probe" and runtime.get("provider")=="kaggle"
+        and runtime.get("python")=="discover" and manifest.get("recipe")=="training.linear_synthetic"
+        and manifest.get("dependencies",{}).get("packages")==[])
+    matches=(python_pin in {"stdlib","current-venv"} or
+        (_target_python_matches(manifest,actual) if probe else _python_pin_matches(actual,python_pin,
+            major_minor=runtime.get("provider")=="kaggle")))
+    if not matches: raise RuntimeError("Unsupported pinned Python environment: expected "+str(python_pin)+", running "+actual)
     return manifest
 
 def _assert_dependency_environment(manifest):
@@ -95,7 +120,12 @@ def _resume(bundle,manifest):
     state=json.loads(path.read_text(encoding="utf-8"))
     for key,expected in (("code_sha256",manifest["source"]["sha256"]),("data_sha256",manifest["data_sha256"]),("evaluation_sha256",manifest["evaluation_sha256"]),("compatibility_sha256",manifest["compatibility_sha256"])):
         if state.get(key)!=expected: raise ValueError("Resume checkpoint is incompatible with pinned "+key)
-    if state.get("environment",{}).get("python")!=manifest["dependencies"]["python"]:
+    runtime=manifest.get("target_runtime",{"provider":"local","python":manifest["dependencies"]["python"]})
+    checkpoint_python=state.get("environment",{}).get("python")
+    expected_python=runtime.get("python")
+    runtime_matches=(_python_pin_matches(checkpoint_python,manifest["dependencies"]["python"])
+        if runtime.get("provider")!="kaggle" else _target_python_matches(manifest,checkpoint_python))
+    if not runtime_matches:
         raise ValueError("Resume checkpoint Python environment differs from its pinned runtime")
     return state
 
@@ -130,7 +160,7 @@ def execute_bundle(bundle:Path,expected_manifest_sha256:str,*,preflight=True,exe
     envelope={"schema_version":1,"workspace_id":manifest.get("workspace_id"),"experiment_id":manifest.get("experiment_id"),"run_id":manifest["run_id"],
         "logical_run_id":manifest.get("logical_run_id",manifest["run_id"]),"parent_run_id":manifest.get("parent_run_id"),"notebook_type":task,"task_kind":manifest["task_subtype"],
         "source_ref":manifest["source"]["sha256"],"data_ref":manifest["inputs"],"data_sha256":manifest["data_sha256"],"config_ref":manifest["config_sha256"],"evaluation_ref":manifest["evaluation_sha256"],"evaluation":manifest["evaluation"],"result_schema":manifest["result_schema"],
-        "terminal_outcome":"SUCCEEDED","duration_seconds":duration,"artifacts":[],"measurements":result_payload["measurements"],
+        "terminal_outcome":"SUCCEEDED","duration_seconds":duration,"environment":ctx["environment"],"artifacts":[],"measurements":result_payload["measurements"],
         "error":None,"preflight":"PASSED" if pf_enabled else "OFF","payload":result_payload.get("payload",{})}
     for item in result_payload["artifacts"]:
         rel=Path(item.get("path",""))
@@ -171,10 +201,27 @@ def execute_bundle(bundle:Path,expected_manifest_sha256:str,*,preflight=True,exe
 
 def validate_result(path:Path,expected_manifest_sha256:str):
     path=path.resolve(); output=path.parent.resolve(); bundle=output.parent
-    manifest=verify_dependencies(bundle,expected_manifest_sha256)
+    # Collection can run on the coordinator after a remote Kaggle execution;
+    # validate immutable bundle/output evidence without requiring the local
+    # interpreter to equal the pinned target runtime.
+    manifest=load_verified(bundle,expected_manifest_sha256)
     result=json.loads(path.read_text(encoding="utf-8"))
     required={"schema_version","workspace_id","experiment_id","run_id","logical_run_id","notebook_type","task_kind","source_ref","data_ref","data_sha256","config_ref","evaluation_ref","evaluation","result_schema","terminal_outcome","duration_seconds","artifacts","measurements","error","preflight","payload"}
     if not required.issubset(result) or result.get("schema_version")!=1 or result.get("terminal_outcome")!="SUCCEEDED": raise ValueError("Result envelope schema/outcome is invalid")
+    environment=result.get("environment")
+    target=manifest.get("target_runtime")
+    if target is None and manifest.get("provider","local")=="local" and environment is None:
+        # M2 local bundles predate target_runtime and result.environment. Preserve
+        # their immutable local evidence without inventing a historical runtime.
+        pass
+    else:
+        if target is None:
+            target={"provider":"local","python":manifest["dependencies"].get("python")}
+        actual_python=environment.get("python") if isinstance(environment,dict) else None
+        target_python=target.get("python") if isinstance(target,dict) else None
+        if not isinstance(actual_python,str) or not isinstance(target_python,str):raise ValueError("Result does not report its actual execution Python runtime")
+        runtime_matches=_target_python_matches(manifest,actual_python)
+        if not runtime_matches:raise ValueError("Result execution Python runtime differs from the immutable target runtime pin")
     if result.get("run_id")!=manifest["run_id"] or result.get("workspace_id")!=manifest.get("workspace_id") or result.get("experiment_id")!=manifest.get("experiment_id"):
         raise ValueError("Result envelope identifies a different run/workspace/experiment")
     if result.get("notebook_type")!=manifest["notebook_type"] or result.get("task_kind")!=manifest["task_subtype"] or result.get("source_ref")!=manifest["source"]["sha256"] or result.get("config_ref")!=manifest["config_sha256"] or result.get("evaluation_ref")!=manifest["evaluation_sha256"] or result.get("data_ref")!=manifest["inputs"] or result.get("data_sha256")!=manifest["data_sha256"]:

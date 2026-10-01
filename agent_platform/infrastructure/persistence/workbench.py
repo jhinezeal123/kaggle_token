@@ -67,9 +67,16 @@ class WorkbenchStore:
                 return
             db.execute("INSERT INTO artifacts(id,run_id,kind,relative_path,sha256,size_bytes,created_at,metadata) VALUES(?,?,?,?,?,?,?,?)", ("art_" + uuid.uuid4().hex, run_id, kind, path, sha256, size, _now(), json.dumps(metadata or {}, sort_keys=True)))
 
-    def artifacts(self, run_id):
+    def artifacts(self, run_id, after=0, limit=100):
+        if type(after) is not int or not 0<=after<=1_000_000_000 or type(limit) is not int or not 1<=limit<=500:
+            raise ValueError("Artifact page bounds are invalid")
         with self.session.connection() as db:
-            return [dict(r) for r in db.execute("SELECT id,run_id,kind,relative_path,sha256,size_bytes,created_at,metadata FROM artifacts WHERE run_id=? ORDER BY created_at,id", (run_id,)).fetchall()]
+            return [dict(r) for r in db.execute("SELECT id,run_id,kind,relative_path,sha256,size_bytes,created_at,metadata FROM artifacts WHERE run_id=? ORDER BY created_at,id LIMIT ? OFFSET ?", (run_id,limit,after)).fetchall()]
+
+    def artifact(self, run_id, artifact_id):
+        with self.session.connection() as db:
+            row=db.execute("SELECT id,run_id,kind,relative_path,sha256,size_bytes,created_at,metadata FROM artifacts WHERE run_id=? AND id=?",(run_id,artifact_id)).fetchone()
+        return dict(row) if row else None
 
     def save_execution(self, run_id, state, handle, *, manifest_sha256, bundle_ref):
         payload = json.dumps({"handle": handle, "manifest_sha256": manifest_sha256, "bundle_ref": bundle_ref}, sort_keys=True)
@@ -120,9 +127,57 @@ class WorkbenchStore:
                 if not isinstance(text,str):raise ValueError("Log entries must contain text")
                 level=entry.get("level","INFO")
                 if level not in {"DEBUG","INFO","WARNING","ERROR"}:level="INFO"
-                pending.append((run_id,seq,_now(),level,text[:4000]));seq+=1
+                # The cursor advances only after every bounded DB chunk is
+                # persisted; splitting avoids silently discarding long remote
+                # records while keeping each row below the storage limit.
+                for start in range(0,len(text),4000):
+                    pending.append((run_id,seq,_now(),level,text[start:start+4000]));seq+=1
             if pending:db.executemany("INSERT INTO run_logs(run_id,sequence,created_at,level,text) VALUES(?,?,?,?,?)",pending)
             db.execute("DELETE FROM run_logs WHERE run_id=? AND sequence<=?",(run_id,max(0,seq-10000)))
             db.execute("INSERT INTO run_log_ingestion(run_id,source_generation,source_cursor,updated_at) VALUES(?,?,?,?) ON CONFLICT(run_id) DO UPDATE SET source_generation=excluded.source_generation,source_cursor=excluded.source_cursor,updated_at=excluded.updated_at",
                        (run_id,generation,next_cursor,_now()))
             return True
+
+    def cancel_operation_state(self,run_id):
+        with self.session.connection() as db:
+            row=db.execute("SELECT state FROM run_provider_operations WHERE run_id=? AND operation='cancel'",(run_id,)).fetchone()
+        return row["state"] if row else None
+
+    def ensure_cancel_not_sent(self,run_id,detail=""):
+        """Persist that cancellation is wanted while launch outcome is unresolved.
+
+        NOT_SENT is safe because this insert records intent only and does not call
+        the provider. A later exact RUNNING observation can safely rearm it.
+        """
+        with self.session.transaction(),self.session.connection() as db:
+            now=_now()
+            result=db.execute("INSERT OR IGNORE INTO run_provider_operations(run_id,operation,state,created_at,updated_at,detail) VALUES(?,'cancel','NOT_SENT',?,?,?)",
+                              (run_id,now,now,str(detail)[:300]))
+            return result.rowcount==1
+
+    def begin_cancel_operation(self,run_id):
+        with self.session.transaction(),self.session.connection() as db:
+            now=_now()
+            inserted=db.execute("INSERT OR IGNORE INTO run_provider_operations(run_id,operation,state,created_at,updated_at) VALUES(?,'cancel','INTENT',?,?)",
+                       (run_id,now,now))
+            retry=False
+            if not inserted.rowcount:
+                retry=db.execute("UPDATE run_provider_operations SET state='INTENT',updated_at=?,detail='' WHERE run_id=? AND operation='cancel' AND state='RETRY_READY'",(now,run_id)).rowcount==1
+            row=db.execute("SELECT state FROM run_provider_operations WHERE run_id=? AND operation='cancel'",(run_id,)).fetchone()
+            return row["state"], bool(inserted.rowcount or retry)
+
+    def finish_cancel_operation(self,run_id,state,detail=""):
+        if state not in {"ACKNOWLEDGED","UNCONFIRMED","TERMINAL","NOT_SENT"}:
+            raise ValueError("Invalid durable cancellation operation state")
+        with self.session.transaction(),self.session.connection() as db:
+            return db.execute("UPDATE run_provider_operations SET state=?,updated_at=?,detail=? WHERE run_id=? AND operation='cancel' AND state IN ('INTENT','ACKNOWLEDGED','UNCONFIRMED')",
+                (state,_now(),str(detail)[:300],run_id)).rowcount==1
+
+    def rearm_cancel_operation(self,run_id):
+        with self.session.transaction(),self.session.connection() as db:
+            row=db.execute("SELECT state,attempts FROM run_provider_operations WHERE run_id=? AND operation='cancel'",(run_id,)).fetchone()
+            if not row:return None
+            if row["state"]=="NOT_SENT" and row["attempts"]<3:
+                db.execute("UPDATE run_provider_operations SET state='RETRY_READY',attempts=attempts+1,updated_at=?,detail='Safe retry: previous request was proven not sent' WHERE run_id=? AND operation='cancel' AND state='NOT_SENT'",(_now(),run_id))
+                row=db.execute("SELECT state,attempts FROM run_provider_operations WHERE run_id=? AND operation='cancel'",(run_id,)).fetchone()
+            return row["attempts"] if row["state"]=="RETRY_READY" else None

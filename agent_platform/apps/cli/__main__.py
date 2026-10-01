@@ -32,6 +32,20 @@ def parser():
     p.add_argument("--project",type=Path,help="explicit repository root containing agent_platform")
     sub = p.add_subparsers(dest="group", required=True)
     sub.add_parser("status")
+    accounts=sub.add_parser("accounts").add_subparsers(dest="action",required=True)
+    accounts.add_parser("list")
+    account_refresh=accounts.add_parser("refresh");account_refresh.add_argument("account_ref")
+    account_refresh_status=accounts.add_parser("refresh-status");account_refresh_status.add_argument("job_id")
+    kgate=sub.add_parser("kaggle").add_subparsers(dest="action",required=True)
+    kgate.add_parser("gate-status")
+    verify=kgate.add_parser("verify");verify.add_argument("account_ref")
+    gate=kgate.add_parser("gate-configure");gate.add_argument("account_ref")
+    gate.add_argument("--max-runs",type=int,default=2)
+    gate.add_argument("--max-runtime-seconds",type=int,default=900)
+    gate.add_argument("--max-package-bytes",type=int,default=1_000_000)
+    gate.add_argument("--target-python",help="pin an observed Kaggle Python version after an authorized runtime probe")
+    gate.add_argument("--enable",action="store_true",help="enable the local policy only after separate owner approval")
+    gate.add_argument("--authorize-launch",action="store_true",help="authorize bounded launches only after separate owner approval")
     ws = sub.add_parser("workspace").add_subparsers(dest="action", required=True)
     ws.add_parser("list")
     create = ws.add_parser("create"); create.add_argument("name"); create.add_argument("slug"); create.add_argument("--description", default="")
@@ -45,7 +59,7 @@ def parser():
     runs = sub.add_parser("runs").add_subparsers(dest="action", required=True)
     listing = runs.add_parser("list"); listing.add_argument("--watch", action="store_true"); listing.add_argument("--interval",type=float,default=3.0)
     run = sub.add_parser("run").add_subparsers(dest="action", required=True)
-    start=run.add_parser("start"); start.add_argument("experiment_id"); start.add_argument("--provider", default="local"); start.add_argument("--steps",type=int); start.add_argument("--seed",type=int); start.add_argument("--preflight",action=argparse.BooleanOptionalAction,default=None); start.add_argument("--task-subtype",choices=["Training","EDA","Processing","Testing","Other"]); start.add_argument("--idempotency-key")
+    start=run.add_parser("start"); start.add_argument("experiment_id"); start.add_argument("--provider",choices=["local","kaggle"],default="local"); start.add_argument("--account-ref"); start.add_argument("--steps",type=int); start.add_argument("--seed",type=int); start.add_argument("--preflight",action=argparse.BooleanOptionalAction,default=None); start.add_argument("--task-subtype",choices=["Training","EDA","Processing","Testing","Other"]); start.add_argument("--idempotency-key")
     show=run.add_parser("show"); show.add_argument("run_id")
     resume=run.add_parser("resume");resume.add_argument("run_id");resume.add_argument("--additional-steps",type=int,default=40);resume.add_argument("--idempotency-key")
     diff=run.add_parser("diff");diff.add_argument("older_run_id");diff.add_argument("newer_run_id")
@@ -100,6 +114,22 @@ def main(argv=None):
     project=(Path(args.project) if args.project else Path.cwd()).resolve()
     if not (project/"agent_platform").is_dir():return fail("Run this command from the project root or pass --project <root>.",args.json)
     config_path=project/".runtime"/"ailab.json"
+    if args.group == "kaggle":
+        try:
+            from agent_platform.apps.bootstrap import kaggle_gate_status,verify_kaggle_account,configure_kaggle_gate
+            from agent_platform.apps.settings import Settings
+            settings=Settings.from_env(project_root=project)
+            if args.action=="gate-status":
+                result=kaggle_gate_status(project,settings.catalog_path)
+            elif args.action=="verify":
+                result=verify_kaggle_account(project,settings.catalog_path,args.account_ref)
+            else:
+                result=configure_kaggle_gate(project,settings.catalog_path,args.account_ref,
+                    max_runs=args.max_runs,max_runtime_seconds=args.max_runtime_seconds,
+                    max_package_bytes=args.max_package_bytes,target_python=args.target_python,
+                    enable=args.enable,launch_authorized=args.authorize_launch)
+        except (OSError,RuntimeError,ValueError,TypeError) as exc:return fail(exc,args.json)
+        emit(result,args.json);return 0
     if args.group == "serve":
         try:
             import uvicorn
@@ -119,6 +149,11 @@ def main(argv=None):
     workspace = args.workspace or cfg.get("workspace_id")
     try:
         if args.group == "status": result=client.call("GET", "/health")
+        elif args.group == "accounts":
+            from urllib.parse import quote
+            if args.action == "list": result=client.call("GET", "/v1/accounts")
+            elif args.action == "refresh": result=client.call("POST", "/v1/accounts/refresh", {"account_ref":args.account_ref})
+            else: result=client.call("GET", "/v1/accounts/refresh/"+quote(args.job_id,safe=""))
         elif args.group == "workspace":
             if args.action == "list": result=client.call("GET", "/v1/workspaces")
             elif args.action == "create": result=client.call("POST", "/v1/workspaces", {"name":args.name,"slug":args.slug,"description":args.description})
@@ -149,6 +184,7 @@ def main(argv=None):
                 if args.steps is not None and not 1<=args.steps<=10000:raise RuntimeError("Steps are outside supported bounds")
                 if args.seed is not None and not 0<=args.seed<=2147483647:raise RuntimeError("Seed is outside supported bounds")
                 payload={"provider":args.provider}
+                if args.account_ref is not None:payload["account_ref"]=args.account_ref
                 if args.steps is not None:payload["steps"]=args.steps
                 if args.seed is not None:payload["seed"]=args.seed
                 if args.preflight is not None:payload["preflight"]=args.preflight

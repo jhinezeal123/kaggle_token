@@ -75,6 +75,31 @@ ailab request show <REQUEST_ID>
 
 When finished, remove the function from this shell with `. .\agent_platform\exit.ps1`. This does not change the user or machine PATH, PowerShell profile, or another project's environment.
 
+## Kaggle owner setup gate (read-only identity check)
+
+The Kaggle gate is disabled by default. First use the existing account setup flow in this M3 worktree to register the intended username in the ignored project `accounts.json` and its matching ignored token file such as `alice.txt`. Preserve other registry entries when updating it. Do not paste the token into chat, command arguments, or a committed file. Replace `alice.txt` below with that existing canonical account filename. `gate-status` reads local files only. `verify` makes one bounded read-only token identity request and stores only a credential hash and verified username under the ignored directory beside the configured catalog (default `.runtime\platform`); it does not upload a notebook or consume run quota:
+
+```powershell
+ailab kaggle gate-status
+ailab kaggle verify alice.txt
+ailab kaggle gate-status
+```
+
+Share only the redacted result fields `verified`, `account_ref`, `username` and the gate status. The disabled runtime-discovery draft for this checkpoint uses one run, private CPU, built-in synthetic Training, 20 steps, seed 17, preflight, 60 seconds, 1 MB package/output, and no dependencies, internet, competitions or datasets. It exists to observe the actual Kaggle Python version; it does not guess a runtime. The generated review notebook is under ignored `.runtime\m3-g1-review` and has not been uploaded.
+
+The gate stays disabled until a separate owner authorization. After that authorization, stop any already-running coordinator first: the Kaggle adapter reads its launch policy when the app starts. Configure the one-run policy, then start a fresh scoped API/coordinator process before submitting the run. If a scoped server is already running when policy changes, restart that owned process before continuing. The exact probe setup and normal durable run path are:
+
+```powershell
+ailab kaggle gate-configure iyppxm.txt --max-runs 1 --max-runtime-seconds 60 --max-package-bytes 1000000 --target-python discover --enable --authorize-launch
+# Start the scoped API/coordinator in a new PowerShell window after enabling the gate.
+$workspaceId = "EXISTING_PROBE_WORKSPACE_ID"
+ailab workspace use $workspaceId
+$experimentId = "EXISTING_PROBE_EXPERIMENT_ID"
+ailab run start $experimentId --provider kaggle --account-ref iyppxm.txt --steps 20 --seed 17 --preflight
+```
+
+Use an existing experiment configured with the built-in `training.linear_synthetic` recipe and the pinned synthetic MSE evaluation contract. `run start` creates the regular SQLite run/job/event intent; the worker then rechecks the gate immediately before the single `SAVE_AND_RUN_ALL` request. A queued run can wait for a worker and the 60-second limit applies to provider execution, not queue delay. If submission becomes ambiguous, stop and reconcile that exact attempt; never repeat the launch. The one-run policy is consumed even if the save response is lost. No diagnostic command is being run now. Remote cancellation/checkpoint collection and the later completion/cancel smoke are still pending implementation and independent review; they need a separate bounded authorization after the diagnostic.
+
 ## API and MCP
 
 Workspace routes use `/v1/workspaces/{workspace_id}/...`. The API derives the actor from the local connection or authenticated session. Launch accepts `Idempotency-Key`; reuse the same key only for the same launch intent.

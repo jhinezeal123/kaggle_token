@@ -137,11 +137,11 @@ class CommentRepository:
             raise ConflictError("Comment identity or run reference conflicts") from exc
         return value
 
-    def list_for_run(self, run_id):
+    def list_for_run(self, run_id, after=0, limit=100):
         with self.session.connection() as connection:
             rows = connection.execute(
-                "SELECT payload FROM comments WHERE run_id=? AND workspace_id=? ORDER BY created_at,id",
-                (run_id, self.session.workspace_id),
+                "SELECT payload FROM comments WHERE run_id=? AND workspace_id=? ORDER BY created_at,id LIMIT ? OFFSET ?",
+                (run_id, self.session.workspace_id,limit,after),
             ).fetchall()
         return [decode(Comment, row["payload"]) for row in rows]
 
