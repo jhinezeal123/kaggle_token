@@ -1,6 +1,7 @@
 """Small, shared output contracts for the three research roles."""
 from __future__ import annotations
 
+import ast
 import json
 from typing import Any
 
@@ -21,10 +22,12 @@ RESEARCH_OUTPUT_SCHEMAS: dict[str, dict[str, Any]] = {
         "properties": {
             "files": {
                 "type": "array",
+                "minItems": 1,
+                "maxItems": 100,
                 "items": {
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string"},
+                        "path": {"type": "string", "pattern": r"^(?:workload\.py|source/.+\.py)$"},
                         "content": {"type": "string"},
                     },
                     "required": ["path", "content"],
@@ -61,9 +64,11 @@ _ROLE_INSTRUCTIONS = {
         "Do not add other fields, Markdown, or prose. Keep each field non-empty and within 4000 characters."
     ),
     "coder": (
-        "Return exactly one JSON object with a required files object. Each key is a relative proposed file path "
-        "and each value is the complete UTF-8 file content as a plain string, not base64. Return 1 to 100 files. "
-        "Do not add other fields, Markdown, or prose."
+        "Return exactly one JSON object with a required files object. Include the complete UTF-8 source for "
+        "the root workload.py module and only optional Python helpers under source/. The workload module must "
+        "define preflight(context) and run(context). Do not return a notebook, documentation, or other non-Python "
+        "file. Each key is a relative proposed file path and each value is its complete source as a plain string, "
+        "not base64. Do not add other fields, Markdown, or prose."
     ),
     "analyst": (
         "Return exactly one JSON object with required fields summary (non-empty string), recommendations "
@@ -125,7 +130,10 @@ def structured_role_instruction(role: str) -> str:
     """Describe the native structured-output wire shape without changing role semantics."""
     if role == "coder":
         return (
-            "Return exactly one JSON object with a required files array. Each item must contain exactly "
+            "Return exactly one JSON object with a required files array. Include exactly one root workload.py "
+            "module and only optional Python helper modules beneath source/. The workload.py module must define "
+            "preflight(context) and run(context); do not return a notebook, documentation, or other non-Python file. "
+            "Each item must contain exactly "
             "path (a non-empty relative path string) and content (the complete UTF-8 file content string); "
             "both fields are required and no other item fields are allowed. Return 1 to 100 items with unique paths. "
             "This array is the native wire form for the existing RuntimeResult.files path-to-bytes map; do not "
@@ -148,6 +156,66 @@ def structured_role_prompt(role: str, prompt: str) -> str:
 def coder_wire_files(value: dict[str, Any]) -> dict[str, str]:
     """Normalize the strict native Coder array into the shared semantic file mapping."""
     return {item["path"]: item["content"] for item in value["files"]}
+
+
+def validate_editable_workload_files(files: dict[str, bytes]) -> None:
+    """Check the generated workload source interface without importing or executing proposed code."""
+    if "workload.py" not in files:
+        raise ResearchOutputValidationError(
+            "coder", "required_module_missing", "$.files",
+            expected_type="root workload.py module", actual_type="missing",
+        )
+
+    for path in files:
+        helper = (
+            path.startswith("source/") and path.endswith(".py") and "\\" not in path
+            and all(part not in {"", ".", ".."} for part in path.split("/"))
+        )
+        if path != "workload.py" and not helper:
+            raise ResearchOutputValidationError(
+                "coder", "unsupported_proposal_path", "$.files.path",
+                expected_type="workload.py or source/*.py", actual_type="unsupported path",
+            )
+
+    for path, content in files.items():
+        field = "$.files.workload.py" if path == "workload.py" else "$.files.source"
+        try:
+            source = content.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ResearchOutputValidationError(
+                "coder", "invalid_python_encoding", field,
+                expected_type="UTF-8 Python source", actual_type="invalid encoding",
+            ) from None
+        try:
+            tree = ast.parse(source, filename=path)
+        except SyntaxError:
+            raise ResearchOutputValidationError(
+                "coder", "invalid_python_syntax", field,
+                expected_type="valid Python syntax", actual_type="syntax error",
+            ) from None
+        if path != "workload.py":
+            continue
+
+        functions = {
+            node.name: node for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        for name, signature in (("preflight", "preflight(context)"), ("run", "run(context)")):
+            function = functions.get(name)
+            if not isinstance(function, ast.FunctionDef):
+                raise ResearchOutputValidationError(
+                    "coder", "missing_required_entrypoint", "$.files.workload.py",
+                    expected_type="preflight(context) and run(context)", actual_type=f"missing {name}",
+                )
+            positional = function.args.posonlyargs + function.args.args
+            required_positional = len(positional) - len(function.args.defaults)
+            required_keyword_only = any(default is None for default in function.args.kw_defaults)
+            accepts_one_context = bool(positional) or function.args.vararg is not None
+            if not accepts_one_context or required_positional > 1 or required_keyword_only:
+                raise ResearchOutputValidationError(
+                    "coder", "invalid_entrypoint_signature", "$.files.workload.py",
+                    expected_type=signature, actual_type="entrypoint cannot accept one context argument",
+                )
 
 
 def parse_research_output(role: str, text: str) -> dict[str, Any]:

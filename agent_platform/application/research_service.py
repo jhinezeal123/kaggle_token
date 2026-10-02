@@ -10,7 +10,8 @@ from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
 from agent_platform.ports.agent_runtime import AgentRuntime, RuntimeCancelled, RuntimePermissionRequired, RuntimeProgress, RuntimeRequest
-from agent_platform.ports.research_outputs import ResearchOutputValidationError, parse_research_output, research_role_instruction
+from agent_platform.ports.research_outputs import (ResearchOutputValidationError, parse_research_output,
+    research_role_instruction, validate_editable_workload_files)
 
 _ID=re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$")
 _TASKS={"TRAINING","EDA","Processing","Testing","Other"}
@@ -163,7 +164,17 @@ class ResearchService:
             check_error=""
             for attempt in range(repair_limit+1):
                 code_prompt={"plan":plan_obj,"allowed_root":str(source),"attempt":attempt+1,
-                             "repair_feedback":check_error,"files_to_return":"complete bounded proposed file set"}
+                             "repair_feedback":check_error,"files_to_return":"complete bounded proposed file set",
+                             "pinned_context":{"baseline_id":req["baseline_id"],"data_spec":req["data_spec"],
+                                 "evaluation":req["evaluation"],
+                                 "expected_outputs":req["data_spec"].get("expected_outputs",[]),
+                                 "notebook_type":"TRAINING" if req["task_kind"]=="TRAINING" else "ETC",
+                                 "official_score":False},
+                             "editable_workload":{"path":"workload.py",
+                                 "entrypoints":["preflight(context)","run(context)"],
+                                 "helper_python_modules":"source/*.py",
+                                 "run_result":{"measurements":"empty for ETC; only registered values for TRAINING",
+                                     "artifacts":"list of required output files under context['output_dir']"}}}
                 code=self._invoke(req,"coder",json.dumps(code_prompt,sort_keys=True),source,cancelled,deadline)
                 changes=self._files(code)
                 for relative,content in changes.items():
@@ -171,21 +182,35 @@ class ResearchService:
                         raise ValueError("Proposed code appears to contain a credential or private key")
                     target=(source/relative).resolve()
                     if source not in target.parents or target.is_symlink() or not target.parent.resolve().is_relative_to(source):raise ValueError("Agent diff contains an unsafe path")
-                    target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(content)
                 try:
-                    files=list(source.rglob("*.py"));size=sum(candidate.stat().st_size for candidate in files)
-                    if size>2_000_000:raise ValueError("Isolated proposed source exceeds the 2 MB limit")
-                    for candidate in files:
-                        if candidate.is_symlink() or source not in candidate.resolve().parents:
-                            raise ValueError("Isolated code tree contains a symlink or escaped file")
-                        compile(candidate.read_bytes(),str(candidate),"exec")
-                    check_error=""
-                    break
+                    validate_editable_workload_files(changes)
+                    for relative,content in changes.items():
+                        compile(content,relative,"exec")
+                except ResearchOutputValidationError as exc:
+                    check_error=(f"Required workload validation failed ({exc.code}). Return a complete workload.py "
+                                 "with preflight(context) and run(context), plus only optional Python helpers under source/.")
+                    if attempt>=repair_limit:raise
+                    continue
                 except (SyntaxError,UnicodeDecodeError) as exc:
-                    check_error=f"Python syntax check failure in {Path(exc.filename or 'proposed file').name}, line {exc.lineno}: {exc.msg if isinstance(exc,SyntaxError) else 'invalid text encoding'}"
+                    line=exc.lineno if isinstance(exc,SyntaxError) else 0
+                    filename=Path(exc.filename or "workload.py").name if isinstance(exc,SyntaxError) else "workload.py"
+                    check_error=f"Python syntax check failure in {filename}, line {line}: {exc.msg if isinstance(exc,SyntaxError) else 'invalid text encoding'}"
                     if attempt>=repair_limit:raise ValueError("Isolated Python syntax check failed") from exc
+                    continue
+                for relative,content in changes.items():
+                    target=(source/relative).resolve()
+                    target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(content)
+                break
+            files=list(source.rglob("*.py"));size=sum(candidate.stat().st_size for candidate in files)
+            if size>2_000_000:raise ValueError("Isolated proposed source exceeds the 2 MB limit")
+            for candidate in files:
+                if candidate.is_symlink() or source not in candidate.resolve().parents:
+                    raise ValueError("Isolated code tree contains a symlink or escaped file")
             diff_files={candidate.relative_to(source).as_posix():candidate.read_bytes() for candidate in source.rglob("*.py")}
             patch="\n".join(f"FILE {name}\n"+data.decode("utf-8",errors="replace") for name,data in sorted(diff_files.items()))
+            if not patch.strip():
+                raise ResearchOutputValidationError("coder","empty_proposal_diff","$.files",
+                    expected_type="non-empty Python source diff",actual_type="empty diff")
             patch_path=root/"proposed.diff";patch_path.write_text(patch,encoding="utf-8")
             diff_digest=hashlib.sha256(patch.encode("utf-8")).hexdigest()
             self._record(req,"prepare_code","SUCCEEDED","Changes saved in request-isolated source",{"diff_path":str(patch_path.relative_to(self.artifact_root)),"diff_sha256":diff_digest,"files":sorted(changes)})

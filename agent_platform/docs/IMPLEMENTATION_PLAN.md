@@ -439,6 +439,27 @@ Native research output contract follow-up, 2026-10-03 (local verification only):
   the test fixture's real temporary SQLite files. Runtime process coverage used a mocked CLI; no
   installed Codex process, model/provider request, Kaggle job, or training run was started.
 
+Editable workload proposal contract follow-up, 2026-10-03 (local verification only):
+
+- The protected generated-bundle loader opens root `workload.py`, requires callable `preflight` and `run`,
+  then invokes each with one positional context object. Research Coder now returns that module and optional
+  Python helpers under `source/`; static AST parsing requires module-level synchronous entrypoints that can
+  accept the loader's call, checks Python syntax, and never imports or executes proposed code.
+- Coder receives the pinned baseline/data/evaluation, exact expected output paths, `notebook_type` (`ETC`
+  for processing), `official_score: false`, and the generated workload file/entrypoint contract. A missing
+  module, unsupported path, syntax/encoding error, missing or unusable entrypoint, or empty diff fails the
+  request with a bounded Coder diagnostic. Unknown roles and the generic runtime request/result interfaces
+  remain unchanged.
+- `python -m pytest agent_platform/tests/test_research.py -q`: **21 passed, 1 existing Starlette/httpx
+  deprecation warning in 11.11 s**. Temporary-SQLite API/ResearchService checks cover a note-only proposal
+  failing with `required_module_missing` and no diff/report, invalid syntax and entrypoint errors, and a valid
+  three-role ETC proposal with non-empty `workload.py` diff, report, pinned outputs and unchanged run list.
+- `python -m pytest agent_platform/tests -q`: **192 passed, 4 skipped, 1 existing warning in 171.12 s**;
+  this includes the architecture import-boundary check. The skips remain skipped infrastructure coverage.
+  The full suite ran before a final test-only refinement of the expected-output fixture; the focused research
+  suite passed again after that refinement. No provider/model call, Kaggle run, GPU work, or training run was
+  started. The Processing-only M4 acceptance item and overall M4 remain open pending a bounded live request.
+
 ## M5 — team and maintenance
 
 - [ ] Shared Tailscale identity + owner/member/viewer/workspace/account grants, no owner fallback/actor spoof.

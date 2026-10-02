@@ -69,15 +69,35 @@ def test_request_pins_context_and_persists_explicit_g2_wait(platform):
         assert platform.workspace(ws["id"]).workbench.get_request(ws["id"],request["id"])["id"]==request["id"]
 
 
+VALID_ETC_WORKLOAD = b'''from pathlib import Path
+
+def preflight(context):
+    return {"passed": True, "scope": {"rows": 3, "device": "cpu"}}
+
+def run(context):
+    output = Path(context["output_dir"])
+    output.mkdir(parents=True, exist_ok=True)
+    (output / "processed.csv").write_text("value,normalized\\n1,0.333333\\n2,0.666667\\n3,1.000000\\n", encoding="utf-8")
+    (output / "report.json").write_text("{}", encoding="utf-8")
+    return {"measurements": {}, "payload": {"rows": 3},
+            "artifacts": [{"kind": "dataset", "path": "processed.csv"},
+                          {"kind": "report", "path": "report.json"}]}
+'''
+
+
 class FixtureRuntime:
+    def __init__(self):
+        self.prompts={}
+
     def run(self, request, progress, cancelled):
+        self.prompts[request.role]=request.prompt
         assert not cancelled()
         if request.role=="planner":assert "objective, scope, and change_summary" in request.prompt
         if request.role=="coder":assert "required files object" in request.prompt
         if request.role=="analyst":assert "metrics (an empty object)" in request.prompt
         progress(RuntimeProgress(request.role,"fixture stage completed"))
         if request.role=="planner":return RuntimeResult(json.dumps({"objective":"inspect processing output","scope":"one request","change_summary":"prepare a bounded processing proposal"}),session_id="fixture-plan")
-        if request.role=="coder":return RuntimeResult("prepared",files={"process.py":b"def process(rows):\n    return rows\n"},session_id="fixture-code")
+        if request.role=="coder":return RuntimeResult("prepared",files={"workload.py":VALID_ETC_WORKLOAD},session_id="fixture-code")
         return RuntimeResult(json.dumps({"summary":"Code parses; no measured execution is available.","metrics":{},"recommendations":[]}),session_id="fixture-analysis")
 
 
@@ -85,16 +105,17 @@ def test_processing_request_runs_fixture_pipeline_in_isolated_diff_without_score
     from agent_platform.application.research_service import ResearchService
     ws=platform.workspaces.create(name="Processing research",slug="processing-research",actor_id="local-user")
     runtime=platform.workspace(ws.id)
-    service=ResearchService(ws.id,runtime.workbench,tmp_path/"research",FixtureRuntime(),authorized_profile="fixture-acp")
+    fixture=FixtureRuntime()
+    service=ResearchService(ws.id,runtime.workbench,tmp_path/"research",fixture,authorized_profile="fixture-acp")
     runs_before=[(item.id,item.status.value) for item in runtime.runs.list(workspace_id=ws.id)]
     req=service.submit("local-user","Inspect a data transform","Processing","fixture-acp",runtime_kind="cli",
         budget={"max_minutes":2,"max_repair_attempts":0},autonomy="propose_only",
-        baseline_id="base-v1",data_spec={"dataset_id":"fixture","version":"v1","sha256":"01"*32,"tokenizer":"sentencepiece","expected_outputs":["processed.csv"]},idempotency_key="request-key-1")
+        baseline_id="base-v1",data_spec={"dataset_id":"fixture","version":"v1","sha256":"01"*32,"tokenizer":"sentencepiece","expected_outputs":["output/processed.csv","output/report.json"]},idempotency_key="request-key-1")
     assert req["status"]=="PENDING" and req["required_action"]=="" and req["missing_items"]==[]
     assert req["metrics_allowed"] is False and req["evaluation"] is None
     replay=service.submit("local-user","Inspect a data transform","Processing","fixture-acp",runtime_kind="cli",
         budget={"max_minutes":2,"max_repair_attempts":0},autonomy="propose_only",baseline_id="base-v1",
-        data_spec={"dataset_id":"fixture","version":"v1","sha256":"01"*32,"tokenizer":"sentencepiece","expected_outputs":["processed.csv"]},idempotency_key="request-key-1")
+        data_spec={"dataset_id":"fixture","version":"v1","sha256":"01"*32,"tokenizer":"sentencepiece","expected_outputs":["output/processed.csv","output/report.json"]},idempotency_key="request-key-1")
     assert replay["id"]==req["id"] and replay["_idempotent_replay"] is True
     done=service.run_fixture_or_authorized(req["id"])
     assert done["status"]=="SUCCEEDED"
@@ -103,12 +124,103 @@ def test_processing_request_runs_fixture_pipeline_in_isolated_diff_without_score
     assert [item["role"] for item in done["agent_sessions"]]==["planner","coder","analyst"]
     assert done["report"].get("metrics",{})=={}
     diff=tmp_path/"research"/req["id"]/"proposed.diff"
-    assert diff.is_file() and "process.py" in diff.read_text()
-    assert (tmp_path/"research"/req["id"]/"source"/"process.py").is_file()
+    assert diff.is_file() and diff.stat().st_size>0 and "FILE workload.py" in diff.read_text()
+    assert (tmp_path/"research"/req["id"]/"source"/"workload.py").is_file()
+    coder_prompt=fixture.prompts["coder"]
+    assert '"expected_outputs": ["output/processed.csv", "output/report.json"]' in coder_prompt
+    assert '"notebook_type": "ETC"' in coder_prompt and '"official_score": false' in coder_prompt
+    assert '"entrypoints": ["preflight(context)", "run(context)"]' in coder_prompt
     assert {item["stage"] for item in done["stages"]}>={"plan","prepare_code","check_code","analysis"}
     persisted=platform.workspace(ws.id).workbench.get_request(ws.id,req["id"])
     assert persisted["status"]=="SUCCEEDED" and persisted["report"]==done["report"]
+    assert persisted["baseline_id"]=="base-v1" and persisted["data_spec"]["sha256"]=="01"*32
+    assert persisted["data_spec"]["expected_outputs"]==["output/processed.csv","output/report.json"]
     assert [(item.id,item.status.value) for item in platform.workspace(ws.id).runs.list(workspace_id=ws.id)]==runs_before
+
+
+def test_non_python_only_coder_output_fails_in_temporary_sqlite_without_successful_diff(platform,tmp_path):
+    from agent_platform.application.research_service import ResearchService
+
+    ws=platform.workspaces.create(name="Empty proposal",slug="empty-proposal",actor_id="local-user")
+    runtime=platform.workspace(ws.id)
+    runs_before=[(item.id,item.status.value) for item in runtime.runs.list(workspace_id=ws.id)]
+
+    class NoteOnlyRuntime:
+        def run(self,request,progress,cancelled):
+            progress(RuntimeProgress(request.role,"fixture stage"))
+            if request.role=="planner":
+                return RuntimeResult('{"objective":"process data","scope":"three rows","change_summary":"write the transform"}')
+            if request.role=="coder":return RuntimeResult("note only",files={"note.txt":b"Add a cumulative output."})
+            raise AssertionError("Analyst must not run after the required module is rejected")
+
+    service=ResearchService(ws.id,runtime.workbench,tmp_path/"empty-proposal",NoteOnlyRuntime(),authorized_profile="note-only")
+    request=service.submit("local-user","Add a cumulative output","Processing","note-only",runtime_kind="cli",
+        budget={"max_minutes":1,"max_repair_attempts":0},autonomy="propose_only",baseline_id="base-v1",
+        data_spec={"dataset_id":"fixture","sha256":"32"*32,"expected_outputs":["output/processed.csv","output/report.json"]})
+    failed=service.run_fixture_or_authorized(request["id"])
+    assert failed["status"]=="FAILED" and failed["output_diagnostic"]=={
+        "role":"coder","code":"required_module_missing","field":"$.files",
+        "expected_type":"root workload.py module","actual_type":"missing"}
+    assert failed["report"] is None and failed["stages"][-1]["state"]=="FAILED"
+    assert not (tmp_path/"empty-proposal"/request["id"]/"proposed.diff").exists()
+    assert [(item.id,item.status.value) for item in runtime.runs.list(workspace_id=ws.id)]==runs_before
+    with TestClient(create_app(platform=platform),base_url="http://127.0.0.1",client=("127.0.0.1",50134)) as client:
+        api_result=client.get(f"/v1/workspaces/{ws.id}/requests/{request['id']}")
+        assert api_result.status_code==200 and api_result.json()["output_diagnostic"]["code"]=="required_module_missing"
+
+
+def test_editable_workload_static_check_rejects_invalid_sources_in_temporary_sqlite(platform,tmp_path):
+    from agent_platform.application.research_service import ResearchService
+
+    cases=[
+        ({"workload.py":b"broken !!!\n"},"invalid_python_syntax"),
+        ({"workload.py":b"def preflight(context):\n    return {'passed': True}\n"},"missing_required_entrypoint"),
+        ({"workload.py":b"def preflight():\n    return {'passed': True}\ndef run(context):\n    return {'measurements': {}, 'artifacts': []}\n"},"invalid_entrypoint_signature"),
+        ({"workload.py":VALID_ETC_WORKLOAD,"notes.txt":b"not source"},"unsupported_proposal_path"),
+    ]
+    ws=platform.workspaces.create(name="Invalid module source",slug="invalid-module-source",actor_id="local-user")
+    runtime=platform.workspace(ws.id)
+    runs_before=[(item.id,item.status.value) for item in runtime.runs.list(workspace_id=ws.id)]
+    for index,(files,code) in enumerate(cases):
+        class InvalidWorkloadRuntime:
+            def run(self,request,progress,cancelled):
+                progress(RuntimeProgress(request.role,"fixture stage"))
+                if request.role=="planner":
+                    return RuntimeResult('{"objective":"validate module","scope":"one request","change_summary":"bounded code"}')
+                if request.role=="coder":return RuntimeResult("module draft",files=files)
+                raise AssertionError("Analyst must not run after invalid module source")
+
+        artifact_root=tmp_path/"invalid-modules"/str(index)
+        service=ResearchService(ws.id,runtime.workbench,artifact_root,InvalidWorkloadRuntime(),authorized_profile="invalid-module")
+        request=service.submit("local-user","Validate a workload module","Processing","invalid-module",runtime_kind="cli",
+            budget={"max_minutes":1,"max_repair_attempts":0},autonomy="propose_only",baseline_id="base-v1",
+            data_spec={"dataset_id":"fixture","sha256":f"{48+index:02x}"*32,"expected_outputs":["output/report.json"]})
+        failed=service.run_fixture_or_authorized(request["id"])
+        assert failed["status"]=="FAILED" and failed["output_diagnostic"]["role"]=="coder"
+        assert failed["output_diagnostic"]["code"]==code
+        assert failed["report"] is None
+        assert not (artifact_root/request["id"]/"proposed.diff").exists()
+    assert [(item.id,item.status.value) for item in runtime.runs.list(workspace_id=ws.id)]==runs_before
+
+
+def test_native_coder_contract_matches_generated_workload_loader():
+    import re
+    from agent_platform.ports.research_outputs import (research_output_schema, structured_role_instruction,
+        validate_editable_workload_files)
+
+    coder=research_output_schema("coder")
+    files=coder["properties"]["files"]
+    item=files["items"]
+    assert coder["required"]==["files"] and files["minItems"]==1 and files["maxItems"]==100
+    assert item["required"]==["path","content"] and item["additionalProperties"] is False
+    pattern=item["properties"]["path"]["pattern"]
+    assert re.fullmatch(pattern,"workload.py") and re.fullmatch(pattern,"source/helpers/clean.py")
+    assert not re.fullmatch(pattern,"notes.txt")
+    prompt=structured_role_instruction("coder")
+    assert "workload.py" in prompt and "preflight(context)" in prompt and "run(context)" in prompt
+    assert "source/" in prompt and "notebook" in prompt and "non-Python" in prompt
+    # The protected loader passes exactly one positional context object; harmless parameter names/defaults remain valid.
+    validate_editable_workload_files({"workload.py":b"def preflight(ctx): return {'passed': True}\ndef run(ctx, mode='safe'): return {'measurements': {}, 'artifacts': []}\n"})
 
 
 def test_invalid_role_output_persists_safe_diagnostics_in_temporary_sqlite(platform,tmp_path):
@@ -317,7 +429,7 @@ def test_codex_coder_uses_strict_array_wire_and_normalizes_files_map(tmp_path,mo
     import io
     from agent_platform.infrastructure import agent_runtime
     from agent_platform.ports.research_outputs import research_role_instruction
-    wire={"files":[{"path":"src/job.py","content":"def run():\n    return 1\n"}]}
+    wire={"files":[{"path":"workload.py","content":"def preflight(context): return {'passed': True}\ndef run(context): return {'measurements': {}, 'artifacts': []}\n"}]}
     event_stream="\n".join(json.dumps(event) for event in [
         {"type":"item.completed","item":{"type":"agent_message","text":json.dumps(wire)}},
         {"type":"turn.completed"}]).encode()
@@ -337,12 +449,15 @@ def test_codex_coder_uses_strict_array_wire_and_normalizes_files_map(tmp_path,mo
     file_schema=observed["schema"]["properties"]["files"]
     item_schema=file_schema["items"]
     assert file_schema["type"]=="array"
-    assert item_schema["properties"]=={"path":{"type":"string"},"content":{"type":"string"}}
+    assert item_schema["properties"]["path"]["type"]=="string"
+    assert item_schema["properties"]["path"]["pattern"]==r"^(?:workload\.py|source/.+\.py)$"
+    assert item_schema["properties"]["content"]=={"type":"string"}
     assert item_schema["required"]==["path","content"] and item_schema["additionalProperties"] is False
-    assert result.text=="" and result.files=={"src/job.py":b"def run():\n    return 1\n"}
+    assert result.text=="" and result.files=={"workload.py":b"def preflight(context): return {'passed': True}\ndef run(context): return {'measurements': {}, 'artifacts': []}\n"}
     native_prompt=observed["args"][-1]
     assert "required files array" in native_prompt
     assert "path (a non-empty relative path string)" in native_prompt and "content (the complete UTF-8 file content string)" in native_prompt
+    assert "workload.py" in native_prompt and "preflight(context)" in native_prompt and "run(context)" in native_prompt
     assert "required files object" not in native_prompt and "base64" in native_prompt
 
 
@@ -384,7 +499,7 @@ def test_interrupted_agent_is_waiting_user_after_recovery_without_replay(platfor
 def test_pending_agent_request_is_quarantined_on_restart_and_claimed_once(platform,tmp_path):
     from agent_platform.application.research_service import ResearchService
     class CountingRuntime(FixtureRuntime):
-        def __init__(self):self.calls=0
+        def __init__(self):super().__init__();self.calls=0
         def run(self,*args):self.calls+=1;return super().run(*args)
     ws=platform.workspaces.create(name="Pending research",slug="research-pending-recovery",actor_id="local-user")
     wb=platform.workspace(ws.id).workbench;runtime=CountingRuntime()
@@ -527,7 +642,7 @@ def test_bounded_syntax_repair_obeys_owner_repair_cap(platform,tmp_path):
             if request.role=="planner":return RuntimeResult('{"objective":"repair syntax","scope":"one file","change_summary":"bounded syntax repair"}')
             if request.role=="coder":
                 self.codes+=1
-                return RuntimeResult("draft",files={"job.py":b"broken !!!\n" if self.codes==1 else b"def run():\n    return []\n"})
+                return RuntimeResult("draft",files={"workload.py":b"broken !!!\n" if self.codes==1 else VALID_ETC_WORKLOAD})
             return RuntimeResult('{"summary":"Syntax repair passed; no run evidence.","recommendations":[],"metrics":{}}')
     ws=platform.workspaces.create(name="Repair research",slug="research-repair",actor_id="local-user")
     runtime=OneRepair();workbench=platform.workspace(ws.id).workbench
