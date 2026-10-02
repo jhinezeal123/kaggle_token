@@ -19,6 +19,7 @@ from agent_platform.application.run_service import RunService
 from agent_platform.application.run_execution_service import RunExecutionService
 from agent_platform.application.workspace_service import WorkspaceService
 from agent_platform.application.research_service import ResearchService
+from agent_platform.application.markdown_report import MarkdownReportExporter
 from agent_platform.infrastructure.agent_runtime import CodexCliRuntime
 from agent_platform.domain.events import DomainEvent
 from agent_platform.domain.enums import RunStatus
@@ -31,6 +32,7 @@ from agent_platform.infrastructure.local_notebook_env import LocalNotebookEnv
 from agent_platform.infrastructure.notebook_env_router import NotebookEnvRouter
 from agent_platform.infrastructure.persistence.bundle_store import LocalBundleStore
 from agent_platform.infrastructure.persistence.backup import LocalBackup
+from agent_platform.infrastructure.persistence.markdown_export import LocalMarkdownExporter
 from agent_platform.infrastructure.persistence.catalog import Catalog
 from agent_platform.infrastructure.persistence.coordinator_lock import CoordinatorLock
 from agent_platform.infrastructure.persistence.queue import JobQueue
@@ -46,6 +48,11 @@ logger = logging.getLogger(__name__)
 def build_backup_adapter() -> LocalBackup:
     """Compose the offline maintenance adapter without constructing a Platform."""
     return LocalBackup()
+
+
+def build_report_exporter() -> MarkdownReportExporter:
+    """Compose the read-only report export adapter without constructing a Platform."""
+    return MarkdownReportExporter(LocalMarkdownExporter())
 
 
 def _npm_codex_executable(which, *, windows, machine):

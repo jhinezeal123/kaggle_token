@@ -429,7 +429,7 @@ adapter, authorized job, measured/processing report lifecycle and independent va
 - [ ] Health view for scheduler/job/account failures and freshness, redacted logs.
 - [x] Backup actual DB + artifact manifest with workspace writes/jobs quiesced.
 - [x] Integrity/hash checks, restore into clean directory, real restart acceptance.
-- [ ] Markdown export works locally; optional GitHub push preserves evidence on outage/no grant.
+- [x] Local Markdown export works; optional GitHub push remains unimplemented and requires separate authorization.
 - [ ] Backend W&B history/summary/artifacts reader with cursor overlap/sparse metric/stale-cache tests.
 - [ ] Notion competition data source, same IDs/notes/comments/metadata and collapsed delta log batches.
 - [ ] Durable sync versions/cursors, author mapping/conflicts, offline/restart and ambiguous write recovery.
@@ -461,6 +461,15 @@ Local backup/restore checkpoint, 2026-10-02 (offline temporary files only):
   missing-data-dir smoke returned the documented JSON error and a nonzero exit without creating a
   destination. The frontend and provider lifecycle were unchanged, so no UI build or legacy provider
   regression run was needed.
+
+Local Markdown report export checkpoint, 2026-10-02 (temporary SQLite fixtures only):
+
+- `python -m agent_platform.apps.export_report --data-dir <coordinator> --workspace-id <ws-id> --destination <new-directory>` exports one workspace; `--include-logs` is opt-in. The application service, SQLite/filesystem adapter, and pure Markdown renderer are composed in bootstrap without constructing `Platform` or starting workers.
+- The catalog and workspace are read in separate query-only SQLite transactions, so the report states its export time and does not claim a cross-database atomic snapshot. The destination must be new, outside the coordinator data directory, and under an existing parent.
+- The output contains safe history/pin projections and `report.md` only. It emits local file links only after path containment, regular-file, and hash checks; missing, unsafe, changing, or mismatched evidence is marked unverified. Evidence is not copied and links are coordinator-local. Logs are omitted by default, and sensitive text is redacted.
+- Temporary-file coverage exercises workspace isolation, an acquired coordinator lock, preserved nonterminal run states, Training metrics and ETC observations, request stages/diff, artifact hashes, missing/traversal/hash-mismatch references, notes/comments/log escaping and redaction, auth-table source rows unchanged, and CLI help/success/error behavior. No runtime/provider/account call or external publication was used.
+- `python -m pytest agent_platform/tests/test_markdown_export.py -q`: **3 passed in 1.34 seconds**. `python -m agent_platform.apps.export_report --help` passed. `git diff --check` passed.
+- Final `python -m pytest agent_platform/tests -q`: **172 passed, 3 skipped, 1 warning in 141.34 seconds**. Existing skips are two Windows symlink-creation cases and one POSIX-only process-group test. The warning is the existing Starlette `TestClient`/httpx deprecation. Frontend and provider lifecycle were unchanged; no frontend build or legacy provider regression was needed.
 
 **G3 manual:** owner/team install/login Tailscale, enable Serve/HTTPS, choose member logins and verify
 free-plan eligibility. Gate blocks remote validation, not local runner work.
