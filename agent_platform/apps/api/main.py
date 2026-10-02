@@ -170,13 +170,18 @@ def create_app(*, platform=None, settings=None, github_identity=None):
 
     @app.get("/v1/workspaces")
     def list_workspaces(request: Request, who: Actor = Depends(actor)):
-        return jsonable_encoder(request.app.state.platform.catalog.visible_workspaces(who.id))
+        current = request.app.state.platform
+        return [
+            {**jsonable_encoder(workspace), "role": role}
+            for workspace, role in current.catalog.visible_workspaces_with_roles(who.id)
+        ]
 
     @app.post("/v1/workspaces", status_code=201)
     def create_workspace(body: WorkspaceCreate, request: Request, who: Actor = Depends(actor)):
-        return jsonable_encoder(request.app.state.platform.workspaces.create(
+        created = jsonable_encoder(request.app.state.platform.workspaces.create(
             name=body.name, slug=body.slug, description=body.description, actor_id=who.id,
         ))
+        return {**created, "role": "owner"}
 
     @app.post("/v1/workspaces/{workspace_id}/provision")
     def recover_provision(workspace_id: str, request: Request, who: Actor = Depends(actor)):
@@ -424,6 +429,15 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     def tracking_snapshot(workspace_id: str, run_id: str, request: Request, who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who)
         return jsonable_encoder(rt.tracking.snapshot(run_id))
+
+    @app.get("/v1/workspaces/{workspace_id}/runs/{run_id}/tracking/history")
+    def tracking_history_page(workspace_id: str, run_id: str, request: Request,
+                              metric_key: str = Query(..., min_length=1, max_length=256),
+                              before_step: int | None = Query(None, ge=0),
+                              limit: int = Query(200, ge=1, le=500),
+                              who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who)
+        return jsonable_encoder(rt.tracking.history_page(run_id, metric_key, before_step, limit))
 
     @app.post("/v1/workspaces/{workspace_id}/runs/{run_id}/tracking/binding", status_code=201)
     def bind_tracking_run(workspace_id: str, run_id: str, body: TrackingBindCreate,

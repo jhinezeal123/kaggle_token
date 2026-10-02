@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from importlib import metadata
 import os
 from pathlib import Path
 import shutil
@@ -18,10 +19,10 @@ from agent_platform.execution.supervisor import (
     _resume_primary_thread,
     _terminate_job_handle,
 )
-from agent_platform.ports.tracking import TrackingBatch
+from agent_platform.infrastructure.wandb_sdk_contract import SDK_VERSION
+from agent_platform.ports.tracking import TrackingBatch, TrackingReadiness
 
 
-SDK_VERSION = "0.30.0"
 HARD_DEADLINE_SECONDS = 25
 MAX_REQUEST_BYTES = 16_384
 MAX_RESPONSE_BYTES = 1_500_000
@@ -32,13 +33,39 @@ class WandbSdkProcessReader:
     """The optional SDK is never imported into the coordinator process."""
 
     def __init__(self, *, enabled: bool = False, api_key_provider=None,
-                 timeout_seconds: int = HARD_DEADLINE_SECONDS, process_factory=subprocess.Popen):
+                 timeout_seconds: int = HARD_DEADLINE_SECONDS, process_factory=subprocess.Popen,
+                 package_version_provider=None):
         self.enabled = bool(enabled)
         self._api_key_provider = api_key_provider or (lambda: os.environ.get("AGENT_WANDB_API_KEY", ""))
+        self._package_version_provider = package_version_provider or metadata.version
         self.timeout_seconds = min(float(timeout_seconds), HARD_DEADLINE_SECONDS)
         if self.timeout_seconds <= 0:
             raise ValueError("W&B child deadline must be positive")
         self._process_factory = process_factory
+        self._readiness = self._probe_readiness()
+
+    def readiness(self) -> TrackingReadiness:
+        """Return the startup capability snapshot without importing or starting the SDK."""
+        return self._readiness
+
+    def _probe_readiness(self) -> TrackingReadiness:
+        if not self.enabled:
+            return TrackingReadiness("DISABLED")
+        try:
+            api_key = self._api_key_provider()
+        except Exception:
+            api_key = ""
+        if not isinstance(api_key, str) or not api_key:
+            return TrackingReadiness("CREDENTIALS_MISSING")
+        try:
+            installed = self._package_version_provider("wandb")
+        except metadata.PackageNotFoundError:
+            return TrackingReadiness("SDK_MISSING")
+        except Exception:
+            return TrackingReadiness("SDK_MISSING")
+        if installed != SDK_VERSION:
+            return TrackingReadiness("SDK_VERSION_MISMATCH")
+        return TrackingReadiness("READY")
 
     def read(self, binding, cursor):
         if not self.enabled:

@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 
 class ExperimentTracker(Protocol):
@@ -29,6 +29,22 @@ class TrackingCursor:
 
 
 @dataclass(frozen=True)
+class TrackingReadiness:
+    """Locally probed, non-secret W&B reader capability snapshot."""
+
+    status: Literal[
+        "DISABLED", "CREDENTIALS_MISSING", "SDK_MISSING", "SDK_VERSION_MISMATCH", "READY"
+    ]
+
+
+@dataclass(frozen=True)
+class TrackingHistoryPage:
+    points: tuple[tuple[int, float], ...]
+    has_more: bool
+    next_before_step: int | None
+
+
+@dataclass(frozen=True)
 class TrackingBatch:
     summary: tuple[tuple[str, float], ...]
     history: tuple[tuple[str, int, float], ...]
@@ -42,6 +58,8 @@ class TrackingBatch:
 class TrackingCache(Protocol):
     def bind(self, local_run_id: str, entity: str, project: str, remote_run_id: str, actor_id: str) -> dict[str, Any]: ...
     def snapshot(self, local_run_id: str) -> dict[str, Any]: ...
+    def history_page(self, local_run_id: str, metric_key: str, before_step: int | None,
+                     limit: int) -> TrackingHistoryPage: ...
     def request_refresh(self, local_run_id: str) -> dict[str, Any]: ...
     def begin_refresh(self, local_run_id: str, job_id: str, lease_token: str) -> bool: ...
     def refresh_context(self, local_run_id: str) -> tuple[TrackingBinding, TrackingCursor]: ...
@@ -51,4 +69,5 @@ class TrackingCache(Protocol):
 
 
 class TrackingReader(Protocol):
+    def readiness(self) -> TrackingReadiness: ...
     def read(self, binding: TrackingBinding, cursor: TrackingCursor) -> TrackingBatch: ...

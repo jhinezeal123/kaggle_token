@@ -7,12 +7,13 @@ from datetime import datetime, timezone
 
 from agent_platform.domain.entities import utcnow
 from agent_platform.ports.errors import ConflictError, NotFoundError
-from agent_platform.ports.tracking import TrackingBinding, TrackingCursor
+from agent_platform.ports.tracking import TrackingBinding, TrackingCursor, TrackingHistoryPage
 
 
 SUMMARY_PREVIEW_LIMIT = 1000
 HISTORY_PREVIEW_LIMIT = 500
 ARTIFACT_PREVIEW_LIMIT = 100
+HISTORY_METRIC_KEY_PREVIEW_LIMIT = 100
 
 
 def _stamp(value=None):
@@ -65,7 +66,8 @@ class SQLiteTrackingCache:
             if row is None:
                 return {"local_run_id": local_run_id, "status": "UNBOUND", "binding": None,
                         "history": [], "summary": [], "artifacts": [], "error_category": None,
-                        "summary_truncated": False, "history_truncated": False, "artifacts_truncated": False}
+                        "summary_truncated": False, "history_truncated": False, "artifacts_truncated": False,
+                        "history_metric_keys": [], "history_metric_keys_truncated": False}
             metrics = connection.execute(
                 """SELECT metric_key,value FROM tracking_metrics
                    WHERE local_run_id=? AND source='summary' AND step=-1
@@ -83,10 +85,17 @@ class SQLiteTrackingCache:
                    FROM tracking_artifacts WHERE local_run_id=? ORDER BY created_at DESC LIMIT ?""",
                 (local_run_id, ARTIFACT_PREVIEW_LIMIT + 1),
             ).fetchall()
+            metric_keys = connection.execute(
+                """SELECT DISTINCT metric_key FROM tracking_metrics
+                   WHERE local_run_id=? AND source='history'
+                   ORDER BY metric_key LIMIT ?""",
+                (local_run_id, HISTORY_METRIC_KEY_PREVIEW_LIMIT + 1),
+            ).fetchall()
         binding = self._binding_dict(row)
         summary_truncated = len(metrics) > SUMMARY_PREVIEW_LIMIT
         history_truncated = len(history_rows) > HISTORY_PREVIEW_LIMIT
         artifacts_truncated = len(artifacts) > ARTIFACT_PREVIEW_LIMIT
+        history_metric_keys_truncated = len(metric_keys) > HISTORY_METRIC_KEY_PREVIEW_LIMIT
         summary = [{"key": item["metric_key"], "value": item["value"]}
                    for item in metrics[:SUMMARY_PREVIEW_LIMIT]]
         # The query takes the newest bounded window; reverse it for ascending chart order.
@@ -102,7 +111,39 @@ class SQLiteTrackingCache:
             "error_category": row["error_category"], "summary": summary, "history": history,
             "artifacts_truncated": artifacts_truncated,
             "artifacts": [dict(item) for item in reversed(artifacts[:ARTIFACT_PREVIEW_LIMIT])],
+            "history_metric_keys": [item["metric_key"] for item in metric_keys[:HISTORY_METRIC_KEY_PREVIEW_LIMIT]],
+            "history_metric_keys_truncated": history_metric_keys_truncated,
         }
+
+    def history_page(self, local_run_id, metric_key, before_step, limit):
+        with self.session.connection() as connection:
+            run = connection.execute("SELECT id FROM runs WHERE id=?", (local_run_id,)).fetchone()
+            if run is None:
+                raise NotFoundError("Local run was not found in this workspace")
+            binding = connection.execute(
+                "SELECT 1 FROM tracking_bindings WHERE local_run_id=?", (local_run_id,)
+            ).fetchone()
+            if binding is None:
+                raise ConflictError("Bind this local run to an exact W&B run before reading cached history")
+            if before_step is None:
+                rows = connection.execute(
+                    """SELECT step,value FROM tracking_metrics
+                       WHERE local_run_id=? AND source='history' AND metric_key=?
+                       ORDER BY step DESC LIMIT ?""",
+                    (local_run_id, metric_key, limit + 1),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """SELECT step,value FROM tracking_metrics
+                       WHERE local_run_id=? AND source='history' AND metric_key=? AND step<?
+                       ORDER BY step DESC LIMIT ?""",
+                    (local_run_id, metric_key, before_step, limit + 1),
+                ).fetchall()
+        has_more = len(rows) > limit
+        page_rows = rows[:limit]
+        next_before_step = page_rows[-1]["step"] if has_more else None
+        points = tuple((row["step"], row["value"]) for row in reversed(page_rows))
+        return TrackingHistoryPage(points, has_more, next_before_step)
 
     def request_refresh(self, local_run_id):
         now = _stamp()

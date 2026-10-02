@@ -4,7 +4,7 @@ export function setCSRF(token: string | null) { csrf = token; }
 export function workspacePath(id: string) { return `/v1/workspaces/${encodeURIComponent(id)}`; }
 
 export type Workspace = {
-  id: string; name: string; slug: string; description: string;
+  id: string; name: string; slug: string; description: string; role:"owner"|"member"|"viewer";
 };
 
 export type Experiment = {
@@ -22,6 +22,26 @@ export type Run = {
   created_at: string; started_at?: string | null; finished_at?: string | null;
   spec_snapshot?: Record<string, unknown>;
 };
+
+export type TrackingSnapshot = {
+  local_run_id:string;
+  status:"UNBOUND"|"IDLE"|"QUEUED"|"RUNNING"|"READY"|"ERROR";
+  reader_readiness:"DISABLED"|"CREDENTIALS_MISSING"|"SDK_MISSING"|"SDK_VERSION_MISMATCH"|"READY";
+  binding:null|{local_run_id:string;entity:string;project:string;remote_run_id:string;bound_by:string;created_at:string};
+  history_traversed_end?:number;history_complete?:boolean;history_truncated?:boolean;
+  history_metric_keys?:string[];history_metric_keys_truncated?:boolean;
+  summary_truncated?:boolean;artifacts_truncated?:boolean;artifact_has_more?:boolean;
+  last_attempt_at?:string|null;last_success_at?:string|null;error_category?:string|null;
+  summary:Array<{key:string;value:number}>;
+  history:Array<{key:string;step:number;value:number}>;
+  artifacts:Array<{remote_artifact_id:string;artifact_type:string|null;name:string|null;version:string|null;
+    state:string|null;size_bytes:number|null;digest:string|null;created_at:string|null}>;
+};
+
+export type TrackingHistoryPage = {
+  metric_key:string;items:Array<{step:number;value:number}>;has_more:boolean;next_before_step:number|null;
+};
+export type TrackingRefreshJob = {job_id:string;status:"pending"|"running";reused:boolean};
 
 export type KaggleAccount = {
   account_ref:string; provider:"kaggle"; alias:string; username:string|null; credential_present:boolean;

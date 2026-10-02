@@ -8,8 +8,9 @@ import os
 import re
 import sys
 
+from agent_platform.infrastructure.wandb_sdk_contract import SDK_VERSION
 
-SDK_VERSION = "0.30.0"
+
 PAGE_SIZE_STEPS = 250
 HISTORY_PAGE_BUDGET = 3
 HISTORY_ROW_BUDGET = 1500

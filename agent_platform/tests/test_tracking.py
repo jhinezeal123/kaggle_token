@@ -294,6 +294,7 @@ def test_tracking_api_requires_owner_to_bind_or_refresh_but_members_read_cache(p
     from agent_platform.apps.api.main import create_app
 
     workspace, runtime, run = _workspace_run(platform)
+    other_workspace, _, other_run = _workspace_run(platform)
     platform.catalog.ensure_user("github:77", "viewer")
     platform.catalog.grant(workspace.id, "local-user", "github:77", "viewer")
     platform.settings = replace(platform.settings, auth_mode="github", github_client_id="fixture",
@@ -304,6 +305,7 @@ def test_tracking_api_requires_owner_to_bind_or_refresh_but_members_read_cache(p
         owner.cookies.set(SESSION_COOKIE, platform.catalog.create_session("local-user"), domain="team.example", path="/")
         who = owner.get("/v1/me").json()
         csrf = {"X-AI-Lab-CSRF": who["csrf_token"]}
+        assert owner.get("/v1/workspaces").json()[0]["role"] == "owner"
         assert owner.post(route + "/binding", json={
             "entity": "team", "project": "project", "remote_run_id": "remote123",
         }).status_code == 403
@@ -329,6 +331,14 @@ def test_tracking_api_requires_owner_to_bind_or_refresh_but_members_read_cache(p
     ]
     with runtime.session.transaction(), runtime.session.connection() as connection:
         connection.executemany(
+            "INSERT INTO tracking_metrics(local_run_id,source,metric_key,step,value) VALUES(?,?,?,?,?)",
+            [(run.id, "history", "sparse", step, float(step)) for step in (0, 3, 9, 1000)],
+        )
+        connection.executemany(
+            "INSERT INTO tracking_metrics(local_run_id,source,metric_key,step,value) VALUES(?,?,?,?,?)",
+            [(run.id, "history", f"aaa-hist-{index:03d}", 0, float(index)) for index in range(102)],
+        )
+        connection.executemany(
             "INSERT INTO tracking_metrics(local_run_id,source,metric_key,step,value) VALUES(?,?,?,?,?)", summary + history
         )
         connection.executemany(
@@ -342,12 +352,16 @@ def test_tracking_api_requires_owner_to_bind_or_refresh_but_members_read_cache(p
 
     with TestClient(create_app(platform=platform), base_url="https://team.example") as member:
         member.cookies.set(SESSION_COOKIE, platform.catalog.create_session("github:77"), domain="team.example", path="/")
+        memberships = {item["id"]: item["role"] for item in member.get("/v1/workspaces").json()}
+        assert memberships == {workspace.id: "viewer"}
         response = member.get(route)
         assert response.status_code == 200
         projected = response.json()
         assert projected["status"] == "READY" and projected["history_complete"] is True
+        assert projected["reader_readiness"] == "DISABLED"
         assert projected["history_truncated"] is True and len(projected["history"]) == 500
-        assert (projected["history"][0]["step"], projected["history"][-1]["step"]) == (5, 504)
+        assert (projected["history"][0]["step"], projected["history"][-1]["step"]) == (7, 1000)
+        assert len(projected["history_metric_keys"]) == 100 and projected["history_metric_keys_truncated"] is True
         assert projected["summary_truncated"] is True and len(projected["summary"]) == 1000
         assert projected["artifacts_truncated"] is True and len(projected["artifacts"]) == 100
         assert (projected["artifacts"][0]["remote_artifact_id"],
@@ -355,6 +369,34 @@ def test_tracking_api_requires_owner_to_bind_or_refresh_but_members_read_cache(p
         # `artifact_has_more` is the upstream cursor state, separate from this bounded list window.
         assert projected["artifact_has_more"] is True
         assert never_read.calls == 0
+        history_route = route + "/history"
+        latest = member.get(history_route, params={"metric_key": "sparse", "limit": 2})
+        assert latest.status_code == 200
+        latest_page = latest.json()
+        assert [(row["step"], row["value"]) for row in latest_page["items"]] == [(9, 9.0), (1000, 1000.0)]
+        assert latest_page["has_more"] is True and latest_page["next_before_step"] == 9
+        older = member.get(history_route, params={
+            "metric_key": "sparse", "before_step": latest_page["next_before_step"], "limit": 2,
+        })
+        older_page = older.json()
+        assert [(row["step"], row["value"]) for row in older_page["items"]] == [(0, 0.0), (3, 3.0)]
+        assert older_page["has_more"] is False and older_page["next_before_step"] is None
+        assert sorted(row["step"] for row in latest_page["items"] + older_page["items"]) == [0, 3, 9, 1000]
+        assert member.get(history_route, params={"metric_key": "api_key"}).status_code == 400
+        assert member.get(history_route, params={"metric_key": "sparse", "limit": 501}).status_code == 422
+        assert member.get(history_route, params={
+            "metric_key": "sparse", "before_step": 9223372036854775808,
+        }).status_code == 400
+        other_history = f"/v1/workspaces/{other_workspace.id}/runs/{other_run.id}/tracking/history"
+        assert member.get(other_history, params={"metric_key": "loss"}).status_code == 404
+        with runtime.session.connection() as connection:
+            page_plan = connection.execute(
+                """EXPLAIN QUERY PLAN SELECT step,value FROM tracking_metrics
+                   WHERE local_run_id=? AND source='history' AND metric_key=? AND step<?
+                   ORDER BY step DESC LIMIT ?""", (run.id, "sparse", 9, 3),
+            ).fetchall()
+        assert any("sqlite_autoindex_tracking_metrics_1" in row[3] for row in page_plan)
+        assert not any("TEMP B-TREE" in row[3].upper() for row in page_plan)
         csrf = {"X-AI-Lab-CSRF": member.get("/v1/me").json()["csrf_token"]}
         payload = {"entity": "team", "project": "other", "remote_run_id": "other123"}
         assert member.post(route + "/binding", headers=csrf, json=payload).status_code == 403
@@ -366,7 +408,7 @@ def test_tracking_api_requires_owner_to_bind_or_refresh_but_members_read_cache(p
         ).fetchone()[0] == 1002
         assert connection.execute(
             "SELECT COUNT(*) FROM tracking_metrics WHERE local_run_id=? AND source='history'", (run.id,)
-        ).fetchone()[0] == 505
+        ).fetchone()[0] == 611
         assert connection.execute(
             "SELECT COUNT(*) FROM tracking_artifacts WHERE local_run_id=?", (run.id,)
         ).fetchone()[0] == 103
@@ -378,11 +420,47 @@ def test_tracking_api_requires_owner_to_bind_or_refresh_but_members_read_cache(p
                 ORDER BY step DESC,metric_key DESC LIMIT ?""", (run.id, 501)),
             ("""SELECT remote_artifact_id FROM tracking_artifacts WHERE local_run_id=?
                 ORDER BY created_at DESC LIMIT ?""", (run.id, 101)),
+            ("""SELECT DISTINCT metric_key FROM tracking_metrics WHERE local_run_id=? AND source='history'
+                ORDER BY metric_key LIMIT ?""", (run.id, 101)),
         )
         for query, params in projection_queries:
             plan = " ".join(str(tuple(row)[3]) for row in connection.execute("EXPLAIN QUERY PLAN " + query, params))
             assert "TEMP B-TREE" not in plan.upper(), plan
 
+
+def test_tracking_reader_readiness_is_cached_local_and_nonsecret():
+    from importlib.metadata import PackageNotFoundError
+
+    process_calls = []
+    def forbidden_process(*args, **kwargs):
+        process_calls.append((args, kwargs))
+        raise AssertionError("readiness must not start an SDK child")
+
+    disabled = WandbSdkProcessReader(enabled=False, api_key_provider=lambda: "secret",
+                                     process_factory=forbidden_process)
+    assert disabled.readiness().status == "DISABLED"
+
+    no_key = WandbSdkProcessReader(enabled=True, api_key_provider=lambda: "",
+                                   package_version_provider=lambda _: pytest.fail("must check credentials first"),
+                                   process_factory=forbidden_process)
+    assert no_key.readiness().status == "CREDENTIALS_MISSING"
+
+    def missing(_):
+        raise PackageNotFoundError("wandb")
+    no_sdk = WandbSdkProcessReader(enabled=True, api_key_provider=lambda: "synthetic-test-key",
+                                   package_version_provider=missing, process_factory=forbidden_process)
+    assert no_sdk.readiness().status == "SDK_MISSING"
+
+    mismatch = WandbSdkProcessReader(enabled=True, api_key_provider=lambda: "synthetic-test-key",
+                                     package_version_provider=lambda _: "0.31.0",
+                                     process_factory=forbidden_process)
+    assert mismatch.readiness().status == "SDK_VERSION_MISMATCH"
+
+    configured = WandbSdkProcessReader(enabled=True, api_key_provider=lambda: "synthetic-test-key",
+                                       package_version_provider=lambda _: "0.30.0",
+                                       process_factory=forbidden_process)
+    assert configured.readiness().status == "READY"
+    assert process_calls == []
 
 def test_wandb_reader_disabled_and_missing_key_never_spawn_child(monkeypatch):
     def forbidden(*args, **kwargs):

@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 import re
 
-from agent_platform.ports.tracking import TrackingBatch
+from agent_platform.ports.tracking import TrackingBatch, TrackingReadiness
 
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
@@ -27,9 +27,10 @@ class TrackingReadError(RuntimeError):
 class TrackingService:
     """Application boundary; concrete SQL and SDK work stays in infrastructure."""
 
-    def __init__(self, cache, reader):
+    def __init__(self, cache, reader, readiness: TrackingReadiness):
         self.cache = cache
         self.reader = reader
+        self._readiness = readiness
 
     def bind(self, local_run_id: str, entity: str, project: str, remote_run_id: str, actor_id: str):
         if not all(isinstance(item, str) for item in (local_run_id, entity, project, remote_run_id, actor_id)):
@@ -39,7 +40,26 @@ class TrackingService:
         return self.cache.bind(local_run_id, entity, project, remote_run_id, actor_id)
 
     def snapshot(self, local_run_id: str):
-        return self.cache.snapshot(local_run_id)
+        snapshot = self.cache.snapshot(local_run_id)
+        snapshot["reader_readiness"] = self._readiness.status
+        return snapshot
+
+    def history_page(self, local_run_id: str, metric_key: str, before_step: int | None = None,
+                     limit: int = 200):
+        if (not isinstance(metric_key, str) or not 1 <= len(metric_key) <= 256 or "\x00" in metric_key
+                or _SENSITIVE_LABEL.search(metric_key) or self._sensitive_metric_name(metric_key)):
+            raise ValueError("Invalid or sensitive W&B metric name")
+        if before_step is not None and (type(before_step) is not int or not 0 <= before_step <= 2**63 - 1):
+            raise ValueError("W&B history cursor must be a non-negative integer step")
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("W&B history page limit must be between 1 and 500")
+        page = self.cache.history_page(local_run_id, metric_key, before_step, limit)
+        return {
+            "metric_key": metric_key,
+            "items": [{"step": step, "value": value} for step, value in page.points],
+            "has_more": page.has_more,
+            "next_before_step": page.next_before_step,
+        }
 
     def request_refresh(self, local_run_id: str):
         return self.cache.request_refresh(local_run_id)

@@ -93,6 +93,16 @@ class Catalog:
             ).fetchall()
         return [self._workspace(row) for row in rows]
 
+    def visible_workspaces_with_roles(self, actor_id):
+        """Return server-derived membership roles alongside each visible workspace."""
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                """SELECT w.*,m.role AS member_role FROM workspaces AS w
+                   JOIN workspace_members AS m ON m.workspace_id=w.id
+                   WHERE m.user_id=? ORDER BY w.created_at,w.id""", (actor_id,),
+            ).fetchall()
+        return [(self._workspace(row), row["member_role"]) for row in rows]
+
     def ensure_user(self, user_id, display_name):
         with closing(self._connect()) as connection:
             with transaction(connection):

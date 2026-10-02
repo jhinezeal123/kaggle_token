@@ -237,6 +237,7 @@ class Platform:
         # Construction is inert. The SDK is only launched by an explicit
         # owner-created tracking.refresh job when this default-off flag is on.
         self.tracking_reader = WandbSdkProcessReader(enabled=settings.wandb_reader_enabled)
+        self.tracking_readiness = self.tracking_reader.readiness()
         self._tracking_worker: Thread | None = None
         self._tracking_worker_lock = Lock()
         self._account_workers: dict[str, Thread] = {}
@@ -292,7 +293,7 @@ class Platform:
         research = ResearchService(workspace_id, workbench, self.catalog.data_dir / "research",codex_runtime,
                                    authorized_profile=authorized_profile,max_minutes_cap=self.settings.codex_max_minutes,
                                    max_repair_cap=self.settings.codex_max_repairs)
-        tracking = TrackingService(SQLiteTrackingCache(session), self.tracking_reader)
+        tracking = TrackingService(SQLiteTrackingCache(session), self.tracking_reader, self.tracking_readiness)
         return WorkspaceRuntime(session, experiments, runs, collaboration, events, jobs, run_repo, workbench, execution, research, tracking)
 
     def close(self):
