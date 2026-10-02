@@ -175,7 +175,10 @@ endpoint, executable, or credential reference.
 The cached run response is a bounded preview: up to 500 newest history points, 1,000 summary values, and
 100 artifact metadata rows. `history_truncated`, `summary_truncated`, and `artifacts_truncated` describe
 those response windows; the complete cache remains in SQLite, and these flags are separate from the remote
-history-completion and artifact-continuation cursors. A paginated history view remains a later GUI checkpoint.
+history-completion and artifact-continuation cursors. The run-detail GUI pages locally cached history per
+metric with an exclusive step cursor and bounded older/newer pages. This cache-only navigation makes no W&B
+request; local preview truncation is shown separately from remote history/artifact continuation. Real W&B
+project/key acceptance has not been performed, so the reader remains disabled by default and M5 stays open.
 
 The coordinator launches the pinned SDK only in a disposable child process with a hard deadline and
 whole-process cleanup. Complete sparse history uses `keys=None` and bounded raw step-range pages with
