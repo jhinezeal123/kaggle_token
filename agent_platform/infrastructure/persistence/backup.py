@@ -1,0 +1,669 @@
+"""Idle-only, file-backed SQLite backup and restore for one local coordinator."""
+
+from datetime import datetime, timezone
+from contextlib import closing, contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import sqlite3
+import stat
+import uuid
+
+from .coordinator_lock import CoordinatorLock
+from .schema import CATALOG_VERSION, WORKSPACE_VERSION
+
+
+_FORMAT = "agent-platform-local-backup"
+_FORMAT_VERSION = 1
+_WORKSPACE_ID = re.compile(r"ws_[0-9a-f]{32}\Z")
+_REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\Z")
+_ACCOUNT_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+_ACTIVE_RUN_STATES = {"PENDING", "QUEUED", "STARTING", "RUNNING", "CANCEL_REQUESTED"}
+_SAFE_ACCOUNT_FIELDS = {
+    "account_ref", "provider", "state", "identity_verified", "credential_present",
+    "alias", "username", "observed_at", "required_action", "refresh_detail",
+    "capabilities", "quota", "sessions", "session_count", "sessions_observed_at",
+    "sessions_stale", "stale", "discovery_error", "quota_stale", "quota_error",
+}
+
+
+class LocalBackup:
+    """Concrete filesystem/SQLite adapter; never starts or stops the coordinator."""
+
+    def backup(self, data_dir: Path, destination: Path) -> dict:
+        source = self._existing_directory(data_dir, "data directory")
+        catalog_path = source / "catalog.sqlite3"
+        self._regular_file(catalog_path, "catalog database")
+        target = self._new_destination(destination, "backup destination")
+        self._disjoint(source, target, "Backup destination must be outside the live data directory")
+
+        lock = CoordinatorLock(source / "coordinator.lock")
+        lock.acquire()
+        stage = None
+        try:
+            inventory, reasons = self._inspect_source(source)
+            if reasons:
+                detail = "\n".join(f"- {item}" for item in reasons)
+                raise RuntimeError("Backup refused because local work is not quiescent:\n" + detail)
+
+            stage = self._stage_directory(target, "backup")
+            file_records = []
+            catalog_copy = stage / "catalog.sqlite3"
+            self._sqlite_backup(catalog_path, catalog_copy, scrub_auth=True)
+            self._verify_database(catalog_copy, CATALOG_VERSION, "catalog snapshot")
+            self._verify_catalog_auth_empty(catalog_copy)
+            file_records.append(self._file_record(catalog_copy, "catalog.sqlite3", "catalog"))
+
+            for workspace in inventory["workspaces"]:
+                rel = workspace["path"]
+                output = stage.joinpath(*PurePosixPath(rel).parts)
+                output.parent.mkdir(parents=True, exist_ok=True)
+                self._sqlite_backup(source / "workspaces" / f"{workspace['id']}.sqlite3", output)
+                self._verify_database(output, WORKSPACE_VERSION, f"workspace {workspace['id']} snapshot")
+                file_records.append(self._file_record(output, rel, "workspace_database"))
+
+            for path, relative in self._tree_files(source / "artifacts", "artifacts"):
+                copied = self._copy_file(path, stage, relative)
+                file_records.append(self._file_record(copied, relative, "run_artifact"))
+
+            for request in inventory["requests"]:
+                request_root = source / "research" / request["id"]
+                if request_root.exists():
+                    self._reject_link(request_root, "research request artifact directory")
+                    # Retain the authoritative final proposal source and diff. Transient
+                    # runtime scratch, logs, and unrelated request files are out of scope.
+                    authoritative = [(request_root / "proposed.diff", f"research/{request['id']}/proposed.diff")]
+                    authoritative.extend(self._tree_files(
+                        request_root / "source", f"research/{request['id']}/source"
+                    ))
+                    for path, relative in authoritative:
+                        if not path.exists():
+                            continue
+                        copied = self._copy_file(path, stage, relative)
+                        file_records.append(self._file_record(copied, relative, "research_artifact"))
+
+            file_records.sort(key=lambda item: item["path"])
+            self._verify_report_artifacts(stage, inventory["requests"])
+            manifest = {
+                "format": _FORMAT,
+                "format_version": _FORMAT_VERSION,
+                "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "catalog_schema_version": CATALOG_VERSION,
+                "workspace_schema_version": WORKSPACE_VERSION,
+                "workspaces": inventory["workspaces"],
+                "requests": inventory["requests"],
+                "files": file_records,
+            }
+            (stage / "manifest.json").write_text(
+                json.dumps(manifest, sort_keys=True, indent=2, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            self._verify_bundle(stage)
+            stage.rename(target)
+            stage = None
+            return {
+                "backup": str(target),
+                "workspace_count": len(inventory["workspaces"]),
+                "request_count": len(inventory["requests"]),
+                "file_count": len(file_records),
+            }
+        finally:
+            if stage is not None:
+                self._remove_stage(stage, target, "backup")
+            lock.release()
+
+    def restore(self, backup_dir: Path, destination: Path) -> dict:
+        backup = self._existing_directory(backup_dir, "backup directory")
+        target = self._new_destination(destination, "restore destination")
+        self._disjoint(backup, target, "Restore destination must be separate from the backup")
+        inventory = self._verify_bundle(backup)
+        stage = self._stage_directory(target, "restore")
+        try:
+            for record in inventory["files"]:
+                relative = record["path"]
+                source = backup.joinpath(*PurePosixPath(relative).parts)
+                copied = self._copy_file(source, stage, relative)
+                if copied.stat().st_size != record["size_bytes"] or self._sha256(copied) != record["sha256"]:
+                    raise ValueError(f"Backup file changed while restoring: {relative}")
+
+            self._verify_database(stage / "catalog.sqlite3", CATALOG_VERSION, "restored catalog")
+            self._verify_catalog_auth_empty(stage / "catalog.sqlite3")
+            catalog_inventory = self._inspect_restored_catalog(stage)
+            if catalog_inventory["workspaces"] != inventory["workspaces"]:
+                raise ValueError("Restored catalog workspace IDs or paths differ from the manifest")
+            if catalog_inventory["requests"] != inventory["requests"]:
+                raise ValueError("Restored workspace request IDs differ from the manifest")
+            _, active_reasons = self._inspect_source(stage)
+            if active_reasons:
+                raise ValueError("Backup contains work that is not safe to restore offline:\n- " + "\n- ".join(active_reasons))
+            for workspace in catalog_inventory["workspaces"]:
+                self._verify_database(
+                    stage.joinpath(*PurePosixPath(workspace["path"]).parts),
+                    WORKSPACE_VERSION,
+                    f"restored workspace {workspace['id']}",
+                )
+            self._verify_report_artifacts(stage, catalog_inventory["requests"])
+            self._rebase_bundle_references(stage, target, catalog_inventory["workspaces"])
+            for workspace in catalog_inventory["workspaces"]:
+                self._verify_database(
+                    stage.joinpath(*PurePosixPath(workspace["path"]).parts),
+                    WORKSPACE_VERSION,
+                    f"restored workspace {workspace['id']}",
+                )
+            stage.rename(target)
+            stage = None
+            return {
+                "data_dir": str(target),
+                "catalog": str(target / "catalog.sqlite3"),
+                "workspace_count": len(inventory["workspaces"]),
+                "request_count": len(inventory["requests"]),
+                "scheduler_started": False,
+            }
+        finally:
+            if stage is not None:
+                self._remove_stage(stage, target, "restore")
+
+    def _inspect_source(self, data_dir: Path) -> tuple[dict, list[str]]:
+        catalog_path = data_dir / "catalog.sqlite3"
+        self._verify_database(catalog_path, CATALOG_VERSION, "source catalog")
+        workspaces = []
+        requests = []
+        reasons = []
+        with self._readonly(catalog_path) as catalog:
+            self._verify_account_metadata(catalog)
+            for row in catalog.execute(
+                "SELECT id,database_name,provisioning_state,schema_version FROM workspaces ORDER BY id"
+            ):
+                workspace_id = row["id"]
+                if not isinstance(workspace_id, str) or not _WORKSPACE_ID.fullmatch(workspace_id):
+                    raise ValueError("Catalog contains a workspace ID outside the generated path contract")
+                expected = f"workspaces/{workspace_id}.sqlite3"
+                if row["database_name"] != expected:
+                    raise ValueError(f"Catalog workspace {workspace_id} has an invalid database path")
+                if row["provisioning_state"] not in {"READY", "FAILED"}:
+                    reasons.append(f"workspace {workspace_id} is {row['provisioning_state']}")
+                if row["schema_version"] != WORKSPACE_VERSION:
+                    raise ValueError(f"Workspace {workspace_id} is not at the supported schema version")
+                db_path = data_dir / "workspaces" / f"{workspace_id}.sqlite3"
+                self._regular_file(db_path, f"workspace {workspace_id} database")
+                self._verify_database(db_path, WORKSPACE_VERSION, f"workspace {workspace_id}")
+                workspaces.append({
+                    "id": workspace_id,
+                    "path": expected,
+                    "provisioning_state": row["provisioning_state"],
+                    "schema_version": WORKSPACE_VERSION,
+                })
+                with self._readonly(db_path) as workspace_db:
+                    for job in workspace_db.execute(
+                        "SELECT id,kind,state FROM jobs WHERE state IN ('pending','running') ORDER BY id"
+                    ):
+                        reasons.append(
+                            f"workspace {workspace_id} has {job['state']} job {job['id']} ({job['kind']})"
+                        )
+                    for run in workspace_db.execute(
+                        "SELECT id,status FROM runs WHERE status IN "
+                        "('PENDING','QUEUED','STARTING','RUNNING','CANCEL_REQUESTED') ORDER BY id"
+                    ):
+                        reasons.append(
+                            f"workspace {workspace_id} has active run {run['id']} ({run['status']})"
+                        )
+                    for request_row in workspace_db.execute("SELECT id,payload FROM requests ORDER BY id"):
+                        payload = self._json_object(request_row["payload"], "research request")
+                        request_id = request_row["id"]
+                        if (not isinstance(request_id, str) or not _REQUEST_ID.fullmatch(request_id)
+                                or payload.get("id") != request_id):
+                            raise ValueError("Workspace contains a research request outside its ID contract")
+                        if payload.get("workspace_id") != workspace_id:
+                            raise ValueError(f"Research request {request_id} has a mismatched workspace")
+                        status = payload.get("status")
+                        if status in {"PENDING", "RUNNING"}:
+                            reasons.append(f"workspace {workspace_id} has active research request {request_id} ({status})")
+                        requests.append({"id": request_id, "workspace_id": workspace_id})
+
+            for job in catalog.execute(
+                "SELECT id,account_ref,state FROM account_refresh_jobs "
+                "WHERE state IN ('pending','running') ORDER BY id"
+            ):
+                reasons.append(
+                    f"catalog has {job['state']} account refresh job {job['id']} ({job['account_ref']})"
+                )
+        if len({request["id"] for request in requests}) != len(requests):
+            raise ValueError("Research request IDs must be unique across workspaces for path-safe backup")
+        requests.sort(key=lambda item: (item["workspace_id"], item["id"]))
+        workspaces.sort(key=lambda item: item["id"])
+        return {"workspaces": workspaces, "requests": requests}, sorted(reasons)
+
+    def _inspect_restored_catalog(self, data_dir: Path) -> dict:
+        catalog_path = data_dir / "catalog.sqlite3"
+        workspaces = []
+        requests = []
+        with self._readonly(catalog_path) as catalog:
+            self._verify_account_metadata(catalog)
+            for row in catalog.execute(
+                "SELECT id,database_name,provisioning_state,schema_version FROM workspaces ORDER BY id"
+            ):
+                workspace_id = row["id"]
+                if not isinstance(workspace_id, str) or not _WORKSPACE_ID.fullmatch(workspace_id):
+                    raise ValueError("Restored catalog has an invalid workspace ID")
+                expected = f"workspaces/{workspace_id}.sqlite3"
+                if row["database_name"] != expected or row["schema_version"] != WORKSPACE_VERSION:
+                    raise ValueError(f"Restored catalog entry for {workspace_id} is incompatible")
+                if row["provisioning_state"] not in {"READY", "FAILED"}:
+                    raise ValueError(f"Restored workspace {workspace_id} was not quiescent")
+                workspace_path = data_dir / "workspaces" / f"{workspace_id}.sqlite3"
+                self._regular_file(workspace_path, f"restored workspace {workspace_id} database")
+                workspaces.append({
+                    "id": workspace_id,
+                    "path": expected,
+                    "provisioning_state": row["provisioning_state"],
+                    "schema_version": WORKSPACE_VERSION,
+                })
+                with self._readonly(workspace_path) as workspace_db:
+                    for request_row in workspace_db.execute("SELECT id,payload FROM requests ORDER BY id"):
+                        payload = self._json_object(request_row["payload"], "restored research request")
+                        request_id = request_row["id"]
+                        if (not isinstance(request_id, str) or not _REQUEST_ID.fullmatch(request_id)
+                                or payload.get("id") != request_id
+                                or payload.get("workspace_id") != workspace_id):
+                            raise ValueError("Restored research request identity does not match its database")
+                        requests.append({"id": request_id, "workspace_id": workspace_id})
+        if len({request["id"] for request in requests}) != len(requests):
+            raise ValueError("Restored research request IDs are not unique")
+        return {
+            "workspaces": sorted(workspaces, key=lambda item: item["id"]),
+            "requests": sorted(requests, key=lambda item: (item["workspace_id"], item["id"])),
+        }
+
+    def _verify_account_metadata(self, catalog: sqlite3.Connection) -> None:
+        for row in catalog.execute("SELECT account_ref,provider,payload FROM account_snapshots ORDER BY account_ref"):
+            payload = self._json_object(row["payload"], "account snapshot")
+            if (
+                not isinstance(row["account_ref"], str)
+                or not _ACCOUNT_REF.fullmatch(row["account_ref"])
+                or row["provider"] != "kaggle"
+                or payload.get("account_ref") != row["account_ref"]
+                or payload.get("provider") != "kaggle"
+                or set(payload) - _SAFE_ACCOUNT_FIELDS
+            ):
+                raise ValueError("Catalog account snapshot is outside the safe metadata contract")
+
+    def _verify_report_artifacts(self, data_dir: Path, requests: list[dict]) -> None:
+        for request in requests:
+            workspace_path = data_dir / "workspaces" / f"{request['workspace_id']}.sqlite3"
+            with self._readonly(workspace_path) as workspace_db:
+                row = workspace_db.execute("SELECT payload FROM requests WHERE id=?", (request["id"],)).fetchone()
+            if row is None:
+                raise ValueError(f"Research request {request['id']} is missing from its workspace database")
+            payload = self._json_object(row["payload"], "research request")
+            report = payload.get("report")
+            if not isinstance(report, dict) or not report.get("code_diff"):
+                continue
+            relative = report.get("code_diff")
+            diff_hash = report.get("diff_sha256")
+            parts = self._relative_parts(relative)
+            if len(parts) < 2 or parts[0] != request["id"] or parts[-1] != "proposed.diff":
+                raise ValueError(f"Research request {request['id']} has an invalid saved diff path")
+            diff = data_dir.joinpath("research", *parts)
+            request_root = (data_dir / "research" / request["id"]).resolve()
+            resolved = diff.resolve(strict=True)
+            try:
+                resolved.relative_to(request_root)
+            except ValueError as exc:
+                raise ValueError(f"Research request {request['id']} diff escapes its artifact directory") from exc
+            self._regular_file(resolved, f"research request {request['id']} diff")
+            if not isinstance(diff_hash, str) or not _SHA256.fullmatch(diff_hash) or self._sha256(resolved) != diff_hash:
+                raise ValueError(f"Research request {request['id']} diff does not match its stored SHA-256")
+
+    def _rebase_bundle_references(self, data_dir: Path, target: Path, workspaces: list[dict]) -> None:
+        for workspace in workspaces:
+            db_path = data_dir.joinpath(*PurePosixPath(workspace["path"]).parts)
+            with closing(sqlite3.connect(db_path)) as connection:
+                rows = connection.execute(
+                    "SELECT e.run_id,e.handle FROM run_execution AS e ORDER BY e.run_id"
+                ).fetchall()
+                for run_id, raw in rows:
+                    handle = self._json_object(raw, "run execution handle")
+                    bundle_ref = handle.get("bundle_ref")
+                    if not bundle_ref:
+                        continue
+                    if not isinstance(bundle_ref, str):
+                        raise ValueError(f"Run {run_id} has a malformed bundle reference")
+                    # Remote references and opaque runtime handles are preserved. A local
+                    # artifact reference is rebased only when its path shape and pinned
+                    # bundle manifest identify the copied, run-owned artifact directory.
+                    if "://" in bundle_ref:
+                        continue
+                    expected_name = str(run_id)
+                    source_ref = Path(bundle_ref)
+                    if not source_ref.is_absolute() or source_ref.name != expected_name or source_ref.parent.name != "artifacts":
+                        continue
+                    copied_root = data_dir / "artifacts" / expected_name
+                    self._reject_link(copied_root, f"run {run_id} artifact directory")
+                    expected_manifest = handle.get("manifest_sha256")
+                    manifest_path = copied_root / "manifest.json"
+                    self._regular_file(manifest_path, f"run {run_id} artifact manifest")
+                    if (
+                        not isinstance(expected_manifest, str)
+                        or not _SHA256.fullmatch(expected_manifest)
+                        or self._sha256(manifest_path) != expected_manifest
+                    ):
+                        raise ValueError(f"Run {run_id} local bundle does not match its pinned manifest hash")
+                    handle["bundle_ref"] = str((target / "artifacts" / expected_name).resolve())
+                    connection.execute(
+                        "UPDATE run_execution SET handle=? WHERE run_id=?",
+                        (json.dumps(handle, sort_keys=True, allow_nan=False), run_id),
+                    )
+                connection.commit()
+
+    def _verify_bundle(self, backup: Path) -> dict:
+        manifest_path = backup / "manifest.json"
+        self._regular_file(manifest_path, "backup manifest")
+        if manifest_path.stat().st_size > 5_000_000:
+            raise ValueError("Backup manifest exceeds the supported size")
+        manifest = self._json_object(manifest_path.read_text(encoding="utf-8"), "backup manifest")
+        if manifest.get("format") != _FORMAT or manifest.get("format_version") != _FORMAT_VERSION:
+            raise ValueError("Unsupported backup format or version")
+        if (manifest.get("catalog_schema_version") != CATALOG_VERSION
+                or manifest.get("workspace_schema_version") != WORKSPACE_VERSION):
+            raise ValueError("Backup database schema versions are incompatible with this application")
+        if not isinstance(manifest.get("created_at"), str):
+            raise ValueError("Backup creation timestamp is malformed")
+        workspaces = manifest.get("workspaces")
+        requests = manifest.get("requests")
+        files = manifest.get("files")
+        if not isinstance(workspaces, list) or not isinstance(requests, list) or not isinstance(files, list):
+            raise ValueError("Backup manifest indexes are malformed")
+        workspace_ids = set()
+        for item in workspaces:
+            if (
+                not isinstance(item, dict)
+                or set(item) != {"id", "path", "provisioning_state", "schema_version"}
+                or not isinstance(item.get("id"), str)
+                or not _WORKSPACE_ID.fullmatch(item["id"])
+                or item.get("path") != f"workspaces/{item['id']}.sqlite3"
+                or item.get("provisioning_state") not in {"READY", "FAILED"}
+                or item.get("schema_version") != WORKSPACE_VERSION
+                or item["id"] in workspace_ids
+            ):
+                raise ValueError("Backup workspace index is malformed")
+            workspace_ids.add(item["id"])
+        request_ids = set()
+        for item in requests:
+            if (
+                not isinstance(item, dict)
+                or set(item) != {"id", "workspace_id"}
+                or not isinstance(item.get("id"), str)
+                or not _REQUEST_ID.fullmatch(item["id"])
+                or item.get("workspace_id") not in workspace_ids
+                or item["id"] in request_ids
+            ):
+                raise ValueError("Backup research request index is malformed")
+            request_ids.add(item["id"])
+
+        seen_paths = set()
+        for item in files:
+            if (
+                not isinstance(item, dict)
+                or set(item) != {"path", "kind", "size_bytes", "sha256"}
+                or type(item.get("size_bytes")) is not int
+                or item["size_bytes"] < 0
+                or not isinstance(item.get("sha256"), str)
+                or not _SHA256.fullmatch(item["sha256"])
+            ):
+                raise ValueError("Backup file manifest entry is malformed")
+            relative = item.get("path")
+            parts = self._relative_parts(relative)
+            kind = item.get("kind")
+            if relative == "catalog.sqlite3":
+                valid = kind == "catalog"
+            elif len(parts) == 2 and parts[0] == "workspaces":
+                workspace_id = parts[1][:-len(".sqlite3")] if parts[1].endswith(".sqlite3") else ""
+                valid = kind == "workspace_database" and workspace_id in workspace_ids
+            elif len(parts) >= 2 and parts[0] == "artifacts":
+                valid = kind == "run_artifact"
+            elif len(parts) >= 3 and parts[0] == "research":
+                valid = kind == "research_artifact" and parts[1] in request_ids
+            else:
+                valid = False
+            if not valid or relative in seen_paths:
+                raise ValueError(f"Backup contains an unsupported or duplicate path: {relative}")
+            seen_paths.add(relative)
+            source = backup.joinpath(*parts)
+            self._regular_file(source, f"backup file {relative}")
+            if source.stat().st_size != item["size_bytes"] or self._sha256(source) != item["sha256"]:
+                raise ValueError(f"Backup hash or size check failed: {relative}")
+        expected_db_paths = {"catalog.sqlite3"} | {f"workspaces/{wid}.sqlite3" for wid in workspace_ids}
+        if not expected_db_paths.issubset(seen_paths):
+            raise ValueError("Backup is missing a catalog or workspace database")
+        actual_files = {rel for _, rel in self._tree_files(backup, "") if rel != "manifest.json"}
+        if actual_files != seen_paths:
+            raise ValueError("Backup directory has missing or unmanifested files")
+        self._verify_database(backup / "catalog.sqlite3", CATALOG_VERSION, "backup catalog")
+        self._verify_catalog_auth_empty(backup / "catalog.sqlite3")
+        catalog_inventory = self._inspect_restored_catalog(backup)
+        if catalog_inventory["workspaces"] != workspaces or catalog_inventory["requests"] != requests:
+            raise ValueError("Backup catalog contents differ from its manifest indexes")
+        for workspace in workspaces:
+            self._verify_database(
+                backup.joinpath(*PurePosixPath(workspace["path"]).parts),
+                WORKSPACE_VERSION,
+                f"backup workspace {workspace['id']}",
+            )
+        self._verify_report_artifacts(backup, requests)
+        return manifest
+
+    @staticmethod
+    def _verify_catalog_auth_empty(path: Path) -> None:
+        with LocalBackup._readonly(path) as connection:
+            for table in ("sessions", "oauth_flows"):
+                if connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]:
+                    raise ValueError(f"Backup catalog contains live {table} rows")
+
+    @staticmethod
+    def _sqlite_backup(source: Path, destination: Path, *, scrub_auth: bool = False) -> None:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        source_uri = source.resolve(strict=True).as_uri() + "?mode=ro"
+        source_db = sqlite3.connect(source_uri, uri=True, timeout=5)
+        destination_db = sqlite3.connect(destination)
+        try:
+            source_db.backup(destination_db)
+            destination_db.commit()
+        finally:
+            destination_db.close()
+            source_db.close()
+        if scrub_auth:
+            with closing(sqlite3.connect(destination)) as snapshot:
+                snapshot.execute("PRAGMA secure_delete=ON")
+                snapshot.execute("BEGIN IMMEDIATE")
+                snapshot.execute("DELETE FROM sessions")
+                snapshot.execute("DELETE FROM oauth_flows")
+                snapshot.execute("UPDATE account_refresh_jobs SET lease_token=NULL")
+                snapshot.commit()
+                snapshot.execute("VACUUM")
+
+    @staticmethod
+    def _verify_database(path: Path, expected_version: int, label: str) -> None:
+        LocalBackup._regular_file(path, label)
+        with LocalBackup._readonly(path) as connection:
+            version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if version != expected_version:
+                raise ValueError(f"{label} schema {version} is incompatible; expected {expected_version}")
+            integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
+            if integrity != "ok":
+                raise ValueError(f"{label} failed SQLite integrity_check: {integrity}")
+            foreign_key_errors = connection.execute("PRAGMA foreign_key_check").fetchall()
+            if foreign_key_errors:
+                raise ValueError(f"{label} failed SQLite foreign_key_check")
+
+    @staticmethod
+    @contextmanager
+    def _readonly(path: Path):
+        connection = sqlite3.connect(path.resolve(strict=True).as_uri() + "?mode=ro", uri=True, timeout=5)
+        connection.row_factory = sqlite3.Row
+        try:
+            yield connection
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _json_object(raw: str, label: str) -> dict:
+        try:
+            value = json.loads(raw)
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"{label} is not valid JSON") from exc
+        if not isinstance(value, dict):
+            raise ValueError(f"{label} must be a JSON object")
+        return value
+
+    @staticmethod
+    def _relative_parts(value: str) -> tuple[str, ...]:
+        if (
+            not isinstance(value, str)
+            or not value
+            or "\\" in value
+            or value.startswith("/")
+            or ":" in value
+        ):
+            raise ValueError("Backup path is not a safe relative POSIX path")
+        pure = PurePosixPath(value)
+        if pure.is_absolute() or not pure.parts or pure.as_posix() != value or any(
+            part in {"", ".", ".."} for part in pure.parts
+        ):
+            raise ValueError("Backup path escapes its selected root")
+        return pure.parts
+
+    @staticmethod
+    def _existing_directory(path: Path, label: str) -> Path:
+        raw = Path(path).expanduser()
+        LocalBackup._reject_link(raw, label)
+        resolved = raw.resolve(strict=True)
+        if not resolved.is_dir():
+            raise ValueError(f"{label} must be a directory")
+        return resolved
+
+    @staticmethod
+    def _new_destination(path: Path, label: str) -> Path:
+        raw = Path(path).expanduser()
+        if not raw.is_absolute():
+            raw = Path.cwd() / raw
+        if raw.exists() or raw.is_symlink():
+            raise FileExistsError(f"{label} must not already exist: {raw}")
+        parent = raw.parent.resolve(strict=True)
+        if not parent.is_dir():
+            raise ValueError(f"{label} parent must be an existing directory")
+        return parent / raw.name
+
+    @staticmethod
+    def _disjoint(left: Path, right: Path, message: str) -> None:
+        left_resolved = left.resolve()
+        right_resolved = right.resolve(strict=False)
+        if left_resolved == right_resolved or left_resolved in right_resolved.parents or right_resolved in left_resolved.parents:
+            raise ValueError(message)
+
+    @staticmethod
+    def _stage_directory(target: Path, purpose: str) -> Path:
+        stage = target.parent / f".{target.name}.{purpose}-{uuid.uuid4().hex}"
+        stage.mkdir()
+        return stage
+
+    @staticmethod
+    def _remove_stage(stage: Path, target: Path, purpose: str) -> None:
+        parent = target.parent.resolve(strict=True)
+        prefix = f".{target.name}.{purpose}-"
+        if (
+            stage.parent.resolve(strict=True) == parent
+            and stage.name.startswith(prefix)
+            and not stage.is_symlink()
+        ):
+            shutil.rmtree(stage)
+
+    @staticmethod
+    def _reject_link(path: Path, label: str) -> None:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return
+        attrs = getattr(info, "st_file_attributes", 0)
+        is_reparse = bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+        if stat.S_ISLNK(info.st_mode) or is_reparse:
+            raise ValueError(f"{label} must not be a symbolic link or reparse point")
+
+    @classmethod
+    def _regular_file(cls, path: Path, label: str) -> None:
+        cls._reject_link(path, label)
+        try:
+            info = path.stat()
+        except OSError as exc:
+            raise ValueError(f"{label} is missing or unreadable") from exc
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"{label} must be a regular file")
+
+    @classmethod
+    def _tree_files(cls, root: Path, prefix: str):
+        cls._reject_link(root, "managed artifact directory")
+        if not root.exists():
+            return []
+        if not root.is_dir():
+            raise ValueError("Managed artifact path must be a directory")
+        result = []
+        stack = [(root, PurePosixPath(prefix) if prefix else PurePosixPath())]
+        while stack:
+            directory, relative_dir = stack.pop()
+            cls._reject_link(directory, "managed artifact directory")
+            with os.scandir(directory) as entries:
+                for entry in sorted(entries, key=lambda item: item.name, reverse=True):
+                    item_path = Path(entry.path)
+                    cls._reject_link(item_path, "managed artifact path")
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append((item_path, relative_dir / entry.name))
+                    elif entry.is_file(follow_symlinks=False):
+                        relative = (relative_dir / entry.name).as_posix()
+                        cls._relative_parts(relative)
+                        result.append((item_path, relative))
+                    else:
+                        raise ValueError("Managed artifact tree contains a non-file entry")
+        result.sort(key=lambda item: item[1])
+        return result
+
+    @classmethod
+    def _copy_file(cls, source: Path, stage: Path, relative: str) -> Path:
+        parts = cls._relative_parts(relative)
+        cls._regular_file(source, f"source file {relative}")
+        target = stage.joinpath(*parts)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        before = source.stat()
+        digest = hashlib.sha256()
+        with source.open("rb") as reader, target.open("xb") as writer:
+            while chunk := reader.read(1024 * 1024):
+                digest.update(chunk)
+                writer.write(chunk)
+            writer.flush()
+            os.fsync(writer.fileno())
+        after = source.stat()
+        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            target.unlink(missing_ok=True)
+            raise RuntimeError(f"Managed artifact changed while being backed up: {relative}")
+        if target.stat().st_size != before.st_size or cls._sha256(target) != digest.hexdigest():
+            raise RuntimeError(f"Managed artifact changed while being copied: {relative}")
+        return target
+
+    @staticmethod
+    def _file_record(path: Path, relative: str, kind: str) -> dict:
+        return {
+            "path": relative,
+            "kind": kind,
+            "size_bytes": path.stat().st_size,
+            "sha256": LocalBackup._sha256(path),
+        }
+
+    @staticmethod
+    def _sha256(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()

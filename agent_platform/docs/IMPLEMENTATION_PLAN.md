@@ -427,8 +427,8 @@ adapter, authorized job, measured/processing report lifecycle and independent va
 - [ ] GUI/CLI on second member device record that member as launcher/comment author.
 - [ ] Remove old OAuth/session/RBAC code after replacement auth passes.
 - [ ] Health view for scheduler/job/account failures and freshness, redacted logs.
-- [ ] Backup actual DB + artifact manifest with workspace writes/jobs quiesced.
-- [ ] Integrity/hash checks, restore into clean directory, real restart acceptance.
+- [x] Backup actual DB + artifact manifest with workspace writes/jobs quiesced.
+- [x] Integrity/hash checks, restore into clean directory, real restart acceptance.
 - [ ] Markdown export works locally; optional GitHub push preserves evidence on outage/no grant.
 - [ ] Backend W&B history/summary/artifacts reader with cursor overlap/sparse metric/stale-cache tests.
 - [ ] Notion competition data source, same IDs/notes/comments/metadata and collapsed delta log batches.
@@ -436,6 +436,31 @@ adapter, authorized job, measured/processing report lifecycle and independent va
 - [ ] 429/plan/payload errors surfaced; Notion/W&B outage does not block execution/cancellation.
 - [ ] Authorized real Notion/W&B integration checks after owner grants; no secret in browser/exports.
 - [ ] Operator docs: setup/start/stop, CLI watch/follow, policy, troubleshooting, backup/restore.
+
+Local backup/restore checkpoint, 2026-10-02 (offline temporary files only):
+
+- `python -m agent_platform.apps.backup` provides the explicit backup/restore entrypoint. It composes
+  the filesystem/SQLite adapter in bootstrap and does not initialize `Platform` or start workers.
+- Backups require the coordinator lock to be free and refuse pending/running account refreshes,
+  workspace jobs, active runs, and research requests with their IDs/states. Source session/OAuth rows
+  remain unchanged; copied rows are deleted with secure-delete and the copied catalog is vacuumed.
+- The versioned directory manifest hashes the catalog, workspace databases, run artifacts, and
+  request-owned research source/diff files. Restore verifies the manifest, exact file set, SQLite
+  schema/integrity/foreign keys, request diff hash, and fresh destination before atomic install.
+  Only validated local run-bundle references are rebased; run state, remote references, external
+  handles, and code/data/evaluation hashes are preserved.
+- Temporary-file tests cover multiple workspaces, account/session sanitization, active lock/job
+  refusal, missing/tampered/unmanifested/traversal inputs, clean-destination refusal, report/artifact
+  reads after restore, and a fresh `Platform` startup that makes no launch/provider-inspection calls.
+  Windows symlink creation is unavailable on this host, so symlink behavior remains unverified here.
+  No real coordinator, credentials, account refresh, provider, or external runtime was used.
+- `python -m pytest agent_platform/tests/test_backup.py -q`: **3 passed, 1 skipped in 3.59 seconds**.
+  Final `python -m pytest agent_platform/tests -q`: **169 passed, 3 skipped, 1 warning in
+  141.34 seconds**. The warning is the existing Starlette `TestClient`/httpx deprecation.
+  `git diff --check` passed. `python -m agent_platform.apps.backup --help` showed both offline actions; a
+  missing-data-dir smoke returned the documented JSON error and a nonzero exit without creating a
+  destination. The frontend and provider lifecycle were unchanged, so no UI build or legacy provider
+  regression run was needed.
 
 **G3 manual:** owner/team install/login Tailscale, enable Serve/HTTPS, choose member logins and verify
 free-plan eligibility. Gate blocks remote validation, not local runner work.

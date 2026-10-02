@@ -30,6 +30,7 @@ from agent_platform.infrastructure.kaggle_sessions import refresh_active_session
 from agent_platform.infrastructure.local_notebook_env import LocalNotebookEnv
 from agent_platform.infrastructure.notebook_env_router import NotebookEnvRouter
 from agent_platform.infrastructure.persistence.bundle_store import LocalBundleStore
+from agent_platform.infrastructure.persistence.backup import LocalBackup
 from agent_platform.infrastructure.persistence.catalog import Catalog
 from agent_platform.infrastructure.persistence.coordinator_lock import CoordinatorLock
 from agent_platform.infrastructure.persistence.queue import JobQueue
@@ -40,6 +41,11 @@ from agent_platform.infrastructure.persistence.session import SQLiteSession
 from agent_platform.infrastructure.persistence.workbench import WorkbenchStore
 
 logger = logging.getLogger(__name__)
+
+
+def build_backup_adapter() -> LocalBackup:
+    """Compose the offline maintenance adapter without constructing a Platform."""
+    return LocalBackup()
 
 
 def _npm_codex_executable(which, *, windows, machine):
