@@ -72,8 +72,11 @@ def test_request_pins_context_and_persists_explicit_g2_wait(platform):
 class FixtureRuntime:
     def run(self, request, progress, cancelled):
         assert not cancelled()
+        if request.role=="planner":assert "objective, scope, and change_summary" in request.prompt
+        if request.role=="coder":assert "required files object" in request.prompt
+        if request.role=="analyst":assert "metrics (an empty object)" in request.prompt
         progress(RuntimeProgress(request.role,"fixture stage completed"))
-        if request.role=="planner":return RuntimeResult(json.dumps({"objective":"inspect processing output","scope":"one request"}),session_id="fixture-plan")
+        if request.role=="planner":return RuntimeResult(json.dumps({"objective":"inspect processing output","scope":"one request","change_summary":"prepare a bounded processing proposal"}),session_id="fixture-plan")
         if request.role=="coder":return RuntimeResult("prepared",files={"process.py":b"def process(rows):\n    return rows\n"},session_id="fixture-code")
         return RuntimeResult(json.dumps({"summary":"Code parses; no measured execution is available.","metrics":{},"recommendations":[]}),session_id="fixture-analysis")
 
@@ -83,6 +86,7 @@ def test_processing_request_runs_fixture_pipeline_in_isolated_diff_without_score
     ws=platform.workspaces.create(name="Processing research",slug="processing-research",actor_id="local-user")
     runtime=platform.workspace(ws.id)
     service=ResearchService(ws.id,runtime.workbench,tmp_path/"research",FixtureRuntime(),authorized_profile="fixture-acp")
+    runs_before=[(item.id,item.status.value) for item in runtime.runs.list(workspace_id=ws.id)]
     req=service.submit("local-user","Inspect a data transform","Processing","fixture-acp",runtime_kind="cli",
         budget={"max_minutes":2,"max_repair_attempts":0},autonomy="propose_only",
         baseline_id="base-v1",data_spec={"dataset_id":"fixture","version":"v1","sha256":"01"*32,"tokenizer":"sentencepiece","expected_outputs":["processed.csv"]},idempotency_key="request-key-1")
@@ -96,11 +100,48 @@ def test_processing_request_runs_fixture_pipeline_in_isolated_diff_without_score
     assert done["status"]=="SUCCEEDED"
     assert done["report"]["comparability"]=="UNVERIFIED" and done["report"]["measured_run_id"] is None
     assert [item["session_id"] for item in done["agent_sessions"]]==["fixture-plan","fixture-code","fixture-analysis"]
+    assert [item["role"] for item in done["agent_sessions"]]==["planner","coder","analyst"]
     assert done["report"].get("metrics",{})=={}
     diff=tmp_path/"research"/req["id"]/"proposed.diff"
     assert diff.is_file() and "process.py" in diff.read_text()
     assert (tmp_path/"research"/req["id"]/"source"/"process.py").is_file()
     assert {item["stage"] for item in done["stages"]}>={"plan","prepare_code","check_code","analysis"}
+    persisted=platform.workspace(ws.id).workbench.get_request(ws.id,req["id"])
+    assert persisted["status"]=="SUCCEEDED" and persisted["report"]==done["report"]
+    assert [(item.id,item.status.value) for item in platform.workspace(ws.id).runs.list(workspace_id=ws.id)]==runs_before
+
+
+def test_invalid_role_output_persists_safe_diagnostics_in_temporary_sqlite(platform,tmp_path):
+    from agent_platform.application.research_service import ResearchService
+
+    ws=platform.workspaces.create(name="Malformed research",slug="malformed-research",actor_id="local-user")
+    cases=[
+        ("not-json-output-sensitive-marker",{"role":"planner","code":"invalid_json","field":"$","decode_position":0}),
+        ('{"objective":"output-sensitive-marker"}',{"role":"planner","code":"missing_field","field":"$.scope","expected_type":"string","actual_type":"missing"}),
+        ('{"objective":[],"scope":"one request","change_summary":"bounded"}',{"role":"planner","code":"wrong_type","field":"$.objective","expected_type":"string","actual_type":"array"}),
+    ]
+    request_ids=[]
+    for index,(output,expected) in enumerate(cases):
+        class InvalidOutputRuntime:
+            def run(self,request,progress,cancelled):
+                progress(RuntimeProgress(request.role,"fixture stage"))
+                return RuntimeResult(output)
+        runtime=platform.workspace(ws.id)
+        service=ResearchService(ws.id,runtime.workbench,tmp_path/"invalid"/str(index),InvalidOutputRuntime(),authorized_profile="invalid-fixture")
+        request=service.submit("local-user","Check a bounded transform","Processing","invalid-fixture",runtime_kind="cli",
+            budget={"max_minutes":1,"max_repair_attempts":0},autonomy="propose_only",baseline_id="base-v1",
+            data_spec={"dataset_id":"fixture","sha256":"31"*32,"expected_outputs":["processed.csv"]})
+        failed=service.run_fixture_or_authorized(request["id"])
+        assert failed["status"]=="FAILED" and failed["output_diagnostic"]==expected
+        assert failed["stages"][-1]["stage"]=="planner" and failed["stages"][-1]["state"]=="FAILED"
+        assert "output-sensitive-marker" not in json.dumps(failed)
+        request_ids.append(request["id"])
+
+    with TestClient(create_app(platform=platform),base_url="http://127.0.0.1",client=("127.0.0.1",50133)) as client:
+        for request_id,(_,expected) in zip(request_ids,cases):
+            persisted=client.get(f"/v1/workspaces/{ws.id}/requests/{request_id}")
+            assert persisted.status_code==200
+            assert persisted.json()["output_diagnostic"]==expected
 
 
 def test_research_runtime_rejects_path_escape_and_never_creates_it(platform,tmp_path):
@@ -108,7 +149,7 @@ def test_research_runtime_rejects_path_escape_and_never_creates_it(platform,tmp_
     class Traversal(FixtureRuntime):
         def run(self,request,progress,cancelled):
             progress(RuntimeProgress(request.role,"fixture"))
-            if request.role=="planner":return RuntimeResult('{"objective":"x"}')
+            if request.role=="planner":return RuntimeResult('{"objective":"x","scope":"one request","change_summary":"bounded proposal"}')
             if request.role=="coder":return RuntimeResult("x",files={"../escape.py":b"pass\n"})
             return RuntimeResult('{}')
     ws=platform.workspaces.create(name="Traversal research",slug="traversal-research",actor_id="local-user")
@@ -181,10 +222,50 @@ def test_codex_jsonl_envelope_requires_completed_final_message_and_decodes_files
     else:raise AssertionError("model choice must be explicit")
 
 
+def test_codex_typed_research_payload_normalizes_to_runtime_result():
+    from agent_platform.ports.research_outputs import ResearchOutputValidationError, research_output_schema
+
+    def assert_strict_objects(schema):
+        if isinstance(schema,dict):
+            if schema.get("type")=="object":
+                properties=schema.get("properties",{})
+                assert schema.get("additionalProperties") is False
+                assert set(schema.get("required",[]))==set(properties)
+                for value in properties.values():assert_strict_objects(value)
+            if "items" in schema:assert_strict_objects(schema["items"])
+            if isinstance(schema.get("additionalProperties"),dict):assert_strict_objects(schema["additionalProperties"])
+
+    for role in ("planner","coder","analyst"):
+        assert_strict_objects(research_output_schema(role))
+    planner={"objective":"fixture","scope":"one task","change_summary":"bounded proposal"}
+    events=[{"type":"item.completed","item":{"type":"agent_message","text":json.dumps(planner)}},
+            {"type":"turn.completed"}]
+    result=parse_codex_jsonl("\n".join(json.dumps(event) for event in events).encode(),role="planner")
+    assert json.loads(result["text"])==planner and result["files"]=={}
+
+    coder={"files":[{"path":"src/a.py","content":"print('ok')\n"}]}
+    events=[{"type":"item.completed","item":{"type":"agent_message","text":json.dumps(coder)}},
+            {"type":"turn.completed"}]
+    result=parse_codex_jsonl("\n".join(json.dumps(event) for event in events).encode(),role="coder")
+    assert result["text"]=="" and base64.b64decode(result["files"]["src/a.py"])==b"print('ok')\n"
+    duplicate={"files":[{"path":"secret-file-7.py","content":"a"},{"path":"secret-file-7.py","content":"b"}]}
+    events=[{"type":"item.completed","item":{"type":"agent_message","text":json.dumps(duplicate)}},
+            {"type":"turn.completed"}]
+    try:parse_codex_jsonl("\n".join(json.dumps(event) for event in events).encode(),role="coder")
+    except ResearchOutputValidationError as exc:
+        assert exc.diagnostic()=={"role":"coder","code":"duplicate_file_path","field":"$.files",
+                                  "expected_type":"unique paths","actual_type":"duplicate path"}
+        assert "secret-file-7.py" not in json.dumps(exc.diagnostic())
+    else:raise AssertionError("duplicate paths must be rejected without echoing filenames")
+    analyst_schema=research_output_schema("analyst")
+    assert analyst_schema["required"]==["summary","recommendations","metrics"]
+    assert analyst_schema["properties"]["metrics"]["additionalProperties"] is False
+
+
 def test_codex_runtime_uses_explicit_readonly_native_cli_and_parses_final_result(tmp_path,monkeypatch):
     import io
     from agent_platform.infrastructure import agent_runtime
-    payload={"text":"{\"objective\":\"fixture\",\"scope\":\"one task\"}","files":{}}
+    payload={"objective":"fixture","scope":"one task","change_summary":"bounded proposal"}
     event_stream="\n".join(json.dumps(e) for e in [
         {"type":"thread.started","thread_id":"thread-fixture"},
         {"type":"item.completed","item":{"type":"agent_message","text":json.dumps(payload)}},
@@ -193,16 +274,25 @@ def test_codex_runtime_uses_explicit_readonly_native_cli_and_parses_final_result
     class FakeProcess:
         def __init__(self):self.stdout=io.BytesIO(event_stream);self.stderr=io.BytesIO(b"");self.returncode=0
         def poll(self):return self.returncode
-    def fake_popen(args,**kwargs):invoked.update(args=args,kwargs=kwargs);return FakeProcess()
+    def fake_popen(args,**kwargs):
+        invoked.update(args=args,kwargs=kwargs)
+        schema_path=Path(args[args.index("--output-schema")+1])
+        invoked["schema_path"]=schema_path
+        invoked["schema"]=json.loads(schema_path.read_text(encoding="utf-8"))
+        return FakeProcess()
     monkeypatch.setattr(agent_runtime.subprocess,"Popen",fake_popen)
     runtime=CodexCliRuntime("codex.exe","gpt-6-luna","max")
     result=runtime.run(RuntimeRequest("fixture","planner","safe fixture prompt",tmp_path),lambda _:None,lambda:False)
-    assert result.text==payload["text"] and result.session_id=="thread-fixture"
+    assert json.loads(result.text)==payload and result.files=={} and result.session_id=="thread-fixture"
     args=invoked["args"]
     assert args[:3]==["codex.exe","exec","--json"] and "--ephemeral" in args
     assert args[args.index("--sandbox")+1]=="read-only"
     assert args[args.index("--model")+1]=="gpt-6-luna"
     assert args[args.index("--config")+1]=='model_reasoning_effort="max"'
+    assert args[args.index("--output-schema")+1]==str(invoked["schema_path"])
+    assert invoked["schema"]["required"]==["objective","scope","change_summary"]
+    assert invoked["schema"]["properties"]["objective"]["type"]=="string"
+    assert "text" not in invoked["schema"]["properties"] and not invoked["schema_path"].exists()
     assert args[-1].endswith("safe fixture prompt") and invoked["kwargs"]["shell"] is False
     class FailedProcess(FakeProcess):
         def __init__(self):super().__init__();self.returncode=1
@@ -210,6 +300,50 @@ def test_codex_runtime_uses_explicit_readonly_native_cli_and_parses_final_result
     try:runtime.run(RuntimeRequest("fixture","planner","safe fixture prompt",tmp_path),lambda _:None,lambda:False)
     except RuntimeError as exc:assert "status 1" in str(exc)
     else:raise AssertionError("nonzero Codex CLI exit must reject even a complete event stream")
+
+    legacy_payload={"text":"legacy role result","files":{}}
+    legacy_stream="\n".join(json.dumps(e) for e in [
+        {"type":"item.completed","item":{"type":"agent_message","text":json.dumps(legacy_payload)}},
+        {"type":"turn.completed"}]).encode()
+    class LegacyProcess(FakeProcess):
+        def __init__(self):self.stdout=io.BytesIO(legacy_stream);self.stderr=io.BytesIO(b"");self.returncode=0
+    monkeypatch.setattr(agent_runtime.subprocess,"Popen",lambda args,**kwargs:(invoked.update(args=args,kwargs=kwargs) or LegacyProcess()))
+    legacy=runtime.run(RuntimeRequest("fixture","custom-role","legacy prompt",tmp_path),lambda _:None,lambda:False)
+    assert legacy.text=="legacy role result" and legacy.files=={}
+    assert "--output-schema" not in invoked["args"]
+
+
+def test_codex_coder_uses_strict_array_wire_and_normalizes_files_map(tmp_path,monkeypatch):
+    import io
+    from agent_platform.infrastructure import agent_runtime
+    from agent_platform.ports.research_outputs import research_role_instruction
+    wire={"files":[{"path":"src/job.py","content":"def run():\n    return 1\n"}]}
+    event_stream="\n".join(json.dumps(event) for event in [
+        {"type":"item.completed","item":{"type":"agent_message","text":json.dumps(wire)}},
+        {"type":"turn.completed"}]).encode()
+    observed={}
+    class FakeProcess:
+        def __init__(self):self.stdout=io.BytesIO(event_stream);self.stderr=io.BytesIO(b"");self.returncode=0
+        def poll(self):return self.returncode
+    def fake_popen(args,**kwargs):
+        observed.update(args=args,kwargs=kwargs)
+        schema_path=Path(args[args.index("--output-schema")+1])
+        observed["schema"]=json.loads(schema_path.read_text(encoding="utf-8"))
+        return FakeProcess()
+    monkeypatch.setattr(agent_runtime.subprocess,"Popen",fake_popen)
+    generic_prompt=research_role_instruction("coder")+"\n\nPropose a bounded source file."
+    result=CodexCliRuntime("codex.exe","gpt-6-luna","max").run(
+        RuntimeRequest("coder-fixture","coder",generic_prompt,tmp_path),lambda _:None,lambda:False)
+    file_schema=observed["schema"]["properties"]["files"]
+    item_schema=file_schema["items"]
+    assert file_schema["type"]=="array"
+    assert item_schema["properties"]=={"path":{"type":"string"},"content":{"type":"string"}}
+    assert item_schema["required"]==["path","content"] and item_schema["additionalProperties"] is False
+    assert result.text=="" and result.files=={"src/job.py":b"def run():\n    return 1\n"}
+    native_prompt=observed["args"][-1]
+    assert "required files array" in native_prompt
+    assert "path (a non-empty relative path string)" in native_prompt and "content (the complete UTF-8 file content string)" in native_prompt
+    assert "required files object" not in native_prompt and "base64" in native_prompt
 
 
 def test_api_adapter_sends_only_to_local_fixture_and_keeps_key_out_of_result(monkeypatch,tmp_path):
@@ -390,11 +524,11 @@ def test_bounded_syntax_repair_obeys_owner_repair_cap(platform,tmp_path):
         def __init__(self):self.codes=0
         def run(self,request,progress,cancelled):
             progress(RuntimeProgress(request.role,"fixture stage"))
-            if request.role=="planner":return RuntimeResult('{"objective":"repair syntax","scope":"one file"}')
+            if request.role=="planner":return RuntimeResult('{"objective":"repair syntax","scope":"one file","change_summary":"bounded syntax repair"}')
             if request.role=="coder":
                 self.codes+=1
                 return RuntimeResult("draft",files={"job.py":b"broken !!!\n" if self.codes==1 else b"def run():\n    return []\n"})
-            return RuntimeResult('{"summary":"Syntax repair passed; no run evidence.","recommendations":[]}')
+            return RuntimeResult('{"summary":"Syntax repair passed; no run evidence.","recommendations":[],"metrics":{}}')
     ws=platform.workspaces.create(name="Repair research",slug="research-repair",actor_id="local-user")
     runtime=OneRepair();workbench=platform.workspace(ws.id).workbench
     service=ResearchService(ws.id,workbench,tmp_path/"repair",runtime,authorized_profile="fixture")

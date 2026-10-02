@@ -419,6 +419,26 @@ Native Codex runtime follow-up, 2026-10-02 (local verification only):
 Remaining M4 acceptance boxes stay unchecked until G2 is supplied and the real selected CLI
 adapter, authorized job, measured/processing report lifecycle and independent validation pass.
 
+Native research output contract follow-up, 2026-10-03 (local verification only):
+
+- Added shared typed Planner/Coder/Analyst output schemas and matching role instructions. Codex Coder
+  uses a native `files` array of `{path, content}` objects because the generic file map is a dynamic
+  object. Every object in the native schemas has `additionalProperties: false` and every property is
+  required; no field is nullable. The native prompt describes the array wire form, then the adapter
+  normalizes it to the existing `RuntimeResult.files` byte map. Planner/Analyst objects normalize to
+  the existing `RuntimeResult.text` JSON contract. Unknown Codex roles retain the generic
+  `{text, files}` response format; the generic `RuntimeRequest`, shared service prompt, and other
+  runtime adapters are unchanged.
+- ResearchService validates Planner/Analyst output against those contracts and persists only a safe
+  diagnostic (role, stable code, whitelisted field path, and expected/actual type or JSON decode
+  position) on malformed output. The temporary-SQLite API test covers invalid JSON, missing fields,
+  wrong field types, and confirms model response text is not persisted in the diagnostic.
+- `python -m pytest agent_platform/tests/test_research.py -q`: **18 passed, 1 warning in 8.49 s**.
+- `python -m pytest agent_platform/tests -q`: **189 passed, 4 skipped, 1 warning in 152.06 s**.
+  The warning is the existing Starlette/httpx TestClient deprecation. All added persistence checks use
+  the test fixture's real temporary SQLite files. Runtime process coverage used a mocked CLI; no
+  installed Codex process, model/provider request, Kaggle job, or training run was started.
+
 ## M5 — team and maintenance
 
 - [ ] Shared Tailscale identity + owner/member/viewer/workspace/account grants, no owner fallback/actor spoof.

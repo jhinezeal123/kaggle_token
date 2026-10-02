@@ -1,0 +1,255 @@
+"""Small, shared output contracts for the three research roles."""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+
+RESEARCH_OUTPUT_SCHEMAS: dict[str, dict[str, Any]] = {
+    "planner": {
+        "type": "object",
+        "properties": {
+            "objective": {"type": "string"},
+            "scope": {"type": "string"},
+            "change_summary": {"type": "string"},
+        },
+        "required": ["objective", "scope", "change_summary"],
+        "additionalProperties": False,
+    },
+    "coder": {
+        "type": "object",
+        "properties": {
+            "files": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"},
+                    },
+                    "required": ["path", "content"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["files"],
+        "additionalProperties": False,
+    },
+    "analyst": {
+        "type": "object",
+        "properties": {
+            "summary": {"type": "string"},
+            "recommendations": {
+                "type": "array",
+                "items": {"type": "string"},
+            },
+            "metrics": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": False,
+            },
+        },
+        "required": ["summary", "recommendations", "metrics"],
+        "additionalProperties": False,
+    },
+}
+
+_ROLE_INSTRUCTIONS = {
+    "planner": (
+        "Return exactly one JSON object with required string fields objective, scope, and change_summary. "
+        "Do not add other fields, Markdown, or prose. Keep each field non-empty and within 4000 characters."
+    ),
+    "coder": (
+        "Return exactly one JSON object with a required files object. Each key is a relative proposed file path "
+        "and each value is the complete UTF-8 file content as a plain string, not base64. Return 1 to 100 files. "
+        "Do not add other fields, Markdown, or prose."
+    ),
+    "analyst": (
+        "Return exactly one JSON object with required fields summary (non-empty string), recommendations "
+        "(array of at most 50 strings), and metrics (an empty object). Do not invent or report metric values: "
+        "there is no measured run evidence. Do not add other fields, Markdown, or prose."
+    ),
+}
+
+_ROLE_FIELDS = {
+    "planner": {
+        "required": ("objective", "scope", "change_summary"),
+        "types": {"objective": "string", "scope": "string", "change_summary": "string"},
+    },
+    "coder": {
+        "required": ("files",),
+        "types": {"files": "array"},
+    },
+    "analyst": {
+        "required": ("summary", "recommendations", "metrics"),
+        "types": {"summary": "string", "recommendations": "array", "metrics": "object"},
+    },
+}
+
+
+class ResearchOutputValidationError(ValueError):
+    """A safe, structured diagnostic for a malformed role output."""
+
+    def __init__(self, role: str, code: str, field: str, *,
+                 expected_type: str | None = None, actual_type: str | None = None,
+                 decode_position: int | None = None):
+        self.role = role
+        self.code = code
+        self.field = field
+        self.expected_type = expected_type
+        self.actual_type = actual_type
+        self.decode_position = decode_position
+        super().__init__(f"{role} output validation failed ({code})")
+
+    def diagnostic(self) -> dict[str, Any]:
+        value: dict[str, Any] = {"role": self.role, "code": self.code, "field": self.field}
+        if self.decode_position is not None:
+            value["decode_position"] = self.decode_position
+        else:
+            value["expected_type"] = self.expected_type
+            value["actual_type"] = self.actual_type
+        return value
+
+
+def research_output_schema(role: str) -> dict[str, Any] | None:
+    """Return the typed schema for a research role, or None for other runtime roles."""
+    return RESEARCH_OUTPUT_SCHEMAS.get(role)
+
+
+def research_role_instruction(role: str) -> str:
+    return _ROLE_INSTRUCTIONS.get(role, "")
+
+
+def structured_role_instruction(role: str) -> str:
+    """Describe the native structured-output wire shape without changing role semantics."""
+    if role == "coder":
+        return (
+            "Return exactly one JSON object with a required files array. Each item must contain exactly "
+            "path (a non-empty relative path string) and content (the complete UTF-8 file content string); "
+            "both fields are required and no other item fields are allowed. Return 1 to 100 items with unique paths. "
+            "This array is the native wire form for the existing RuntimeResult.files path-to-bytes map; do not "
+            "return a files object or base64 content. Do not add other top-level fields, Markdown, or prose."
+        )
+    return research_role_instruction(role)
+
+
+def structured_role_prompt(role: str, prompt: str) -> str:
+    """Replace the generic role instruction with its native structured-output wire form."""
+    generic = research_role_instruction(role)
+    structured = structured_role_instruction(role)
+    if not structured:
+        return prompt
+    if generic and prompt.startswith(generic):
+        return structured + prompt[len(generic):]
+    return f"{structured}\n\n{prompt}"
+
+
+def coder_wire_files(value: dict[str, Any]) -> dict[str, str]:
+    """Normalize the strict native Coder array into the shared semantic file mapping."""
+    return {item["path"]: item["content"] for item in value["files"]}
+
+
+def parse_research_output(role: str, text: str) -> dict[str, Any]:
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ResearchOutputValidationError(role, "invalid_json", "$", decode_position=exc.pos) from None
+    return validate_research_output(role, value)
+
+
+def validate_research_output(role: str, value: Any) -> dict[str, Any]:
+    """Validate only the known, narrow Planner/Coder/Analyst contracts."""
+    contract = _ROLE_FIELDS.get(role)
+    if contract is None:
+        if not isinstance(value, dict):
+            raise ResearchOutputValidationError(role, "wrong_type", "$", expected_type="object",
+                                                actual_type=_type_name(value))
+        return value
+    if not isinstance(value, dict):
+        raise ResearchOutputValidationError(role, "wrong_type", "$", expected_type="object",
+                                            actual_type=_type_name(value))
+    required = contract["required"]
+    types = contract["types"]
+    for key in required:
+        if key not in value:
+            raise ResearchOutputValidationError(role, "missing_field", _field_path(role, key),
+                                                expected_type=types[key], actual_type="missing")
+    allowed = set(types)
+    if set(value) - allowed:
+        raise ResearchOutputValidationError(role, "unexpected_field", "$",
+                                            expected_type="object with declared fields", actual_type="object")
+    for key, expected in types.items():
+        if key not in value:
+            continue
+        item = value[key]
+        if _type_name(item) != expected:
+            raise ResearchOutputValidationError(role, "wrong_type", _field_path(role, key),
+                                                expected_type=expected, actual_type=_type_name(item))
+    if role == "coder":
+        files = value["files"]
+        if len(files) < 1 or len(files) > 100:
+            raise ResearchOutputValidationError(role, "invalid_file_count", "$.files",
+                                                expected_type="array with 1 to 100 entries",
+                                                actual_type="empty array" if not files else "array")
+        seen_paths: set[str] = set()
+        for index, entry in enumerate(files):
+            entry_path = f"$.files[{index}]"
+            if not isinstance(entry, dict):
+                raise ResearchOutputValidationError(role, "wrong_type", entry_path,
+                                                    expected_type="object", actual_type=_type_name(entry))
+            for key in ("path", "content"):
+                if key not in entry:
+                    raise ResearchOutputValidationError(role, "missing_field", f"{entry_path}.{key}",
+                                                        expected_type="string", actual_type="missing")
+            if set(entry) - {"path", "content"}:
+                raise ResearchOutputValidationError(role, "unexpected_field", entry_path,
+                                                    expected_type="object with declared fields", actual_type="object")
+            for key in ("path", "content"):
+                if not isinstance(entry[key], str):
+                    raise ResearchOutputValidationError(role, "wrong_type", f"{entry_path}.{key}",
+                                                        expected_type="string", actual_type=_type_name(entry[key]))
+            if not entry["path"]:
+                raise ResearchOutputValidationError(role, "invalid_path", f"{entry_path}.path",
+                                                    expected_type="non-empty string", actual_type="empty string")
+            if entry["path"] in seen_paths:
+                raise ResearchOutputValidationError(role, "duplicate_file_path", "$.files",
+                                                    expected_type="unique paths", actual_type="duplicate path")
+            seen_paths.add(entry["path"])
+    elif role == "analyst":
+        for index, recommendation in enumerate(value["recommendations"]):
+            if not isinstance(recommendation, str):
+                raise ResearchOutputValidationError(role, "wrong_type", f"$.recommendations[{index}]",
+                                                    expected_type="string", actual_type=_type_name(recommendation))
+        if value["metrics"]:
+            raise ResearchOutputValidationError(role, "metrics_not_allowed", "$.metrics",
+                                                expected_type="empty object", actual_type="non-empty object")
+    return value
+
+
+def _field_path(role: str, key: str) -> str:
+    if role == "planner" and key in {"objective", "scope", "change_summary"}:
+        return f"$.{key}"
+    if role == "coder" and key == "files":
+        return "$.files"
+    if role == "analyst" and key in {"summary", "recommendations", "metrics"}:
+        return f"$.{key}"
+    return "$"
+
+
+def _type_name(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, dict):
+        return "object"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    return "unknown"

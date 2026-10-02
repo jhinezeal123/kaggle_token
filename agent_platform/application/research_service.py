@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
 from agent_platform.ports.agent_runtime import AgentRuntime, RuntimeCancelled, RuntimePermissionRequired, RuntimeProgress, RuntimeRequest
+from agent_platform.ports.research_outputs import ResearchOutputValidationError, parse_research_output, research_role_instruction
 
 _ID=re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$")
 _TASKS={"TRAINING","EDA","Processing","Testing","Other"}
@@ -152,7 +153,7 @@ class ResearchService:
         deadline=time.monotonic()+int(req.get("budget",{}).get("max_minutes",5))*60
         try:
             plan=self._invoke(req,"planner",json.dumps(spec,sort_keys=True),source,cancelled,deadline)
-            plan_obj=self._json_object(plan.text,"plan")
+            plan_obj=parse_research_output("planner",plan.text)
             if set(plan_obj)-{"objective","scope","change_summary"} or not isinstance(plan_obj.get("objective"),str) or not isinstance(plan_obj.get("scope"),str):
                 raise ValueError("Agent plan must include objective and scope")
             if len(json.dumps(plan_obj))>8000 or _SECRET_TEXT.search(json.dumps(plan_obj)):
@@ -190,7 +191,7 @@ class ResearchService:
             self._record(req,"prepare_code","SUCCEEDED","Changes saved in request-isolated source",{"diff_path":str(patch_path.relative_to(self.artifact_root)),"diff_sha256":diff_digest,"files":sorted(changes)})
             self._record(req,"check_code","SUCCEEDED","Python compile check passed")
             analysis=self._invoke(req,"analyst",json.dumps({"plan":plan_obj,"diff":patch,"run_evidence":None},sort_keys=True),source,cancelled,deadline)
-            report=self._json_object(analysis.text,"analysis")
+            report=parse_research_output("analyst",analysis.text)
             if set(report)-{"summary","recommendations","metrics"} or not isinstance(report.get("summary"),str) or not isinstance(report.get("recommendations",[]),list):
                 raise ValueError("Agent analysis must include a summary and recommendation list")
             if len(report["summary"])>8000 or len(report.get("recommendations",[]))>50 or any(not isinstance(item,str) or len(item)>1000 for item in report.get("recommendations",[])):
@@ -208,6 +209,10 @@ class ResearchService:
             return self.workbench.update_request_progress(self.workspace_id,request_id,status="WAITING_USER",stage="permission",state="WAITING_USER",detail="Agent requested a permission decision.",fields={"waiting_reason":"Agent requested permission for an action.","required_action":"Review the exact requested action and authorize it before continuing."})
         except RuntimeCancelled:
             return self.workbench.update_request_progress(self.workspace_id,request_id,status="CANCELLED",stage="research",state="CANCELLED",detail="Agent cancellation was confirmed by the local runtime.",fields={"waiting_reason":"The local agent attempt was cancelled."})
+        except ResearchOutputValidationError as exc:
+            return self.workbench.update_request_progress(self.workspace_id,request_id,status="FAILED",stage=exc.role,state="FAILED",
+                detail=f"{exc.role} output rejected ({exc.code}).",fields={"waiting_reason":"A research role returned output that failed its declared contract.",
+                "output_diagnostic":exc.diagnostic()})
         except Exception as exc:
             return self.workbench.update_request_progress(self.workspace_id,request_id,status="FAILED",stage="research",state="FAILED",detail=f"Research stage failed ({type(exc).__name__}); review the request and retry explicitly.",fields={"waiting_reason":"Research stage failed; inspect persisted stage details."})
 
@@ -232,7 +237,9 @@ class ResearchService:
             self._record(req,event.stage,"RUNNING",event.message)
         remaining=int(deadline-time.monotonic())
         if remaining<=0:raise TimeoutError("Research request exceeded its policy time budget")
-        result=self.runtime.run(RuntimeRequest(req["id"],role,prompt,workdir,timeout_seconds=remaining),progress,cancelled)
+        instruction=research_role_instruction(role)
+        role_prompt=(f"{instruction}\n\n" if instruction else "")+prompt
+        result=self.runtime.run(RuntimeRequest(req["id"],role,role_prompt,workdir,timeout_seconds=remaining),progress,cancelled)
         if result.session_id:
             if len(result.session_id)>256 or _SECRET_TEXT.search(result.session_id):raise ValueError("Agent session identifier is invalid")
             current=self.workbench.get_request(self.workspace_id,req["id"])
@@ -244,13 +251,6 @@ class ResearchService:
         if not isinstance(stage,str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}",stage):stage="agent_progress"
         safe_detail=_SECRET_TEXT.sub("[redacted credential]",str(detail))[:1000]
         return self.workbench.update_request_progress(self.workspace_id,req["id"],status="RUNNING",stage=stage,state=state,detail=safe_detail,fields=fields)
-
-    @staticmethod
-    def _json_object(text,label):
-        try:value=json.loads(text)
-        except json.JSONDecodeError as exc:raise ValueError(f"Agent {label} response is not JSON") from exc
-        if not isinstance(value,dict):raise ValueError(f"Agent {label} response must be a JSON object")
-        return value
 
     @staticmethod
     def _files(result):
