@@ -27,6 +27,16 @@ class JobQueue:
         self.lease_seconds = lease_seconds
         self.max_attempts = max_attempts
 
+    def counts_by_state(self):
+        """Count durable jobs for this workspace without reading payloads or errors."""
+        counts = {"pending": 0, "running": 0, "done": 0, "failed": 0}
+        with self.session.connection() as connection:
+            rows = connection.execute("SELECT state,COUNT(*) AS count FROM jobs GROUP BY state").fetchall()
+        for row in rows:
+            if row["state"] in counts:
+                counts[row["state"]] = row["count"]
+        return counts
+
     def enqueue(self, kind, payload, *, dedup_key=None):
         job = Job(kind=kind, payload=payload)
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)

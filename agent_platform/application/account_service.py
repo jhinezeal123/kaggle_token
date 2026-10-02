@@ -68,6 +68,9 @@ class AccountService:
 
     def discovery_status(self) -> dict[str, Any]:
         rows = self.store.account_snapshots()
+        return self._discovery_status(rows)
+
+    def _discovery_status(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
         stale_errors = {row.get("discovery_error") for row in rows if row.get("stale") is True}
         error = self.discovery_error or (sorted(stale_errors)[0] if stale_errors else None)
         return {"state": "error" if error else "ready", "error": error,
@@ -92,6 +95,57 @@ class AccountService:
         if type(limit) is not int or not 1<=limit<=100:
             raise ValueError("Account refresh history limit is outside the supported bound")
         return self.store.account_refresh_jobs(limit)
+
+    def health_snapshot(self) -> dict[str, Any]:
+        """Summarize cached account freshness and recent refresh failures without discovery or I/O."""
+        snapshots = self.store.account_snapshots()
+        discovery = self._discovery_status(snapshots)
+        jobs = self.refresh_jobs(50)
+        states = {"pending": 0, "running": 0, "done": 0, "failed": 0}
+        failures = []
+        for job in jobs:
+            state = job.get("state")
+            if state in states:
+                states[state] += 1
+            if state == "failed" and len(failures) < 3:
+                message = job.get("error")
+                failures.append({
+                    "updated_at": job.get("updated_at"),
+                    "reason": message if message == _SAFE_REFRESH_ERROR else "A cached account refresh failed; open Connections for details.",
+                })
+        observed = []
+        for snapshot in snapshots:
+            value = snapshot.get("observed_at")
+            if isinstance(value, str):
+                try:
+                    parsed = datetime.fromisoformat(value)
+                except ValueError:
+                    continue
+                parsed = parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+                observed.append((parsed, value))
+        stale_count = sum(row.get("stale") is True for row in snapshots)
+        quota_stale_count = sum(row.get("quota_stale") is True for row in snapshots)
+        sessions_stale_count = sum(row.get("sessions_stale") is True for row in snapshots)
+        has_issue = bool(discovery.get("error") or stale_count or quota_stale_count or sessions_stale_count or states["failed"])
+        status = "degraded" if has_issue else "healthy" if snapshots and observed else "unknown"
+        return {
+            "status": status,
+            "discovery_state": discovery["state"],
+            "discovery_error": discovery["error"],
+            "account_count": len(snapshots),
+            "stale_account_count": stale_count,
+            "quota_stale_count": quota_stale_count,
+            "sessions_stale_count": sessions_stale_count,
+            "observed_snapshot_count": len(observed),
+            "oldest_observed_at": min(observed, key=lambda item: item[0])[1] if observed else None,
+            "newest_observed_at": max(observed, key=lambda item: item[0])[1] if observed else None,
+            "refresh_jobs": {
+                "sample_limit": 50,
+                "sampled_count": len(jobs),
+                "counts_by_state": states,
+                "recent_failures": failures,
+            },
+        }
 
     @staticmethod
     def _safe_snapshot(value: dict[str, Any], expected_ref: str) -> dict[str, Any]:

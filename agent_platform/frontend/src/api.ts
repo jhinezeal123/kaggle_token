@@ -32,6 +32,18 @@ export type KaggleAccount = {
 };
 export type AccountRefreshJob = {id:string;account_ref:string;state:string;error?:string|null;updated_at:string};
 
+export type WorkspaceHealth = {
+  workspace_id:string;checked_at:string;
+  coordinator:{status:string;running:boolean;last_successful_tick_at:string|null;last_failure_at:string|null;
+    last_failure_category:string|null;consecutive_failures:number;stale_after_seconds:number};
+  jobs:Record<"pending"|"running"|"done"|"failed",number>;
+  accounts:{status:string;reason?:string;discovery_state?:string;discovery_error?:string|null;account_count?:number;
+    stale_account_count?:number;quota_stale_count?:number;sessions_stale_count?:number;observed_snapshot_count?:number;
+    oldest_observed_at?:string|null;newest_observed_at?:string|null;refresh_jobs?:{
+      sample_limit:number;sampled_count:number;counts_by_state:Record<"pending"|"running"|"done"|"failed",number>;
+      recent_failures:Array<{updated_at:string|null;reason:string}>};};
+};
+
 export type Provider = {
   name: string;
   accounts: Array<{ account_ref: string; display_name: string; available: boolean; metadata: Record<string, unknown> }>;

@@ -437,6 +437,18 @@ adapter, authorized job, measured/processing report lifecycle and independent va
 - [ ] Authorized real Notion/W&B integration checks after owner grants; no secret in browser/exports.
 - [ ] Operator docs: setup/start/stop, CLI watch/follow, policy, troubleshooting, backup/restore.
 
+Local health projection checkpoint, 2026-10-02 (disposable temporary fixtures only):
+
+- Added owner-only `GET /v1/workspaces/{workspace_id}/health`; the existing public `/health` and CLI status remain unchanged. The endpoint authorizes the owner before resolving the selected workspace database. Missing databases return the existing recovery conflict and are not recreated.
+- Scheduler state distinguishes stopped/unavailable, never-ticked/unknown, healthy, stale, and degraded. It returns bounded timestamps, counts, and fixed failure categories without exception text. Workspace job counts query only the selected workspace and only state/count columns; unavailable storage fails instead of returning false zeroes. Local account health reads cached snapshots and bounded refresh history only; it never discovers files or refreshes accounts. Team mode reports that local account health is unavailable.
+- Settings includes a read-only health panel with loading/retry/error states, last-good snapshot retention, visible-page polling, stale/unknown/degraded status, and links to Connections and Runs. Workspace identity and effect generation guards reject late responses after a workspace switch. Redacted log history remains unimplemented, so the combined health/log checklist above stays unchecked.
+- `python -m pytest agent_platform/tests/test_health.py -q`: **4 passed**, with one existing Starlette `TestClient`/httpx deprecation warning. Cases cover deterministic scheduler unknown/failure/recovery/stale/stopped states, real temporary SQLite workspace isolation and cached-only account reads, owner/viewer authorization and missing-file non-recreation, plus memory queue state counts.
+- `npm.cmd ci --include=optional`: **26 packages installed, 0 vulnerabilities**. `npm.cmd run build`: passed TypeScript and Vite 8.3.1 (**191.65 kB JS / 20.65 kB CSS**).
+- Chromium desktop smoke against the built GUI and a mocked loopback API at 1440 x 1000: workspace A’s delayed health reply completed after switching to B but its 99 pending count never appeared; B showed 22 pending, stale coordinator/account status, retry guidance, and retained its last-good snapshot through a second mocked 503. Connections and Experiments/Runs navigation worked. Viewport/document/body widths were all 1440; zero uncaught page errors and two expected browser network-console messages from the mocked 503 responses. No real account, provider, or runtime calls were made.
+- `python -m pytest agent_platform/tests -q`: **176 passed, 3 skipped, 1 warning in 176.97 seconds**.
+  The warning is the existing Starlette `TestClient`/httpx deprecation. Skipped infrastructure
+  cases are recorded as skips, not passes.
+
 Local backup/restore checkpoint, 2026-10-02 (offline temporary files only):
 
 - `python -m agent_platform.apps.backup` provides the explicit backup/restore entrypoint. It composes

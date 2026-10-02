@@ -106,8 +106,15 @@ class InMemoryJobQueue:
         self._pending = deque()
         self._inflight: dict[str, Job] = {}
         self._quarantined: dict[str, Job] = {}
+        self._failed: dict[str, Job] = {}
         self._deduplicated: dict[str, Job] = {}
+        self._done_count = 0
         self._lock = Lock()
+
+    def counts_by_state(self):
+        with self._lock:
+            return {"pending": len(self._pending), "running": len(self._inflight),
+                    "done": self._done_count, "failed": len(self._failed) + len(self._quarantined)}
 
     def enqueue(self, kind: str, payload: dict, *, dedup_key: str | None = None) -> Job:
         job = Job(kind=kind, payload=deepcopy(payload))
@@ -143,6 +150,7 @@ class InMemoryJobQueue:
             if active is None or active.lease_token != job.lease_token:
                 raise ConflictError("Job lease expired or was reclaimed by another worker")
             self._inflight.pop(job.id)
+            self._done_count += 1
 
     def fail(self, job: Job, error: str, *, retry: bool = True) -> None:
         with self._lock:
@@ -154,6 +162,8 @@ class InMemoryJobQueue:
             if retry and job.kind != "run.submit":
                 active.lease_token = None
                 self._pending.append(active)
+            else:
+                self._failed[active.id] = deepcopy(active)
 
     def quarantine_submission(self, run_id: str, reason: str) -> None:
         with self._lock:
@@ -193,10 +203,16 @@ class InMemoryJobQueue:
                 if job.kind=="run.submit" and job.payload.get("run_id")==run_id)
             before+=sum(1 for job in self._inflight.values()
                 if job.kind=="run.submit" and job.payload.get("run_id")==run_id)
+            before+=sum(1 for job in self._failed.values()
+                if job.kind=="run.submit" and job.payload.get("run_id")==run_id)
             self._pending=deque(job for job in self._pending
                 if not (job.kind=="run.submit" and job.payload.get("run_id")==run_id))
             for job_id,job in list(self._inflight.items()):
                 if job.kind=="run.submit" and job.payload.get("run_id")==run_id:
                     self._inflight.pop(job_id,None)
+            for job_id,job in list(self._failed.items()):
+                if job.kind=="run.submit" and job.payload.get("run_id")==run_id:
+                    self._failed.pop(job_id,None)
             if self._quarantined.pop(run_id,None) is not None:before+=1
+            self._done_count+=before
             return before

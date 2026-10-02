@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 import json
 import logging
 from pathlib import Path
@@ -111,6 +112,23 @@ def create_app(*, platform=None, settings=None, github_identity=None):
                 "coordinator_lock": "held", "scheduler_running": current.scheduler.running,
                 "execution_enabled": True, "execution": "local recipes only",
                 "team_access_needs_live_validation": True}
+
+    @app.get("/v1/workspaces/{workspace_id}/health")
+    def workspace_health(workspace_id: str, request: Request, who: Actor = Depends(actor)):
+        current = request.app.state.platform
+        runtime, _ = scoped(request, workspace_id, who, owner=True)
+        accounts = (
+            current.accounts.health_snapshot()
+            if current.settings.auth_mode == "local"
+            else {"status": "unavailable", "reason": "Local account health is not available in team mode"}
+        )
+        return jsonable_encoder({
+            "workspace_id": workspace_id,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "coordinator": current.scheduler.health_snapshot(),
+            "jobs": runtime.jobs.counts_by_state(),
+            "accounts": accounts,
+        })
 
     def require_local_account_owner(current):
         if current.settings.auth_mode != "local":
