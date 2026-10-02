@@ -41,6 +41,12 @@ class AccountRefreshCreate(Payload):
     account_ref: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
+class TrackingBindCreate(Payload):
+    entity: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+    project: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+    remote_run_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+
+
 class ResumeCreate(Payload):
     additional_steps: int = Field(default=40, ge=1, le=10000)
 

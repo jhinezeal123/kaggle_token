@@ -328,7 +328,7 @@ def test_workspace_v6_database_migrates_request_idempotency_on_temporary_file(tm
                            (old_payload["id"],old_payload["workspace_id"],old_payload["created_at"],old_payload["updated_at"],json.dumps(old_payload,sort_keys=True)))
         connection.commit()
         schema.migrate_workspace(connection)
-        assert connection.execute("PRAGMA user_version").fetchone()[0]==7
+        assert connection.execute("PRAGMA user_version").fetchone()[0]==8
         columns={row[1] for row in connection.execute("PRAGMA table_info(requests)")}
         assert "idempotency_key" in columns
         indexes={row[1] for row in connection.execute("PRAGMA index_list(requests)")}

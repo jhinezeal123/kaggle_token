@@ -28,6 +28,7 @@ class Settings:
     codex_reasoning_effort: str = "max"
     codex_max_minutes: int = 5
     codex_max_repairs: int = 0
+    wandb_reader_enabled: bool = False
 
     def __post_init__(self):
         if self.busy_timeout_ms < 100 or self.busy_timeout_ms > 30000:
@@ -66,4 +67,5 @@ class Settings:
             codex_reasoning_effort=env.get("AGENT_CODEX_REASONING_EFFORT", "max"),
             codex_max_minutes=int(env.get("AGENT_CODEX_MAX_MINUTES", "5")),
             codex_max_repairs=int(env.get("AGENT_CODEX_MAX_REPAIRS", "0")),
+            wandb_reader_enabled=env.get("AGENT_WANDB_READER_ENABLED", "false").lower() == "true",
         )

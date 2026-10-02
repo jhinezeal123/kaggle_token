@@ -165,10 +165,26 @@ Notebook SDK sends metrics/checkpoint artifacts to the configured W&B project. I
 the environment's supported secret mechanism, never notebook cells/source bundles/logs. Remote telemetry
 and durable checkpoint upload require permitted outbound network access; offline runs retain metrics in
 outputs for later collection and cannot promise live external checkpoint availability.
-Backend W&B reader fetches
-summary/history/artifact metadata with account-scoped credentials, caches in workspace SQLite and serves
-GUI/CLI from the platform API. Browser does not call W&B with API keys. Provider exact status remains the
-execution authority; W&B liveness/status alone cannot confirm training success or cancellation.
+An optional owner-controlled backend reader binds one exact local run to an immutable W&B
+`entity/project/run_id` reference. Set `AGENT_WANDB_READER_ENABLED=true` and provide the server-only
+`AGENT_WANDB_API_KEY` only when the owner has explicitly enabled this read path. The flag defaults off;
+disabled cached reads do no SDK import or process launch. Install the optional, exact-pinned dependency
+with `python -m pip install -r requirements-wandb.txt`. Refresh is an explicit owner request; normal API
+reads use only the selected workspace's SQLite cache. The browser never receives a W&B key or chooses an
+endpoint, executable, or credential reference.
+The cached run response is a bounded preview: up to 500 newest history points, 1,000 summary values, and
+100 artifact metadata rows. `history_truncated`, `summary_truncated`, and `artifacts_truncated` describe
+those response windows; the complete cache remains in SQLite, and these flags are separate from the remote
+history-completion and artifact-continuation cursors. A paginated history view remains a later GUI checkpoint.
+
+The coordinator launches the pinned SDK only in a disposable child process with a hard deadline and
+whole-process cleanup. Complete sparse history uses `keys=None` and bounded raw step-range pages with
+overlap/upsert; sampled history is not presented as complete. Summary/history store finite numeric values
+only. Artifact reads keep one bounded page of allowlisted metadata and never download artifact files or
+persist signed URLs. A successful page batch and its cursor commit atomically; a timeout, rate limit,
+invalid response, or interruption preserves the previous cache/cursor and records a fixed safe category.
+W&B status remains telemetry only: local run/provider lifecycle is authoritative for execution success,
+failure, timeout, or cancellation.
 
 Read history incrementally using min_step with overlap, dedup by attempt/metric/step, and bounded pages.
 Sparse metrics logged at different steps must be queried separately or without an all-keys intersection.

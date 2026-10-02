@@ -63,6 +63,22 @@ class JobQueue:
                    WHERE state='running' AND kind!='run.submit' AND leased_until<=? AND attempts>=?""",
                 (_stamp(now), self.max_attempts),
             )
+            # A tracking refresh is a bounded read, but a lost worker lease
+            # still leaves its external request outcome ambiguous. Quarantine
+            # it; only a new owner request can create another refresh job.
+            connection.execute(
+                """UPDATE tracking_sync_state SET status='ERROR',active_job_id=NULL,
+                     last_attempt_at=?,error_category='INTERRUPTED'
+                   WHERE status IN ('QUEUED','RUNNING') AND active_job_id IN (
+                     SELECT id FROM jobs WHERE kind='tracking.refresh' AND state='running' AND leased_until<=?)""",
+                (_stamp(now), _stamp(now)),
+            )
+            connection.execute(
+                """UPDATE jobs SET state='failed',lease_token=NULL,leased_until=NULL,
+                     last_error='Tracking refresh interrupted; explicit refresh required'
+                   WHERE kind='tracking.refresh' AND state='running' AND leased_until<=?""",
+                (_stamp(now),),
+            )
             executable_clause = ""
             if require_execution:
                 executable_clause = " AND json_type(jobs.payload,'$.execution_spec')='object'"
@@ -162,7 +178,7 @@ class JobQueue:
     def fail(self, job, error, *, retry=True):
         # A submit may have reached an external provider before the worker
         # failed or lost its lease. Retrying here could create a duplicate run.
-        if job.kind == "run.submit":
+        if job.kind in {"run.submit", "tracking.refresh"}:
             retry = False
         retry = retry and job.attempts < self.max_attempts
         available = utcnow() + timedelta(seconds=min(2 ** job.attempts, 60)) if retry else None

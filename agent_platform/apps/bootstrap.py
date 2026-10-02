@@ -20,6 +20,7 @@ from agent_platform.application.run_execution_service import RunExecutionService
 from agent_platform.application.workspace_service import WorkspaceService
 from agent_platform.application.research_service import ResearchService
 from agent_platform.application.markdown_report import MarkdownReportExporter
+from agent_platform.application.tracking_service import TrackingService
 from agent_platform.infrastructure.agent_runtime import CodexCliRuntime
 from agent_platform.domain.events import DomainEvent
 from agent_platform.domain.enums import RunStatus
@@ -41,6 +42,8 @@ from agent_platform.infrastructure.persistence.repositories import (
 )
 from agent_platform.infrastructure.persistence.session import SQLiteSession
 from agent_platform.infrastructure.persistence.workbench import WorkbenchStore
+from agent_platform.infrastructure.persistence.tracking_cache import SQLiteTrackingCache
+from agent_platform.infrastructure.wandb_reader import WandbSdkProcessReader
 
 logger = logging.getLogger(__name__)
 
@@ -184,6 +187,7 @@ class WorkspaceRuntime:
     workbench: WorkbenchStore
     execution: RunExecutionService
     research: ResearchService
+    tracking: TrackingService
 
 
 class _WorkspaceEvents:
@@ -230,6 +234,11 @@ class Platform:
             project_root,identity_proof=self.kaggle_gate.identity_verified,
             quota_refresh=refresh_account_quota,
             launch_readiness=lambda account_ref: self.kaggle_gate.status(account_ref).get("ready") is True))
+        # Construction is inert. The SDK is only launched by an explicit
+        # owner-created tracking.refresh job when this default-off flag is on.
+        self.tracking_reader = WandbSdkProcessReader(enabled=settings.wandb_reader_enabled)
+        self._tracking_worker: Thread | None = None
+        self._tracking_worker_lock = Lock()
         self._account_workers: dict[str, Thread] = {}
         self._account_workers_lock = Lock()
         self._workers: dict[str, Thread] = {}
@@ -252,7 +261,9 @@ class Platform:
             self.catalog.reset_account_refresh_claims()
             self.accounts.discover_local()
             for workspace_id in self.catalog.ready_workspace_ids():
-                self.workspace(workspace_id).research.recover_interrupted()
+                runtime = self.workspace(workspace_id)
+                runtime.research.recover_interrupted()
+                runtime.tracking.recover_interrupted()
             if self.settings.auth_mode == "local":
                 self.catalog.ensure_user(self.settings.local_user, self.settings.local_user)
             self.scheduler.start()
@@ -281,7 +292,8 @@ class Platform:
         research = ResearchService(workspace_id, workbench, self.catalog.data_dir / "research",codex_runtime,
                                    authorized_profile=authorized_profile,max_minutes_cap=self.settings.codex_max_minutes,
                                    max_repair_cap=self.settings.codex_max_repairs)
-        return WorkspaceRuntime(session, experiments, runs, collaboration, events, jobs, run_repo, workbench, execution, research)
+        tracking = TrackingService(SQLiteTrackingCache(session), self.tracking_reader)
+        return WorkspaceRuntime(session, experiments, runs, collaboration, events, jobs, run_repo, workbench, execution, research, tracking)
 
     def close(self):
         self._stopping = True
@@ -294,8 +306,10 @@ class Platform:
             workers.extend(self._account_workers.values())
         with self._remote_monitor_lock:
             workers.extend(self._remote_monitor_workers.values())
+        if self._tracking_worker is not None:
+            workers.append(self._tracking_worker)
         for worker in workers:
-            worker.join(timeout=10)
+            worker.join(timeout=30 if worker is self._tracking_worker else 10)
         if any(worker.is_alive() for worker in workers):
             raise RuntimeError("Execution workers have not stopped; coordinator lock retained")
         self._initialized = False
@@ -419,6 +433,35 @@ class Platform:
     def _dispatch_jobs(self):
         if self._stopping:return
         with self._remote_monitor_lock:self._fill_remote_monitor_slots_locked()
+        # Tracking reads have one isolated lane so a slow optional SDK child
+        # cannot consume submit/cancel worker capacity.
+        with self._tracking_worker_lock:
+            if self._tracking_worker is not None and not self._tracking_worker.is_alive():
+                self._tracking_worker = None
+            if self._tracking_worker is None:
+                for workspace_id in self.catalog.ready_workspace_ids():
+                    try:
+                        tracking_runtime = self.workspace(workspace_id)
+                        tracking_job = tracking_runtime.jobs.dequeue(kind="tracking.refresh")
+                    except Exception:
+                        continue
+                    if tracking_job is None:
+                        continue
+                    worker = Thread(target=self._process_tracking_refresh, args=(tracking_runtime, tracking_job),
+                                    name=f"ailab-tracking-{tracking_job.payload.get('local_run_id','')[-8:]}", daemon=False)
+                    self._tracking_worker = worker
+                    try:
+                        worker.start()
+                    except BaseException:
+                        self._tracking_worker = None
+                        try:
+                            tracking_runtime.tracking.cache.fail_refresh(
+                                tracking_job.payload.get("local_run_id", ""), tracking_job.id,
+                                tracking_job.lease_token, "INTERRUPTED")
+                            tracking_runtime.jobs.fail(tracking_job, "Tracking worker could not start", retry=False)
+                        except Exception:
+                            pass
+                    break
         with self._account_workers_lock:
             self._account_workers={key:value for key,value in self._account_workers.items() if value.is_alive()}
             account_slots=max(0,2-len(self._account_workers))
@@ -450,6 +493,17 @@ class Platform:
                 thread=Thread(target=self._process_submission,args=(runtime,job),name=f"ailab-run-{job.payload.get('run_id','')[-8:]}",daemon=False)
                 with self._workers_lock:self._workers[job.id]=thread
                 thread.start();available-=1
+
+    @staticmethod
+    def _process_tracking_refresh(runtime, job):
+        succeeded = runtime.tracking.process_job(job)
+        try:
+            if succeeded:
+                runtime.jobs.ack(job)
+            else:
+                runtime.jobs.fail(job, "Bounded tracking refresh failed; inspect cached sync category", retry=False)
+        except Exception:
+            logger.warning("Tracking refresh settlement failed; restart recovery will quarantine its cache state")
 
     def _spawn_monitor(self,runtime,run_id,handle,job,manifest_sha256,bundle_ref):
         key="resume:"+run_id

@@ -127,7 +127,7 @@ def _terminate_tree(child):
     except subprocess.TimeoutExpired:child.kill();child.wait(timeout=3)
     return True
 
-def _assign_suspended_to_job(process,name):
+def _assign_suspended_to_job(process,name,*,return_handle=False,memory_limit_bytes=None):
     import ctypes
     from ctypes import wintypes
     kernel=ctypes.WinDLL("kernel32",use_last_error=True)
@@ -143,10 +143,42 @@ def _assign_suspended_to_job(process,name):
     class EXTENDED(ctypes.Structure):
         _fields_=[("BasicLimitInformation",BASIC),("IoInfo",IO),("ProcessMemoryLimit",ctypes.c_size_t),("JobMemoryLimit",ctypes.c_size_t),("PeakProcessMemoryUsed",ctypes.c_size_t),("PeakJobMemoryUsed",ctypes.c_size_t)]
     limits=EXTENDED();limits.BasicLimitInformation.LimitFlags=0x00002000
+    if memory_limit_bytes is not None:
+        if type(memory_limit_bytes) is not int or memory_limit_bytes < 16 * 1024 * 1024:
+            kernel.CloseHandle(handle)
+            raise ValueError("Job Object memory limit must be at least 16 MiB")
+        limits.BasicLimitInformation.LimitFlags |= 0x00000200
+        limits.JobMemoryLimit=memory_limit_bytes
     if not kernel.SetInformationJobObject(handle,9,ctypes.byref(limits),ctypes.sizeof(limits)):
         error=ctypes.get_last_error();kernel.CloseHandle(handle);raise OSError(error,"Could not enable kill-on-close for standalone notebook Job Object")
     if not kernel.AssignProcessToJobObject(handle,wintypes.HANDLE(int(process._handle))):
         error=ctypes.get_last_error();kernel.CloseHandle(handle);raise OSError(error,"Could not contain standalone notebook runner")
+    # Existing notebook callers rely on the original None return. A bounded
+    # infrastructure child may opt in to retaining the exact Job handle so it
+    # can terminate descendants even after the primary process exits.
+    if return_handle:
+        return handle
+    # Preserve existing behavior: named Job Objects stay open for this
+    # supervisor's lifetime so KILL_ON_JOB_CLOSE does not fire prematurely.
+    return None
+
+
+def _terminate_job_handle(handle, exit_code=1):
+    """Terminate and close an exact retained Job Object handle (Windows only)."""
+    import ctypes
+    from ctypes import wintypes
+    kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+    kernel.TerminateJobObject.argtypes=[wintypes.HANDLE,wintypes.UINT];kernel.TerminateJobObject.restype=wintypes.BOOL
+    kernel.CloseHandle.argtypes=[wintypes.HANDLE];kernel.CloseHandle.restype=wintypes.BOOL
+    try:
+        if not kernel.TerminateJobObject(handle,exit_code):
+            error=ctypes.get_last_error()
+            # An already-empty/terminated Job can report failure; closing it
+            # still enforces KILL_ON_JOB_CLOSE for any remaining descendants.
+            if error not in (0, 5, 87):
+                raise OSError(error,"Could not terminate contained child Job Object")
+    finally:
+        kernel.CloseHandle(handle)
 
 def _resume_primary_thread(process):
     import ctypes

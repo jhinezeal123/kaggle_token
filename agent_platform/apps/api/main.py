@@ -23,7 +23,7 @@ from agent_platform.execution.bundle import RECIPES, load_verified, sha256
 from agent_platform.domain.enums import RunStatus
 from agent_platform.ports.errors import ApplicationError, ConflictError, NotFoundError, PermissionDeniedError
 from .auth import Actor, GitHubIdentity, actor, router as auth_router
-from .schemas import AskCreate, AccountRefreshCreate, CommentCreate, ExperimentCreate, MemberGrant, ResumeCreate, RunCreate, WorkspaceConfigUpdate, WorkspaceCreate
+from .schemas import AskCreate, AccountRefreshCreate, CommentCreate, ExperimentCreate, MemberGrant, ResumeCreate, RunCreate, TrackingBindCreate, WorkspaceConfigUpdate, WorkspaceCreate
 
 logger = logging.getLogger(__name__)
 
@@ -419,6 +419,22 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     def get_run(workspace_id: str, run_id: str, request: Request, who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who)
         return jsonable_encoder(rt.runs.require(run_id))
+
+    @app.get("/v1/workspaces/{workspace_id}/runs/{run_id}/tracking")
+    def tracking_snapshot(workspace_id: str, run_id: str, request: Request, who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who)
+        return jsonable_encoder(rt.tracking.snapshot(run_id))
+
+    @app.post("/v1/workspaces/{workspace_id}/runs/{run_id}/tracking/binding", status_code=201)
+    def bind_tracking_run(workspace_id: str, run_id: str, body: TrackingBindCreate,
+                          request: Request, who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who, write=True, owner=True)
+        return jsonable_encoder(rt.tracking.bind(run_id, body.entity, body.project, body.remote_run_id, who.id))
+
+    @app.post("/v1/workspaces/{workspace_id}/runs/{run_id}/tracking/refresh", status_code=202)
+    def refresh_tracking_run(workspace_id: str, run_id: str, request: Request, who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who, write=True, owner=True)
+        return jsonable_encoder(rt.tracking.request_refresh(run_id))
 
     @app.get("/v1/workspaces/{workspace_id}/runs/{run_id}/logs")
     def run_logs(workspace_id: str, run_id: str, request: Request, after: int = Query(0, ge=0), limit: int = Query(500, ge=1, le=1000), who: Actor = Depends(actor)):

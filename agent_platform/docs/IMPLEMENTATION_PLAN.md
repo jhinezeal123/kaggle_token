@@ -430,12 +430,25 @@ adapter, authorized job, measured/processing report lifecycle and independent va
 - [x] Backup actual DB + artifact manifest with workspace writes/jobs quiesced.
 - [x] Integrity/hash checks, restore into clean directory, real restart acceptance.
 - [x] Local Markdown export works; optional GitHub push remains unimplemented and requires separate authorization.
-- [ ] Backend W&B history/summary/artifacts reader with cursor overlap/sparse metric/stale-cache tests.
+- [x] Local backend W&B history/summary/artifacts reader with cursor overlap/sparse metric/stale-cache tests; authorized real project/key acceptance remains open below.
+- [ ] Owner-facing GUI for cached W&B telemetry and explicit refresh; keep remote sync state separate from local run execution state.
 - [ ] Notion competition data source, same IDs/notes/comments/metadata and collapsed delta log batches.
 - [ ] Durable sync versions/cursors, author mapping/conflicts, offline/restart and ambiguous write recovery.
 - [ ] 429/plan/payload errors surfaced; Notion/W&B outage does not block execution/cancellation.
 - [ ] Authorized real Notion/W&B integration checks after owner grants; no secret in browser/exports.
 - [ ] Operator docs: setup/start/stop, CLI watch/follow, policy, troubleshooting, backup/restore.
+
+Local W&B cached-reader backend checkpoint, 2026-10-02 (temporary SQLite/fake transport only):
+
+- Workspace schema v8 adds immutable per-run W&B bindings and per-workspace sync state, numeric summary/history, and paged artifact metadata cache. Refresh is an explicit owner-created durable job; normal reads are cache-only. A single tracking lane is separate from run submission/cancellation, stale leases are quarantined, and cache updates/cursors commit atomically only for the matching unexpired job lease.
+- Cached GET projections return at most 500 newest history points, 1,000 summary values, and 100 artifact metadata rows with explicit window-truncation flags. Full cache rows and upstream cursors remain intact; full history pagination belongs to the later GUI checkpoint.
+- The optional `wandb==0.30.0` dependency is in `requirements-wandb.txt`. Disabled mode does not load it or launch a child. Explicit reads use a disposable SDK subprocess, fixed API endpoint, isolated config/cache/home, bounded page/row/output/deadline limits, and complete sparse history (`keys=None`); artifacts are metadata-only. No remote account or project was used for these checks.
+- Focused validation: `python -m pytest agent_platform/tests/test_tracking.py agent_platform/tests/test_sqlite.py::test_workspace_v6_database_migrates_request_idempotency_on_temporary_file -q` — 10 passed, 1 optional-SDK skip, 1 Starlette/httpx deprecation warning.
+- Bounded-read regression after projection limits: `python -m pytest agent_platform/tests/test_tracking.py -q` — 9 passed, 1 optional-SDK skip, 1 Starlette/httpx deprecation warning. API fixture retains all 1,002 summary, 505 history, and 103 artifact rows while returning bounded previews and flags; indexed query plans need no temporary sort and GET makes no reader call.
+- Pinned SDK contract: isolated target containing exactly W&B 0.30.0; fake HistoryScan service API and fake artifact GraphQL transport; `PYTHONPATH=<isolated-target> python -m pytest agent_platform/tests/test_tracking.py::test_pinned_wandb_0300_private_scan_and_artifact_page_contract_without_network -q` — 1 passed, no login/network/Core startup.
+- Legacy regressions: `python test_sessions.py` — OK (0 fail); `python test_proxy_pool.py` — PASS, fake transport only.
+- Full platform validation after lease-fencing and bounded-read fixes: `python -m pytest agent_platform/tests -q` — 185 passed, 4 skipped, 1 Starlette/httpx deprecation warning (143.13s). Skips remain non-acceptance evidence; the pinned SDK contract is separately exercised in the isolated environment above.
+- Still open: owner-authorized real W&B project/key check, GUI cached telemetry/refresh controls, wider Notion/W&B offline and outage acceptance, and M5 overall.
 
 Local health projection checkpoint, 2026-10-02 (disposable temporary fixtures only):
 

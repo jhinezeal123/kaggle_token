@@ -1,7 +1,7 @@
 """Small, app-managed SQLite migrations using only Python's sqlite3 module."""
 
 CATALOG_VERSION = 3
-WORKSPACE_VERSION = 7
+WORKSPACE_VERSION = 8
 
 
 def _migrate(connection, steps, target_version: int) -> None:
@@ -181,6 +181,52 @@ WORKSPACE_MIGRATIONS = [
     [
         "ALTER TABLE requests ADD COLUMN idempotency_key TEXT",
         "CREATE UNIQUE INDEX requests_idempotency ON requests(workspace_id,idempotency_key) WHERE idempotency_key IS NOT NULL",
+    ],
+    [
+        """CREATE TABLE tracking_bindings (
+            local_run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+            entity TEXT NOT NULL,
+            project TEXT NOT NULL,
+            remote_run_id TEXT NOT NULL,
+            bound_by TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE(entity,project,remote_run_id)
+        )""",
+        """CREATE TABLE tracking_sync_state (
+            local_run_id TEXT PRIMARY KEY REFERENCES tracking_bindings(local_run_id) ON DELETE CASCADE,
+            status TEXT NOT NULL CHECK(status IN ('IDLE','QUEUED','RUNNING','READY','ERROR')),
+            active_job_id TEXT,
+            history_traversed_end INTEGER NOT NULL DEFAULT 0 CHECK(history_traversed_end >= 0),
+            history_complete INTEGER NOT NULL DEFAULT 0 CHECK(history_complete IN (0,1)),
+            artifact_cursor TEXT,
+            artifact_has_more INTEGER NOT NULL DEFAULT 1 CHECK(artifact_has_more IN (0,1)),
+            last_attempt_at TEXT,
+            last_success_at TEXT,
+            error_category TEXT
+        )""",
+        """CREATE TABLE tracking_metrics (
+            local_run_id TEXT NOT NULL REFERENCES tracking_bindings(local_run_id) ON DELETE CASCADE,
+            source TEXT NOT NULL CHECK(source IN ('summary','history')),
+            metric_key TEXT NOT NULL,
+            step INTEGER NOT NULL,
+            value REAL NOT NULL CHECK(value=value AND abs(value)<1.0e308),
+            PRIMARY KEY(local_run_id,source,metric_key,step)
+        )""",
+        """CREATE TABLE tracking_artifacts (
+            local_run_id TEXT NOT NULL REFERENCES tracking_bindings(local_run_id) ON DELETE CASCADE,
+            remote_artifact_id TEXT NOT NULL,
+            artifact_type TEXT,
+            name TEXT,
+            version TEXT,
+            state TEXT,
+            size_bytes INTEGER CHECK(size_bytes IS NULL OR size_bytes>=0),
+            digest TEXT,
+            created_at TEXT,
+            PRIMARY KEY(local_run_id,remote_artifact_id)
+        )""",
+        "CREATE INDEX tracking_metrics_by_run ON tracking_metrics(local_run_id,source,step,metric_key)",
+        "CREATE INDEX tracking_artifacts_by_run ON tracking_artifacts(local_run_id,created_at)",
+        "CREATE UNIQUE INDEX tracking_refresh_active ON jobs(json_extract(payload,'$.local_run_id')) WHERE kind='tracking.refresh' AND state IN ('pending','running')",
     ],
 ]
 
