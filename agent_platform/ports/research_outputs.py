@@ -6,6 +6,40 @@ import json
 from typing import Any
 
 
+EDITABLE_WORKLOAD_RUNNER_REFERENCE: dict[str, Any] = {
+    "context_fields": [
+        "config", "input_dir", "output_dir", "run_id", "source_sha256", "data_sha256", "inputs",
+        "task_subtype", "result_schema", "evaluation_sha256", "compatibility_sha256", "environment",
+        "resume_state",
+    ],
+    "environment_fields": ["python", "device", "amp"],
+    "output_directory": {
+        "run": "context['output_dir'] is already the bundle/output directory; write files directly there.",
+        "preflight": "preflight(context) receives the same context fields plus preflight=True, with temporary input_dir/output_dir paths rather than final bundle paths.",
+        "pinned_path_rule": "For pinned output/NAME, write NAME under context['output_dir'] and return path NAME; the runner adds the output/ prefix when recording the artifact.",
+        "artifact_paths": "Each artifacts item uses a safe relative path under context['output_dir']; never return an absolute path or append another output/ directory.",
+    },
+    "preflight_result": {
+        "required": {"passed": True},
+        "optional_fields": {"scope": "object", "checks": "object"},
+    },
+    "run_result": {
+        "required_fields": {"measurements": "object", "payload": "object", "artifacts": "array of {kind, path} objects"},
+        "etc_processing_example": {
+            "measurements": {},
+            "payload": {"rows": 3, "synthetic": False},
+            "artifacts": [
+                {"kind": "dataset", "path": "processed.csv"},
+                {"kind": "summary", "path": "summary.json"},
+                {"kind": "report", "path": "report.json"},
+            ],
+        },
+        "etc_processing_rules": "ETC Processing requires dataset, summary and report artifacts plus integer payload.rows and boolean payload.synthetic. Measurements stay empty; do not report metrics or an official score. Preserve the request's pinned expected_outputs; the normal request pins output/processed.csv and output/report.json, and summary.json is also required by result_schema.",
+    },
+    "proposal_validation": "The research proposal path performs Python syntax and AST structure checks only; it does not execute proposed source or establish runtime acceptance.",
+}
+
+
 RESEARCH_OUTPUT_SCHEMAS: dict[str, dict[str, Any]] = {
     "planner": {
         "type": "object",
@@ -68,7 +102,10 @@ _ROLE_INSTRUCTIONS = {
         "the root workload.py module and only optional Python helpers under source/. The workload module must "
         "define preflight(context) and run(context). Do not return a notebook, documentation, or other non-Python "
         "file. Each key is a relative proposed file path and each value is its complete source as a plain string, "
-        "not base64. Do not add other fields, Markdown, or prose."
+        "not base64. For Processing requests, follow the supplied runner_contract reference for the exact runner "
+        "context, output directory, preflight response and run-result envelope. Do not claim the proposed source "
+        "was executed or runtime-verified. "
+        "Do not add other fields, Markdown, or prose."
     ),
     "analyst": (
         "Return exactly one JSON object with required fields summary (non-empty string), recommendations "
@@ -136,6 +173,9 @@ def structured_role_instruction(role: str) -> str:
             "Each item must contain exactly "
             "path (a non-empty relative path string) and content (the complete UTF-8 file content string); "
             "both fields are required and no other item fields are allowed. Return 1 to 100 items with unique paths. "
+            "For Processing requests, follow the supplied runner_contract reference for the exact runner context, "
+            "output directory, preflight response and run-result envelope. Do not claim the proposed source was "
+            "executed or runtime-verified. "
             "This array is the native wire form for the existing RuntimeResult.files path-to-bytes map; do not "
             "return a files object or base64 content. Do not add other top-level fields, Markdown, or prose."
         )

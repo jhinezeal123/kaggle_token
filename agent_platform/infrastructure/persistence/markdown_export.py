@@ -219,6 +219,16 @@ class LocalMarkdownExporter:
                 "comparability": report_raw.get("comparability", "unknown"),
                 "measured_run_id": report_raw.get("measured_run_id", "unknown"),
             }
+            evidence_raw = report_raw.get("evidence")
+            if (isinstance(evidence_raw, dict)
+                    and evidence_raw.get("source_validation") == "static_syntax_and_ast_only"
+                    and type(evidence_raw.get("source_executed")) is bool
+                    and type(evidence_raw.get("runtime_verified")) is bool):
+                report["evidence"] = {
+                    "source_validation": "static_syntax_and_ast_only",
+                    "source_executed": evidence_raw["source_executed"],
+                    "runtime_verified": evidence_raw["runtime_verified"],
+                }
             diff_path = report_raw.get("code_diff")
             digest = report_raw.get("diff_sha256")
             if diff_path:

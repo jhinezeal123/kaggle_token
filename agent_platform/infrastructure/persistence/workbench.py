@@ -70,6 +70,10 @@ class WorkbenchStore:
         allowed_state={"PENDING","RUNNING","SUCCEEDED","FAILED","CANCELLED","WAITING_USER","SKIPPED"}
         if status not in allowed_status or state not in allowed_state:
             raise ValueError("Invalid research request transition")
+        reconciled_state={"WAITING_USER":"WAITING_USER","SUCCEEDED":"SUCCEEDED",
+                          "FAILED":"FAILED","CANCELLED":"CANCELLED"}.get(status)
+        if reconciled_state and state=="RUNNING":
+            raise ValueError("A settled research request cannot leave a running stage")
         if {"id","workspace_id","created_by","text","task_kind","agent_profile","created_at"}.intersection(fields or {}):
             raise ValueError("Request progress cannot replace request identity")
         now=_now()
@@ -81,6 +85,9 @@ class WorkbenchStore:
             payload.update({"status":status,"updated_at":now})
             db.execute("UPDATE requests SET updated_at=?,payload=? WHERE id=? AND workspace_id=?",
                        (now,json.dumps(payload,sort_keys=True,allow_nan=False),request_id,workspace_id))
+            if reconciled_state:
+                db.execute("UPDATE request_stages SET state=?,updated_at=? WHERE request_id=? AND state='RUNNING'",
+                           (reconciled_state,now,request_id))
             stage_payload=json.dumps({"detail":str(detail)[:1000]},sort_keys=True)
             existing=db.execute("SELECT id FROM request_stages WHERE request_id=? AND stage=?",(request_id,stage)).fetchone()
             if existing:

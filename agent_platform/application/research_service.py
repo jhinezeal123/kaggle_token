@@ -10,8 +10,8 @@ from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
 from agent_platform.ports.agent_runtime import AgentRuntime, RuntimeCancelled, RuntimePermissionRequired, RuntimeProgress, RuntimeRequest
-from agent_platform.ports.research_outputs import (ResearchOutputValidationError, parse_research_output,
-    research_role_instruction, validate_editable_workload_files)
+from agent_platform.ports.research_outputs import (EDITABLE_WORKLOAD_RUNNER_REFERENCE, ResearchOutputValidationError,
+    parse_research_output, research_role_instruction, validate_editable_workload_files)
 
 _ID=re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$")
 _TASKS={"TRAINING","EDA","Processing","Testing","Other"}
@@ -175,6 +175,8 @@ class ResearchService:
                                  "helper_python_modules":"source/*.py",
                                  "run_result":{"measurements":"empty for ETC; only registered values for TRAINING",
                                      "artifacts":"list of required output files under context['output_dir']"}}}
+                if req["task_kind"]=="Processing":
+                    code_prompt["runner_contract"]=EDITABLE_WORKLOAD_RUNNER_REFERENCE
                 code=self._invoke(req,"coder",json.dumps(code_prompt,sort_keys=True),source,cancelled,deadline)
                 changes=self._files(code)
                 for relative,content in changes.items():
@@ -207,12 +209,13 @@ class ResearchService:
                 if candidate.is_symlink() or source not in candidate.resolve().parents:
                     raise ValueError("Isolated code tree contains a symlink or escaped file")
             diff_files={candidate.relative_to(source).as_posix():candidate.read_bytes() for candidate in source.rglob("*.py")}
-            patch="\n".join(f"FILE {name}\n"+data.decode("utf-8",errors="replace") for name,data in sorted(diff_files.items()))
+            patch="\n".join(f"FILE {name}\n"+data.decode("utf-8").replace("\r\n","\n").replace("\r","\n") for name,data in sorted(diff_files.items()))
             if not patch.strip():
                 raise ResearchOutputValidationError("coder","empty_proposal_diff","$.files",
                     expected_type="non-empty Python source diff",actual_type="empty diff")
-            patch_path=root/"proposed.diff";patch_path.write_text(patch,encoding="utf-8")
-            diff_digest=hashlib.sha256(patch.encode("utf-8")).hexdigest()
+            patch_bytes=patch.encode("utf-8")
+            patch_path=root/"proposed.diff";patch_path.write_bytes(patch_bytes)
+            diff_digest=hashlib.sha256(patch_bytes).hexdigest()
             self._record(req,"prepare_code","SUCCEEDED","Changes saved in request-isolated source",{"diff_path":str(patch_path.relative_to(self.artifact_root)),"diff_sha256":diff_digest,"files":sorted(changes)})
             self._record(req,"check_code","SUCCEEDED","Python compile check passed")
             analysis=self._invoke(req,"analyst",json.dumps({"plan":plan_obj,"diff":patch,"run_evidence":None},sort_keys=True),source,cancelled,deadline)
@@ -225,7 +228,9 @@ class ResearchService:
                 raise ValueError("Analysis appears to contain a credential or private key")
             if report.get("metrics",{}) not in ({},None):
                 raise ValueError("Metrics require a measured run result; no run evidence is available")
-            report["evidence"]={"code_check":"passed","measured_run_id":None,"metrics_available":False}
+            report["evidence"]={"code_check":"passed","source_validation":"static_syntax_and_ast_only",
+                                "source_executed":False,"runtime_verified":False,
+                                "measured_run_id":None,"metrics_available":False}
             report["comparability"]="UNVERIFIED";report["measured_run_id"]=None
             report["code_diff"]=str(patch_path.relative_to(self.artifact_root))
             report["diff_sha256"]=diff_digest
@@ -270,6 +275,7 @@ class ResearchService:
             current=self.workbench.get_request(self.workspace_id,req["id"])
             sessions=list(current.get("agent_sessions",[]));sessions.append({"role":role,"session_id":result.session_id})
             self._record(req,f"{role}_session","SUCCEEDED","Agent session identity persisted",{"agent_sessions":sessions})
+        self._record(req,role,"SUCCEEDED",f"{role} role completed")
         return result
 
     def _record(self, req,stage,state,detail,fields=None):

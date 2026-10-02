@@ -1185,13 +1185,30 @@ def test_processing_result_marks_real_input_not_synthetic(tmp_path):
 
 @pytest.mark.parametrize("subtype,required",[("EDA",{"summary","report"}),("Processing",{"dataset","summary","report"}),("Testing",{"test-results","report"}),("Other",{"task-output","report"})])
 def test_etc_subtypes_emit_distinct_pinned_output_contracts(tmp_path,subtype,required):
+    from agent_platform.execution import runner
+    from agent_platform.ports.research_outputs import EDITABLE_WORKLOAD_RUNNER_REFERENCE
+
     run_id="run_"+hashlib.sha256(subtype.encode()).hexdigest()[:32]
-    spec=_spec(run_id,recipe="etc.processing_csv",task_subtype=subtype,preflight=False)
+    spec=_spec(run_id,recipe="etc.processing_csv",task_subtype=subtype)
     bundle,digest=create_bundle(tmp_path/"artifacts",run_id,spec,project_root=PROJECT)
+    manifest=load_verified(bundle,digest)
+    context=runner._context(bundle,manifest,(bundle/"output").resolve())
+    assert list(context)==EDITABLE_WORKLOAD_RUNNER_REFERENCE["context_fields"]
+    assert context["output_dir"]==(bundle/"output").resolve()
+    assert list(context["environment"])==EDITABLE_WORKLOAD_RUNNER_REFERENCE["environment_fields"]
     result=execute_bundle(bundle,digest)
     assert result["result_schema"]["task_subtype"]==subtype
     assert required.issubset({item["kind"] for item in result["artifacts"]})
     assert not result["measurements"] and result["payload"]
+    if subtype=="Processing":
+        assert result["payload"]=={"rows":100,"synthetic":True}
+        outputs={item["path"]:item["kind"] for item in result["artifacts"]}
+        assert {"output/processed.csv":"dataset","output/summary.json":"summary",
+                "output/report.json":"report"}.items()<=outputs.items()
+        assert not (bundle/"output"/"output").exists()
+        assert json.loads((bundle/"output"/"preflight.json").read_text(encoding="utf-8"))["measurements"]["passed"] is True
+        checked=validate_result(bundle/"output"/"result.json",digest)
+        assert checked["payload"]==result["payload"] and checked["measurements"]=={}
 
 def test_killed_training_attempt_resumes_to_uninterrupted_result(tmp_path):
     source=PROJECT/"agent_platform"/"workloads"/"training_linear.py"

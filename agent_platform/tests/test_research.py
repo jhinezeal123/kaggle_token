@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -86,8 +87,9 @@ def run(context):
 
 
 class FixtureRuntime:
-    def __init__(self):
+    def __init__(self,coder_source=VALID_ETC_WORKLOAD):
         self.prompts={}
+        self.coder_source=coder_source
 
     def run(self, request, progress, cancelled):
         self.prompts[request.role]=request.prompt
@@ -97,7 +99,7 @@ class FixtureRuntime:
         if request.role=="analyst":assert "metrics (an empty object)" in request.prompt
         progress(RuntimeProgress(request.role,"fixture stage completed"))
         if request.role=="planner":return RuntimeResult(json.dumps({"objective":"inspect processing output","scope":"one request","change_summary":"prepare a bounded processing proposal"}),session_id="fixture-plan")
-        if request.role=="coder":return RuntimeResult("prepared",files={"workload.py":VALID_ETC_WORKLOAD},session_id="fixture-code")
+        if request.role=="coder":return RuntimeResult("prepared",files={"workload.py":self.coder_source},session_id="fixture-code")
         return RuntimeResult(json.dumps({"summary":"Code parses; no measured execution is available.","metrics":{},"recommendations":[]}),session_id="fixture-analysis")
 
 
@@ -105,7 +107,7 @@ def test_processing_request_runs_fixture_pipeline_in_isolated_diff_without_score
     from agent_platform.application.research_service import ResearchService
     ws=platform.workspaces.create(name="Processing research",slug="processing-research",actor_id="local-user")
     runtime=platform.workspace(ws.id)
-    fixture=FixtureRuntime()
+    fixture=FixtureRuntime(VALID_ETC_WORKLOAD.replace(b"\n",b"\r\n"))
     service=ResearchService(ws.id,runtime.workbench,tmp_path/"research",fixture,authorized_profile="fixture-acp")
     runs_before=[(item.id,item.status.value) for item in runtime.runs.list(workspace_id=ws.id)]
     req=service.submit("local-user","Inspect a data transform","Processing","fixture-acp",runtime_kind="cli",
@@ -120,16 +122,25 @@ def test_processing_request_runs_fixture_pipeline_in_isolated_diff_without_score
     done=service.run_fixture_or_authorized(req["id"])
     assert done["status"]=="SUCCEEDED"
     assert done["report"]["comparability"]=="UNVERIFIED" and done["report"]["measured_run_id"] is None
+    assert done["report"]["evidence"]=={"code_check":"passed","source_validation":"static_syntax_and_ast_only",
+        "source_executed":False,"runtime_verified":False,"measured_run_id":None,"metrics_available":False}
     assert [item["session_id"] for item in done["agent_sessions"]]==["fixture-plan","fixture-code","fixture-analysis"]
     assert [item["role"] for item in done["agent_sessions"]]==["planner","coder","analyst"]
     assert done["report"].get("metrics",{})=={}
+    assert all(item["state"]!="RUNNING" for item in done["stages"])
+    assert {item["stage"]:item["state"] for item in done["stages"]}["analyst"]=="SUCCEEDED"
     diff=tmp_path/"research"/req["id"]/"proposed.diff"
-    assert diff.is_file() and diff.stat().st_size>0 and "FILE workload.py" in diff.read_text()
+    diff_bytes=diff.read_bytes()
+    assert diff_bytes and b"FILE workload.py" in diff_bytes
+    assert b"\r\n" not in diff_bytes
+    assert hashlib.sha256(diff_bytes).hexdigest()==done["report"]["diff_sha256"]
     assert (tmp_path/"research"/req["id"]/"source"/"workload.py").is_file()
     coder_prompt=fixture.prompts["coder"]
     assert '"expected_outputs": ["output/processed.csv", "output/report.json"]' in coder_prompt
     assert '"notebook_type": "ETC"' in coder_prompt and '"official_score": false' in coder_prompt
     assert '"entrypoints": ["preflight(context)", "run(context)"]' in coder_prompt
+    from agent_platform.ports.research_outputs import EDITABLE_WORKLOAD_RUNNER_REFERENCE
+    assert json.dumps(EDITABLE_WORKLOAD_RUNNER_REFERENCE,sort_keys=True) in coder_prompt
     assert {item["stage"] for item in done["stages"]}>={"plan","prepare_code","check_code","analysis"}
     persisted=platform.workspace(ws.id).workbench.get_request(ws.id,req["id"])
     assert persisted["status"]=="SUCCEEDED" and persisted["report"]==done["report"]
@@ -161,6 +172,8 @@ def test_non_python_only_coder_output_fails_in_temporary_sqlite_without_successf
     assert failed["status"]=="FAILED" and failed["output_diagnostic"]=={
         "role":"coder","code":"required_module_missing","field":"$.files",
         "expected_type":"root workload.py module","actual_type":"missing"}
+    failed_stages={item["stage"]:item["state"] for item in failed["stages"]}
+    assert failed_stages["coder"]=="FAILED" and all(state!="RUNNING" for state in failed_stages.values())
     assert failed["report"] is None and failed["stages"][-1]["state"]=="FAILED"
     assert not (tmp_path/"empty-proposal"/request["id"]/"proposed.diff").exists()
     assert [(item.id,item.status.value) for item in runtime.runs.list(workspace_id=ws.id)]==runs_before
@@ -205,8 +218,9 @@ def test_editable_workload_static_check_rejects_invalid_sources_in_temporary_sql
 
 def test_native_coder_contract_matches_generated_workload_loader():
     import re
-    from agent_platform.ports.research_outputs import (research_output_schema, structured_role_instruction,
-        validate_editable_workload_files)
+    from agent_platform.ports.research_outputs import (EDITABLE_WORKLOAD_RUNNER_REFERENCE,
+        research_output_schema, research_role_instruction, structured_role_instruction,
+        structured_role_prompt, validate_editable_workload_files)
 
     coder=research_output_schema("coder")
     files=coder["properties"]["files"]
@@ -219,6 +233,9 @@ def test_native_coder_contract_matches_generated_workload_loader():
     prompt=structured_role_instruction("coder")
     assert "workload.py" in prompt and "preflight(context)" in prompt and "run(context)" in prompt
     assert "source/" in prompt and "notebook" in prompt and "non-Python" in prompt
+    runner_contract=json.dumps(EDITABLE_WORKLOAD_RUNNER_REFERENCE,sort_keys=True)
+    generic=research_role_instruction("coder")+"\n\n"+json.dumps({"runner_contract":EDITABLE_WORKLOAD_RUNNER_REFERENCE},sort_keys=True)
+    assert runner_contract in structured_role_prompt("coder",generic)
     # The protected loader passes exactly one positional context object; harmless parameter names/defaults remain valid.
     validate_editable_workload_files({"workload.py":b"def preflight(ctx): return {'passed': True}\ndef run(ctx, mode='safe'): return {'measurements': {}, 'artifacts': []}\n"})
 
@@ -631,6 +648,8 @@ def test_agent_tool_permission_pauses_request_for_human_decision(platform,tmp_pa
     assert result["stages"][-1]["state"]=="WAITING_USER"
     action_stage=next(stage for stage in result["stages"] if stage["stage"]=="tool_permission")
     assert action_stage["detail"]=="write outside the proposed source root"
+    assert all(stage["state"]!="RUNNING" for stage in result["stages"])
+    assert next(stage for stage in result["stages"] if stage["stage"]=="plan")["state"]=="WAITING_USER"
 
 
 def test_bounded_syntax_repair_obeys_owner_repair_cap(platform,tmp_path):
@@ -665,3 +684,4 @@ def test_confirmed_agent_cancellation_is_persisted_as_cancelled(platform,tmp_pat
         budget={"max_minutes":1},autonomy="propose_only",baseline_id="base",data_spec={"dataset_id":"fixture","sha256":"06"*32,"expected_outputs":["out.csv"]})
     result=service.run_fixture_or_authorized(req["id"])
     assert result["status"]=="CANCELLED" and result["stages"][-1]["state"]=="CANCELLED"
+    assert all(stage["state"]!="RUNNING" for stage in result["stages"])

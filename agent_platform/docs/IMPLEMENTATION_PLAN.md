@@ -460,6 +460,40 @@ Editable workload proposal contract follow-up, 2026-10-03 (local verification on
   suite passed again after that refinement. No provider/model call, Kaggle run, GPU work, or training run was
   started. The Processing-only M4 acceptance item and overall M4 remain open pending a bounded live request.
 
+Windows diff integrity, request-stage reconciliation, and ETC Processing runner-contract follow-up,
+2026-10-03 (local repair; M4 remains open):
+
+- The prior real owner-local request `req_35fcd5dd73434837bfeab408d6969630` consumed three actual
+  Planner/Coder/Analyst CLI calls (eight actual calls cumulative across the gate history) and returned
+  `SUCCEEDED`, but it did **not** pass M4 acceptance. Its persisted `proposed.diff` bytes hashed to
+  `d878cc0c9c5f4a641f59c5b2bf9e03fbad4ac4b63e2f69ff6fac8404c9041cbe`, while the report recorded
+  `c634ed6c39cc0195b7d650f42b88630f4508491b27f054c64e71b0b45f8b601e`; the mismatch came from
+  Windows text-mode newline translation. The reviewed source also wrote beneath a second `output/`
+  directory and returned absolute string paths instead of runner artifact objects. Its `agent` stage
+  remained `RUNNING` after the request became terminal. Proposed source was not executed; no score or
+  metrics were accepted, and the pinned baseline run list stayed unchanged. No further model calls were
+  made in this repair checkpoint.
+- Proposal diffs now normalize source newlines, encode UTF-8 once, persist those exact bytes, and derive
+  the report SHA-256 from the same byte buffer. Research reports explicitly mark source validation as
+  static syntax/AST only, with `source_executed: false` and `runtime_verified: false`; Markdown export
+  carries that safe evidence through and states that the proposal was not executed or runtime-verified.
+- Settled request transitions reconcile existing `RUNNING` stage rows to the corresponding existing
+  stage state inside the same workspace transaction. Completed role calls record their own `SUCCEEDED`
+  stage; confirmed permission waits remain `WAITING_USER`, and cancellation remains `CANCELLED`.
+- Processing Coder prompts include the shared runner reference: exact context fields, `output_dir`
+  already being bundle/output, temporary preflight context and required `passed` result, and the run
+  result shape. The built-in trusted Processing workload is checked through the existing runner and
+  result validator for empty measurements, the rows/synthetic payload, dataset/summary/report outputs,
+  and paths `output/processed.csv`, `output/summary.json`, and `output/report.json`. Proposals remain
+  structurally checked only; this is not runtime acceptance.
+- Focused checks `python -m pytest agent_platform/tests/test_research.py agent_platform/tests/test_markdown_export.py agent_platform/tests/test_workbench.py::test_etc_subtypes_emit_distinct_pinned_output_contracts -q`:
+  **28 passed, 1 existing Starlette/httpx deprecation warning in 14.93 s**.
+- `python -m pytest agent_platform/tests/test_architecture.py -q`: **1 passed**.
+  `python -m pytest agent_platform/tests -q`: **192 passed, 4 skipped, 1 existing warning in 163.86 s**.
+  Skipped infrastructure coverage does not count as passing. No frontend files changed, and no provider,
+  model, training, Kaggle, GPU or paid-compute work was started. Processing-only M4 acceptance and
+  overall M4 remain unchecked.
+
 ## M5 — team and maintenance
 
 - [ ] Shared Tailscale identity + owner/member/viewer/workspace/account grants, no owner fallback/actor spoof.

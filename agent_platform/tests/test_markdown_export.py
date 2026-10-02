@@ -103,7 +103,8 @@ def test_export_reads_active_coordinator_and_projects_only_selected_workspace(tm
             "baseline_id": "base-fixture", "data_spec": {"dataset_id": "toy-csv", "version": "v1", "sha256": "a" * 64},
             "evaluation": None, "autonomy": "propose_only", "budget": {"max_minutes": 5, "max_repair_attempts": 0},
             "waiting_reason": "G2 selections are incomplete", "required_action": "Pin local fixture inputs before a future request",
-            "report": {"summary": "Saved proposal for owner review", "comparability": "UNVERIFIED", "measured_run_id": None},
+            "report": {"summary": "Saved proposal for owner review", "comparability": "UNVERIFIED", "measured_run_id": None,
+                "evidence": {"source_validation": "static_syntax_and_ast_only", "source_executed": False, "runtime_verified": False}},
         },
     )
     diff_content = b"FILE transform.py\ndef transform(rows):\n    return rows\n"
@@ -115,6 +116,7 @@ def test_export_reads_active_coordinator_and_projects_only_selected_workspace(tm
         detail="Diff saved", fields={"report": {
             "summary": "Saved proposal for owner review", "comparability": "UNVERIFIED",
             "measured_run_id": None, "code_diff": f"{request['id']}/proposed.diff", "diff_sha256": _sha(diff_content),
+            "evidence": {"source_validation": "static_syntax_and_ast_only", "source_executed": False, "runtime_verified": False},
         }},
     )
     other = platform.workspaces.create(
@@ -141,6 +143,7 @@ def test_export_reads_active_coordinator_and_projects_only_selected_workspace(tm
         assert "synthetic" in text and "held-out-three-rows" in text
         assert "SUBMISSION_UNCERTAIN" in text and "saved ambiguous launch state" in text
         assert "local file hash verified" in text and "proposed diff" in text.lower()
+        assert "static syntax and AST structure only; source was not executed or runtime-verified" in text
         assert report_path.resolve().as_uri() in text and diff_path.resolve().as_uri() in text
         assert _sha(diff_content) in text and "safe-log-sentinel" not in text
         assert "other workspace" not in text and "must stay isolated" not in text

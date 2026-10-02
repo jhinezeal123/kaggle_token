@@ -177,6 +177,12 @@ def render_workspace_report(snapshot: dict, *, include_logs: bool = False) -> st
         if report:
             lines.append(f"- Analysis: {_text(report.get('summary'))}")
             lines.append(f"- Comparability: `{_code(report.get('comparability'), limit=100)}`; measured run: `{_code(report.get('measured_run_id'), limit=160)}`")
+            evidence = report.get("evidence")
+            if (isinstance(evidence, dict)
+                    and evidence.get("source_validation") == "static_syntax_and_ast_only"
+                    and evidence.get("source_executed") is False
+                    and evidence.get("runtime_verified") is False):
+                lines.append("- Proposed source validation: static syntax and AST structure only; source was not executed or runtime-verified.")
             recommendations = report.get("recommendations", [])
             if recommendations:
                 lines.append("- Recommendations:")
