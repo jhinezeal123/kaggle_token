@@ -1,7 +1,7 @@
 """Small, app-managed SQLite migrations using only Python's sqlite3 module."""
 
 CATALOG_VERSION = 3
-WORKSPACE_VERSION = 6
+WORKSPACE_VERSION = 7
 
 
 def _migrate(connection, steps, target_version: int) -> None:
@@ -177,6 +177,10 @@ WORKSPACE_MIGRATIONS = [
         "DROP TABLE run_provider_operations",
         "ALTER TABLE run_provider_operations_v6 RENAME TO run_provider_operations",
         "CREATE INDEX run_provider_operations_state ON run_provider_operations(operation,state,updated_at)",
+    ],
+    [
+        "ALTER TABLE requests ADD COLUMN idempotency_key TEXT",
+        "CREATE UNIQUE INDEX requests_idempotency ON requests(workspace_id,idempotency_key) WHERE idempotency_key IS NOT NULL",
     ],
 ]
 

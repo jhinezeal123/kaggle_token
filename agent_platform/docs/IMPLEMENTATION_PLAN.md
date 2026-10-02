@@ -303,14 +303,18 @@ G2 requires an owner decision before any agent session is started:
 - Select an installed connector: Codex `codex exec`, Claude Code `claude -p`, Gemini CLI `gemini --acp`,
   or OpenCode `opencode acp`; alternatively select an HTTPS model API endpoint. `Get-Command
   codex,claude,gemini,opencode` found all four commands on the coordinator. Their `--help` output was
-  inspected only; no version/profile/auth command or agent prompt was run. Gemini advertises ACP;
-  OpenCode exposes an ACP server command. The current headless/API boundary is local contract code,
-  not proof that either CLI can complete an authorized request.
+  inspected. Gemini advertises ACP; OpenCode exposes an ACP server command. A separate owner-approved
+  Codex CLI ping used `gpt-6-luna` at `low` once in an empty temporary directory, with ephemeral/read-only
+  settings and no tools. It exited 0 after 10.6 seconds and emitted `thread.started` through
+  `turn.completed`, but its four-character final text was discarded by redaction and is unverified.
+  Do not infer its content or treat it as research acceptance. That one-call authorization is spent;
+  it does not authorize a research job, tool use or training.
 - Choose the exact CLI profile/model or API endpoint. API credentials must remain in an environment
   variable; provide only its variable name to the app. Never paste a token into a request, endpoint,
   workspace setting or report.
 - Set a hard per-request limit (1–120 minutes), maximum repair count (0–3), and autonomy: `propose_only`
-  or `bounded_repairs`. This checkpoint has no authorized agent launch, tool execution or training.
+  or `bounded_repairs`. A future research job still needs explicit authorization and pins; this local
+  implementation checkpoint did not launch the configured runtime.
 - Pin a baseline experiment ID, dataset/version and content hash, and evaluation metric/split/scope.
   Processing-only work must list expected output artifacts and has no score field.
 
@@ -324,22 +328,25 @@ gemini --help
 opencode acp --help
 ```
 
-After deciding the four policy inputs above, the owner must explicitly authorize the selected local
-profile or API endpoint and provide the pinned baseline/data/evaluation. Do not run a CLI login or
-agent prompt as part of this checkpoint. The next implementation step can then wire that selected
-profile into the connector and exercise its permission, timeout, resume and diff lifecycle.
+After deciding the policy inputs above, the owner must explicitly authorize the selected local profile
+or API endpoint and provide the pinned baseline/data/evaluation. Do not run a CLI login as part of this
+checkpoint. The Codex adapter is now wired as an opt-in local profile; its next live step still needs
+fresh authorization for a research job. The prior ping does not grant it.
 
 M4 local connector checkpoint, 2026-10-02 (not M4 acceptance):
 
-- Added narrow `AgentRuntime` request/progress/result Protocol and opt-in ACP-injected, headless CLI,
-  and HTTPS/loopback API adapter boundaries. The headless/API contracts enforce time/response bounds,
-  no shell execution, bounded relative file payloads, and reject embedded API credentials. ACP remains
-  an injected connector boundary; no ACP dependency or real ACP server was launched.
+- Added narrow `AgentRuntime` request/progress/result Protocol and bounded opt-in adapters. The Codex
+  profile resolves only the installed native executable, stays disabled by default, and pins
+  `gpt-6-luna` at `max` with default owner caps of 5 minutes and 0 repairs. Its argv uses `exec --json`,
+  ephemeral mode, a read-only sandbox and `shell=False`; the bounded JSONL parser requires a clean
+  completed turn and valid final schema. API/other headless adapters remain separate; ACP is an injected
+  boundary, not a claimed live server integration.
 - Research API requests now persist baseline/data/evaluation/task pins and a context SHA-256. Missing
   CLI/profile authorization, endpoint, budget/autonomy, data/evaluation or Processing output contract
-  yields durable `WAITING_USER` with exact missing items/action. Stage/request transitions are atomic
-  in SQLite. Restart recovery moves an interrupted `RUNNING` research request to `WAITING_USER` and
-  does not replay the agent session.
+  yields durable `WAITING_USER` with exact missing items/action. Request idempotency is stored in schema
+  v7: same key/same intent returns the persisted request without scheduling, while changed text/profile/
+  pins return `409 CONFLICT`. An atomic `PENDING` claim prevents duplicate starts; startup quarantines
+  both pending and running requests to `WAITING_USER` without replay.
 - An injected local fixture pipeline validated structured plan, request-owned proposed files, Python
   syntax, a hashed diff, and evidence report. It refuses metrics without measured run evidence;
   Processing contracts omit evaluation metrics and require expected output artifacts. Comparability
@@ -369,8 +376,45 @@ M4 local connector checkpoint, 2026-10-02 (not M4 acceptance):
 - Browser smoke passed at 1440 px with temporary SQLite and a local CPU run: SUCCEEDED, no page errors,
   no horizontal overflow. No provider or agent service was called. `git diff --check` passed after
   the final edits.
-- No CLI login, live agent call, provider request/provider-side cancellation, remote SAVE, paid compute
-  or external training was performed. The passing cancellation test used only an offline fixture.
+- No CLI login or research-stage agent session, provider request/provider-side cancellation, remote
+  SAVE, paid compute or external training was performed for this checkpoint. One separate owner-approved
+  no-tool Codex ping is recorded above; its final text is unverified and it did not test research
+  behavior. The passing cancellation test used only an offline fixture.
+
+Native Codex runtime follow-up, 2026-10-02 (local verification only):
+
+- Added an opt-in `codex-local` profile that resolves only a native executable; disabled remains the
+  default. The owner-approved profile is `gpt-6-luna` at `max`, with a 5-minute / 0-repair default cap.
+  On Windows, resolution validates the official npm wrapper/package metadata and selects its native
+  vendored binary, never the `.ps1`/`.cmd` shim. The installed `@openai/codex` 0.155.1 package resolved
+  to its matching Win32 x64 native binary during a pure settings-resolution check; no CLI process or
+  model call was started. Wrapper-only and missing-native fixtures stay unavailable. Request payloads
+  cannot choose an executable or raise owner caps. Endpoint URL credentials/query secrets and
+  credential-bearing request/pin values are rejected; valid dataset fields such as `tokenizer` remain
+  intact. A partial budget missing `max_minutes` returns HTTP 400 with a validation message, not 500.
+- Schema v7 migrates real temporary v6 workspace files while preserving existing request payloads and
+  enforces unique non-null idempotency keys. Tests cover same-key replay, changed text/profile/pins as
+  `409`, concurrent atomic request claims, and a fresh `Platform` restart that quarantines both
+  `PENDING` and `RUNNING` requests without increasing runtime calls.
+- `python -m pytest agent_platform/tests -q`: **166 passed, 2 skipped, 1 warning in 138.71 seconds**.
+  The focused runtime/request/profile regression selection also passed: **5 passed, 10 deselected,
+  1 warning**. This includes real-temp-SQLite migration/restart coverage and fixture-only runtime
+  completion, idempotency, owner-cap and quarantine checks.
+  The Windows skips are symlink creation and POSIX process-group containment; Windows Job Object
+  coverage ran. The warning is Starlette's `TestClient`/httpx deprecation. All SQLite acceptance
+  tests use temporary files. Runtime process tests monkeypatch the CLI; no installed Codex process,
+  research agent, Kaggle provider or training job was started in this follow-up. The separate historical
+  owner-approved ping used low effort; its final text was redacted/discarded and remains unverified.
+- `npm.cmd ci --include=optional`: **26 packages added, 0 vulnerabilities**. `npm.cmd run build`:
+  passed TypeScript and Vite 8.3.1 (184.76 kB JS / 19.20 kB CSS). `git diff --check` passed after
+  the final edits.
+- A separate headless Chromium check at 1440 px used an in-memory mocked API only. It verified the
+  fixed `codex-local`/CLI request payload, 5-minute default, 0 repairs, `propose_only`, UUID
+  idempotency header, visible disabled-runtime `WAITING_USER` feedback naming `gpt-6-luna` and
+  `REASONING_EFFORT=max`, no request-supplied model/executable override, no console/page errors and no
+  horizontal overflow. It did not refresh accounts, start a runtime, or contact a provider. The UI key
+  is held in a page-memory ref and reused on a same-text network retry; it resets after success or a
+  text edit and does not survive a page reload.
 
 Remaining M4 acceptance boxes stay unchecked until G2 is supplied and the real selected CLI
 adapter, authorized job, measured/processing report lifecycle and independent validation pass.

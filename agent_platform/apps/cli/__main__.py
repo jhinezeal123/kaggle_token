@@ -52,6 +52,7 @@ def parser():
     use = ws.add_parser("use"); use.add_argument("workspace_id")
     config = sub.add_parser("config"); config.add_argument("--set-api")
     ask = sub.add_parser("ask"); ask.add_argument("text"); ask.add_argument("--type", default="TRAINING", choices=["TRAINING","EDA","Processing","Testing","Other"]); ask.add_argument("--agent-profile", default="")
+    ask.add_argument("--max-minutes",type=int,default=5);ask.add_argument("--autonomy",choices=["propose_only","bounded_repairs"],default="propose_only");ask.add_argument("--max-repair-attempts",type=int,default=0)
     requests=sub.add_parser("requests").add_subparsers(dest="action",required=True)
     request_list=requests.add_parser("list");request_list.add_argument("--limit",type=int,default=100)
     request=sub.add_parser("request").add_subparsers(dest="action",required=True)
@@ -161,7 +162,13 @@ def main(argv=None):
                 cfg["workspace_id"] = args.workspace_id; save_config(project,cfg); result={"workspace_id":args.workspace_id,"saved_to":str(config_path)}
         elif args.group == "ask":
             if not workspace: raise RuntimeError("Select a workspace with 'workspace use <id>' or --workspace")
-            result=client.call("POST", client.scope(workspace)+"/requests", {"text":args.text,"task_kind":args.type,"agent_profile":args.agent_profile})
+            if not 1<=args.max_minutes<=120 or not 0<=args.max_repair_attempts<=3:raise RuntimeError("Agent budget must be 1–120 minutes and 0–3 repairs")
+            if args.max_repair_attempts and args.autonomy!="bounded_repairs":raise RuntimeError("Repairs require --autonomy bounded_repairs")
+            payload={"text":args.text,"task_kind":args.type,"agent_profile":args.agent_profile}
+            if args.agent_profile:
+                payload.update({"runtime_kind":"cli","budget":{"max_minutes":args.max_minutes,"max_repair_attempts":args.max_repair_attempts},"autonomy":args.autonomy})
+            result=client.call("POST", client.scope(workspace)+"/requests", payload,
+                               headers={"Idempotency-Key":os.urandom(16).hex()})
         elif args.group=="requests":
             if not workspace:raise RuntimeError("Select a workspace with 'workspace use <id>' or --workspace")
             if not 1<=args.limit<=500:raise RuntimeError("Request list limit must be between 1 and 500")

@@ -7,58 +7,86 @@ from pathlib import Path
 import re
 import time
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from agent_platform.ports.agent_runtime import AgentRuntime, RuntimeCancelled, RuntimePermissionRequired, RuntimeProgress, RuntimeRequest
 
 _ID=re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$")
 _TASKS={"TRAINING","EDA","Processing","Testing","Other"}
-_SECRET_TEXT=re.compile(r"(?i)(?:bearer\s+[A-Za-z0-9._~+/=-]{16,}|(?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*[^\s,;]+|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)")
-_SECRET_KEY=re.compile(r"(?i)(?:token|password|secret|credential|cookie|api[_-]?key)")
+_SECRET_TEXT=re.compile(r"(?i)(?:bearer\s+[A-Za-z0-9._~+/=-]{16,}|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|secret)\s*[:=]\s*[^\s,;]+|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)")
+_CREDENTIAL_URL=re.compile(r"(?i)\b(?:https?|ftp)://[^\s\"'<>]+")
+_SENSITIVE_URL_PARAMETER={"key","apikey","token","accesstoken","refreshtoken","password","secret","credential","authorization","cookie"}
+_SENSITIVE_FIELD_NAMES={"token","accesstoken","refreshtoken","password","secret","credential","credentials","cookie","cookies","apikey","authorization","authheader","authcookie"}
 
 
 def _has_sensitive_field(value):
-    if isinstance(value,dict):return any(_SECRET_KEY.search(str(key)) or _has_sensitive_field(item) for key,item in value.items())
+    if isinstance(value,dict):
+        for key,item in value.items():
+            normalized=re.sub(r"[^a-z0-9]","",str(key).casefold())
+            if normalized in _SENSITIVE_FIELD_NAMES or normalized.endswith(("token","password","secret","credential","credentials","cookie","cookies","apikey","authorization")):
+                return True
+            if _has_sensitive_field(item):return True
+        return False
     if isinstance(value,list):return any(_has_sensitive_field(item) for item in value)
+    if isinstance(value,str):
+        if _SECRET_TEXT.search(value):return True
+        for match in _CREDENTIAL_URL.finditer(value):
+            parsed=urlsplit(match.group(0))
+            if parsed.username or parsed.password:return True
+            if any(re.sub(r"[^a-z0-9]","",name.casefold()) in _SENSITIVE_URL_PARAMETER
+                   for name,_ in parse_qsl(parsed.query,keep_blank_values=True)):
+                return True
     return False
 
 
 class ResearchService:
     def __init__(self, workspace_id: str, workbench, artifact_root: Path, runtime: AgentRuntime | None = None,
-                 *, authorized_profile: str | None = None):
+                 *, authorized_profile: str | None = None, max_minutes_cap: int | None = None, max_repair_cap: int = 3):
         self.workspace_id=workspace_id
         self.workbench=workbench
         self.artifact_root=Path(artifact_root).resolve()
         self.runtime=runtime
         self.authorized_profile=authorized_profile
+        self.max_minutes_cap=max_minutes_cap
+        self.max_repair_cap=max_repair_cap
 
     def submit(self, actor_id: str, text: str, task_kind: str, agent_profile: str = "", *,
                runtime_kind: str = "", endpoint: str = "", credential_env: str = "",
                budget: dict[str, Any] | None = None, autonomy: str = "",
                baseline_id: str = "", data_spec: dict[str, Any] | None = None,
-               evaluation: dict[str, Any] | None = None):
+               evaluation: dict[str, Any] | None = None, idempotency_key: str | None = None):
         if not isinstance(text,str) or not text.strip() or len(text)>16000:raise ValueError("Request text is invalid")
-        if _SECRET_TEXT.search(text):raise ValueError("Remove credentials or private keys from the request text")
+        if _has_sensitive_field(text):raise ValueError("Remove credentials or private keys from the request text")
         if task_kind not in _TASKS:raise ValueError("Unsupported research task type")
         if any(not isinstance(item,str) for item in (actor_id,agent_profile,runtime_kind,endpoint,credential_env,autonomy,baseline_id)):
             raise ValueError("Research selection fields must be strings")
+        if idempotency_key is not None and (not isinstance(idempotency_key,str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,160}",idempotency_key)):
+            raise ValueError("Research request idempotency key is invalid")
         if budget is not None and (not isinstance(budget,dict) or len(json.dumps(budget))>4000):raise ValueError("Budget policy is invalid")
+        if budget and set(budget)-{"max_minutes","max_repair_attempts"}:
+            raise ValueError("Budget policy contains unsupported fields")
         if budget and (type(budget.get("max_minutes")) is not int or not 1<=budget["max_minutes"]<=120):
             raise ValueError("Budget must specify max_minutes from 1 to 120")
         repairs=(budget or {}).get("max_repair_attempts",0)
         if type(repairs) is not int or not 0<=repairs<=3:raise ValueError("Repair policy must be bounded from 0 to 3 attempts")
+        if self.max_minutes_cap is not None and budget and budget["max_minutes"]>self.max_minutes_cap:
+            raise ValueError("Research request exceeds the owner-configured time budget cap")
+        if repairs>self.max_repair_cap:raise ValueError("Research request exceeds the owner-configured repair cap")
         if autonomy and autonomy not in {"propose_only","bounded_repairs"}:
             raise ValueError("Autonomy must be propose_only or bounded_repairs")
         if runtime_kind=="api" and endpoint:
             parsed=urlsplit(endpoint)
             if parsed.scheme!="https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
                 raise ValueError("Model endpoint must be an HTTPS URL without embedded credentials or query parameters")
+        elif endpoint or credential_env:
+            raise ValueError("An API endpoint or credential variable may only be set for an API runtime")
         config=self.workbench.config()
         baseline=baseline_id or config.get("baseline",{}).get("experiment_id","")
         data=data_spec or config.get("data",{})
         eval_spec=evaluation or config.get("evaluation",{})
         for spec in (data,eval_spec):
-            if not isinstance(spec,dict) or len(json.dumps(spec,allow_nan=False))>100_000 or _has_sensitive_field(spec):
+            serialized=json.dumps(spec,allow_nan=False) if isinstance(spec,dict) else ""
+            if not isinstance(spec,dict) or len(serialized)>100_000 or _has_sensitive_field(spec) or _SECRET_TEXT.search(serialized):
                 raise ValueError("Pinned data/evaluation contract is invalid or too large")
         if agent_profile and not _ID.fullmatch(agent_profile):raise ValueError("Agent profile identifier is invalid")
         if baseline and not _ID.fullmatch(str(baseline)):raise ValueError("Baseline identifier is invalid")
@@ -79,7 +107,7 @@ class ResearchService:
                   "baseline":bool(baseline),"dataset":pinned_dataset,
                   "evaluation":True if processing else pinned_evaluation,
                   "processing_output_contract":output_contract if processing else True}
-        selected=(agent_profile==self.authorized_profile and self.runtime is not None)
+        selected=(agent_profile==self.authorized_profile and self.runtime is not None and runtime_kind=="cli")
         if not selected:required["installed_cli_or_runtime_authorization"]=False
         missing=[name for name,ok in required.items() if not ok]
         mode="processing_only" if processing else "measured_evaluation"
@@ -95,12 +123,17 @@ class ResearchService:
                     ("pin_context","SUCCEEDED",f"Baseline/data/evaluation scope pinned ({context_sha[:12]})"),
                     ("resolve_agent","WAITING_USER" if missing else "PENDING",
                      "Owner selections required: "+", ".join(missing) if missing else "Authorized runtime selected")]
-        created=self.workbench.create_request(self.workspace_id,actor_id,text,task_kind,agent_profile,stage_rows,details=details)
+        created=self.workbench.create_request(self.workspace_id,actor_id,text,task_kind,agent_profile,stage_rows,details=details,idempotency_key=idempotency_key)
+        if created.get("_idempotent_replay"):
+            return created
         if missing:
+            owner_action=("Owner must opt in to the local Codex profile in .env.platform with AGENT_CODEX_CLI_ENABLED=true, AGENT_CODEX_MODEL=gpt-6-luna and AGENT_CODEX_REASONING_EFFORT=max, then restart the coordinator. "
+                          "The local default cap is 5 minutes and 0 repairs; pin baseline/data/evaluation and resubmit explicitly." if agent_profile=="codex-local" else
+                          "Owner must configure and authorize a local agent CLI profile or API runtime; select the profile and model endpoint; set budget/autonomy; pin baseline, dataset and evaluation. For Processing, define expected outputs instead of a score.")
             return self.workbench.update_request_progress(self.workspace_id,created["id"],status="WAITING_USER",
                 stage="resolve_agent",state="WAITING_USER",detail="Complete G2 selections: "+", ".join(missing),
                 fields={"waiting_reason":"G2 policy, source and evaluation inputs are incomplete.",
-                        "required_action":"Owner must configure and authorize a local agent CLI profile or API runtime; select the profile and model endpoint; set budget/autonomy; pin baseline, dataset and evaluation. For Processing, define expected outputs instead of a score."})
+                        "required_action":owner_action})
         return self.workbench.update_request_progress(self.workspace_id,created["id"],status="PENDING",
             stage="resolve_agent",state="SUCCEEDED",detail="G2 policy and context pins are complete",
             fields={"waiting_reason":"","required_action":"","missing_items":[]})
@@ -110,13 +143,13 @@ class ResearchService:
         req=self.workbench.get_request(self.workspace_id,request_id)
         if req["status"]!="PENDING" or self.runtime is None or req["agent_profile"]!=self.authorized_profile:
             return req
+        if not self.workbench.claim_request(self.workspace_id,request_id):return self.workbench.get_request(self.workspace_id,request_id)
         root=(self.artifact_root/request_id).resolve()
         if root.parent!=self.artifact_root:raise ValueError("Request artifact path escaped the platform root")
         source=root/"source";source.mkdir(parents=True,exist_ok=False)
         spec={"text":req["text"],"task_kind":req["task_kind"],"context_sha256":req["context_sha256"],
               "baseline_id":req["baseline_id"],"data_spec":req["data_spec"],"evaluation":req["evaluation"]}
         deadline=time.monotonic()+int(req.get("budget",{}).get("max_minutes",5))*60
-        self.workbench.update_request_progress(self.workspace_id,request_id,status="RUNNING",stage="plan",state="RUNNING",detail="Planner stage started")
         try:
             plan=self._invoke(req,"planner",json.dumps(spec,sort_keys=True),source,cancelled,deadline)
             plan_obj=self._json_object(plan.text,"plan")
@@ -182,12 +215,13 @@ class ResearchService:
         """Quarantine a crashed in-flight agent for explicit owner review; never replay it."""
         recovered=[]
         for item in self.workbench.list_requests(limit=500):
-            if item.get("workspace_id")==self.workspace_id and item.get("status")=="RUNNING":
+            if item.get("workspace_id")==self.workspace_id and item.get("status") in {"RUNNING","PENDING"}:
+                was_running=item.get("status")=="RUNNING"
                 recovered.append(self.workbench.update_request_progress(self.workspace_id,item["id"],
                     status="WAITING_USER",stage="recovery",state="WAITING_USER",
-                    detail="The coordinator restarted during agent work; no stage was replayed.",
-                    fields={"waiting_reason":"Agent session outcome is uncertain after restart.",
-                            "required_action":"Review the saved diff and stage log, then explicitly resume or abandon this request."}))
+                    detail="The coordinator restarted during agent work; no stage was replayed." if was_running else "The coordinator restarted before agent dispatch; pending work was not replayed.",
+                    fields={"waiting_reason":"Agent session outcome is uncertain after restart." if was_running else "Pending request was preserved but not dispatched after restart.",
+                            "required_action":"Review the saved diff and stage log, then explicitly resume or abandon this request." if was_running else "Review the request and submit it again explicitly; the coordinator does not auto-launch stored agent requests."}))
         return recovered
 
     def _invoke(self, req, role, prompt, workdir, cancelled, deadline):

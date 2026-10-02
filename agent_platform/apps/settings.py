@@ -23,6 +23,11 @@ class Settings:
     github_client_secret: str = field(default="", repr=False)
     github_allowed_logins: tuple[str, ...] = ()
     public_url: str = "http://127.0.0.1:8780"
+    codex_cli_enabled: bool = False
+    codex_model: str = "gpt-6-luna"
+    codex_reasoning_effort: str = "max"
+    codex_max_minutes: int = 5
+    codex_max_repairs: int = 0
 
     def __post_init__(self):
         if self.busy_timeout_ms < 100 or self.busy_timeout_ms > 30000:
@@ -34,6 +39,12 @@ class Settings:
             or not self.public_url.startswith("https://")
         ):
             raise ValueError("Team mode requires GitHub OAuth credentials, allowed logins and an HTTPS AGENT_PUBLIC_URL")
+        if self.codex_reasoning_effort not in {"low", "medium", "high", "xhigh", "max", "ultra"}:
+            raise ValueError("AGENT_CODEX_REASONING_EFFORT is not supported")
+        if self.codex_cli_enabled and (self.codex_model != "gpt-6-luna" or self.codex_reasoning_effort != "max"):
+            raise ValueError("Codex profile requires the owner-approved gpt-6-luna model at max reasoning effort")
+        if type(self.codex_max_minutes) is not int or not 1<=self.codex_max_minutes<=120 or type(self.codex_max_repairs) is not int or not 0<=self.codex_max_repairs<=3:
+            raise ValueError("Codex owner budget caps must be 1–120 minutes and 0–3 repairs")
 
     @classmethod
     def from_env(cls, *, project_root: Path | None = None):
@@ -50,4 +61,9 @@ class Settings:
             github_client_secret=env.get("AGENT_GITHUB_CLIENT_SECRET", ""),
             github_allowed_logins=tuple(x.strip().lower() for x in env.get("AGENT_GITHUB_ALLOWED_LOGINS", "").split(",") if x.strip()),
             public_url=env.get("AGENT_PUBLIC_URL", "http://127.0.0.1:8780").rstrip("/"),
+            codex_cli_enabled=env.get("AGENT_CODEX_CLI_ENABLED", "false").lower() == "true",
+            codex_model=env.get("AGENT_CODEX_MODEL", "gpt-6-luna"),
+            codex_reasoning_effort=env.get("AGENT_CODEX_REASONING_EFFORT", "max"),
+            codex_max_minutes=int(env.get("AGENT_CODEX_MAX_MINUTES", "5")),
+            codex_max_repairs=int(env.get("AGENT_CODEX_MAX_REPAIRS", "0")),
         )

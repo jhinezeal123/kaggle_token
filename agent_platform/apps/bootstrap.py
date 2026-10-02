@@ -2,8 +2,12 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import json
 import logging
+import os
 from pathlib import Path
+import platform
+import shutil
 from threading import Lock, Thread, current_thread
 import time
 
@@ -15,6 +19,7 @@ from agent_platform.application.run_service import RunService
 from agent_platform.application.run_execution_service import RunExecutionService
 from agent_platform.application.workspace_service import WorkspaceService
 from agent_platform.application.research_service import ResearchService
+from agent_platform.infrastructure.agent_runtime import CodexCliRuntime
 from agent_platform.domain.events import DomainEvent
 from agent_platform.domain.enums import RunStatus
 from agent_platform.infrastructure.kaggle_account_inventory import LocalKaggleAccountInventory
@@ -35,6 +40,68 @@ from agent_platform.infrastructure.persistence.session import SQLiteSession
 from agent_platform.infrastructure.persistence.workbench import WorkbenchStore
 
 logger = logging.getLogger(__name__)
+
+
+def _npm_codex_executable(which, *, windows, machine):
+    """Resolve the native binary only from the official npm wrapper's verified package layout."""
+    if not windows:
+        return None
+    architecture = {"amd64": ("x64", "x86_64-pc-windows-msvc"),
+                    "x86_64": ("x64", "x86_64-pc-windows-msvc"),
+                    "arm64": ("arm64", "aarch64-pc-windows-msvc"),
+                    "aarch64": ("arm64", "aarch64-pc-windows-msvc")}.get(machine.casefold())
+    if architecture is None:
+        return None
+    npm_arch, target = architecture
+    wrapper = which("codex.ps1") or which("codex.cmd")
+    if not wrapper or Path(wrapper).suffix.casefold() not in {".ps1", ".cmd"}:
+        return None
+    try:
+        prefix = Path(wrapper).resolve(strict=True).parent
+        package_root = prefix / "node_modules" / "@openai" / "codex"
+        package = json.loads((package_root / "package.json").read_text(encoding="utf-8"))
+        version = package.get("version")
+        dependency_name = f"@openai/codex-win32-{npm_arch}"
+        dependency = f"npm:@openai/codex@{version}-win32-{npm_arch}"
+        bin_metadata = package.get("bin")
+        optional_dependencies = package.get("optionalDependencies")
+        if (package.get("name") != "@openai/codex" or not isinstance(version, str)
+                or not isinstance(bin_metadata, dict) or bin_metadata.get("codex") != "bin/codex.js"
+                or not isinstance(optional_dependencies, dict)
+                or optional_dependencies.get(dependency_name) != dependency):
+            return None
+        native_root = package_root / "node_modules" / "@openai" / f"codex-win32-{npm_arch}"
+        native_package = json.loads((native_root / "package.json").read_text(encoding="utf-8"))
+        supported_os, supported_cpu = native_package.get("os"), native_package.get("cpu")
+        if (native_package.get("name") != "@openai/codex"
+                or native_package.get("version") != f"{version}-win32-{npm_arch}"
+                or not isinstance(supported_os, list) or "win32" not in supported_os
+                or not isinstance(supported_cpu, list) or npm_arch not in supported_cpu):
+            return None
+        root = native_root.resolve(strict=True)
+        executable = (root / "vendor" / target / "bin" / "codex.exe").resolve(strict=True)
+        executable.relative_to(root)
+        return str(executable) if executable.is_file() else None
+    except (AttributeError, OSError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def _codex_profile(settings, which=shutil.which, *, windows=os.name == "nt", machine=platform.machine()):
+    """Resolve only a native executable; never accept an executable from an API request."""
+    if not settings.codex_cli_enabled:
+        return None, None
+    if windows:
+        executable = (_npm_codex_executable(which, windows=windows, machine=machine)
+                      or which("codex.exe") or which("codex"))
+        if executable and Path(executable).suffix.casefold() != ".exe":
+            executable = None
+    else:
+        executable = which("codex") or which("codex.exe")
+        if executable and Path(executable).suffix.casefold() not in {"", ".exe"}:
+            executable = None
+    if not executable:
+        return None, None
+    return CodexCliRuntime(executable, settings.codex_model, settings.codex_reasoning_effort), "codex-local"
 
 
 def build_kaggle_gate(project_root: Path, catalog_path: Path | None = None) -> KaggleLaunchGate:
@@ -197,7 +264,10 @@ class Platform:
         workbench = WorkbenchStore(session)
         bundles = LocalBundleStore(self.project_root, self.catalog.data_dir / "artifacts")
         execution = RunExecutionService(run_repo, jobs, events, session, workbench, bundles, self.notebook_env)
-        research = ResearchService(workspace_id, workbench, self.catalog.data_dir / "research")
+        codex_runtime,authorized_profile=_codex_profile(self.settings)
+        research = ResearchService(workspace_id, workbench, self.catalog.data_dir / "research",codex_runtime,
+                                   authorized_profile=authorized_profile,max_minutes_cap=self.settings.codex_max_minutes,
+                                   max_repair_cap=self.settings.codex_max_repairs)
         return WorkspaceRuntime(session, experiments, runs, collaboration, events, jobs, run_repo, workbench, execution, research)
 
     def close(self):

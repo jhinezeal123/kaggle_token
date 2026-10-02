@@ -5,7 +5,7 @@ import uuid
 
 from .session import transaction
 from agent_platform.ports.workbench import ExecutionRecord, LogCursor
-from agent_platform.ports.errors import NotFoundError
+from agent_platform.ports.errors import ConflictError, NotFoundError
 
 
 def _now():
@@ -27,7 +27,7 @@ class WorkbenchStore:
                 db.execute("INSERT INTO workspace_config(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at", (key, json.dumps(value, sort_keys=True, allow_nan=False), _now()))
         return self.config()
 
-    def create_request(self, workspace_id, actor_id, text, task_kind, agent_profile, stages, *, details=None):
+    def create_request(self, workspace_id, actor_id, text, task_kind, agent_profile, stages, *, details=None, idempotency_key=None):
         now, request_id = _now(), "req_" + uuid.uuid4().hex
         reserved={"id","workspace_id","created_by","text","task_kind","agent_profile","status","created_at","updated_at"}
         if reserved.intersection(details or {}):raise ValueError("Request details cannot replace request identity or status")
@@ -37,10 +37,32 @@ class WorkbenchStore:
                    "required_action": "An owner must configure and authorize a local agent CLI profile, then select it for this request. The connector is not enabled yet.",
                    "created_at": now, "updated_at": now, **(details or {})}
         with self.session.transaction(), self.session.connection() as db:
-            db.execute("INSERT INTO requests(id,workspace_id,created_at,updated_at,payload) VALUES(?,?,?,?,?)", (request_id, workspace_id, now, now, json.dumps(payload, sort_keys=True,allow_nan=False)))
+            if idempotency_key:
+                row=db.execute("SELECT id,payload FROM requests WHERE workspace_id=? AND idempotency_key=?",(workspace_id,idempotency_key)).fetchone()
+                if row:
+                    existing=json.loads(row["payload"])
+                    if any(existing.get(key)!=payload.get(key) for key in ("created_by","text","task_kind","agent_profile","runtime_kind","model_endpoint","credential_env_name","budget","autonomy","baseline_id","data_spec","evaluation","context_sha256")):
+                        raise ConflictError("Idempotency key was already used for a different research request")
+                    return {**self.get_request(workspace_id,row["id"]),"_idempotent_replay":True}
+            db.execute("INSERT INTO requests(id,workspace_id,created_at,updated_at,payload,idempotency_key) VALUES(?,?,?,?,?,?)", (request_id, workspace_id, now, now, json.dumps(payload, sort_keys=True,allow_nan=False),idempotency_key))
             for name, state, detail in stages:
                 db.execute("INSERT INTO request_stages(id,request_id,stage,state,updated_at,payload) VALUES(?,?,?,?,?,?)", ("stage_" + uuid.uuid4().hex, request_id, name, state, now, json.dumps({"detail": detail})))
         return self.get_request(workspace_id,request_id)
+
+    def claim_request(self, workspace_id, request_id):
+        """Atomically claim one PENDING agent request; duplicate dispatchers cannot start it twice."""
+        now=_now()
+        with self.session.transaction(),self.session.connection() as db:
+            row=db.execute("SELECT payload FROM requests WHERE id=? AND workspace_id=?",(request_id,workspace_id)).fetchone()
+            if row is None:raise NotFoundError("Research request not found")
+            payload=json.loads(row["payload"])
+            if payload.get("status")!="PENDING":return False
+            payload.update({"status":"RUNNING","updated_at":now})
+            db.execute("UPDATE requests SET updated_at=?,payload=? WHERE id=? AND workspace_id=? AND json_extract(payload,'$.status')='PENDING'",(now,json.dumps(payload,sort_keys=True,allow_nan=False),request_id,workspace_id))
+            if db.execute("SELECT changes()").fetchone()[0]!=1:return False
+            stage_payload=json.dumps({"detail":"Agent work claimed by one coordinator."},sort_keys=True)
+            db.execute("INSERT INTO request_stages(id,request_id,stage,state,updated_at,payload) VALUES(?,?,?,?,?,?)",("stage_"+uuid.uuid4().hex,request_id,"plan","RUNNING",now,stage_payload))
+            return True
 
     def update_request_progress(self, workspace_id, request_id, *, status, stage, state, detail, fields=None):
         """Atomically save a request transition and its corresponding durable stage."""

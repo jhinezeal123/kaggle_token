@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
@@ -14,15 +15,23 @@ from fastapi.testclient import TestClient
 from agent_platform.apps.api.main import create_app
 from agent_platform.ports.agent_runtime import RuntimeCancelled, RuntimePermissionRequired, RuntimeProgress, RuntimeResult
 from agent_platform.ports.agent_runtime import RuntimeRequest
-from agent_platform.infrastructure.agent_runtime import AcpAgentRuntime, ApiAgentRuntime, HeadlessCliRuntime
+from agent_platform.ports.errors import ConflictError
+from agent_platform.infrastructure.agent_runtime import AcpAgentRuntime, ApiAgentRuntime, CodexCliRuntime, HeadlessCliRuntime, parse_codex_jsonl
 
 
 def test_request_pins_context_and_persists_explicit_g2_wait(platform):
     with TestClient(create_app(platform=platform),base_url="http://127.0.0.1",client=("127.0.0.1",50132)) as client:
         ws=client.post("/v1/workspaces",json={"name":"Research","slug":"research-g2"}).json()
         base=f"/v1/workspaces/{ws['id']}"
-        client.put(base+"/config",json={"baseline":{"experiment_id":"exp-base"},"data":{"version":"v7","sha256":"ab"*32},"evaluation":{"metric":"auc","scope":"fold-1"}})
-        response=client.post(base+"/requests",json={"text":"Try a bounded feature change","task_kind":"TRAINING"})
+        client.put(base+"/config",json={"baseline":{"experiment_id":"exp-base"},"data":{"version":"v7","sha256":"ab"*32},"evaluation":{"metric":"auc","direction":"maximize","scope":"fold-1"}})
+        disabled_profile=client.post(base+"/requests",json={"text":"Use the configured local profile","task_kind":"TRAINING",
+            "agent_profile":"codex-local","runtime_kind":"cli","budget":{"max_minutes":5,"max_repair_attempts":0},
+            "autonomy":"propose_only"},headers={"Idempotency-Key":"disabled-profile"})
+        assert disabled_profile.status_code==202 and disabled_profile.json()["status"]=="WAITING_USER"
+        assert "installed_cli_or_runtime_authorization" in disabled_profile.json()["missing_items"]
+        assert "REASONING_EFFORT=max" in disabled_profile.json()["required_action"]
+        headers={"Idempotency-Key":"api-request-once"}
+        response=client.post(base+"/requests",json={"text":"Try a bounded feature change","task_kind":"TRAINING"},headers=headers)
         assert response.status_code==202,response.text
         request=response.json()
         assert request["status"]=="WAITING_USER"
@@ -31,8 +40,31 @@ def test_request_pins_context_and_persists_explicit_g2_wait(platform):
         assert request["evaluation"]["metric"]=="auc" and request["comparability"]=="UNVERIFIED"
         assert request["context_sha256"] and all(stage["state"] in {"SUCCEEDED","WAITING_USER"} for stage in request["stages"])
         assert "secret" not in json.dumps(request).lower()
+        partial_budget=client.post(base+"/requests",json={"text":"Partial budget","task_kind":"TRAINING",
+            "agent_profile":"codex-local","runtime_kind":"cli","budget":{"max_repair_attempts":0},
+            "autonomy":"propose_only"})
+        assert partial_budget.status_code==400
+        assert partial_budget.json()["error"]=="Budget must specify max_minutes from 1 to 120"
+        duplicate=client.post(base+"/requests",json={"text":"Try a bounded feature change","task_kind":"TRAINING"},headers=headers)
+        assert duplicate.status_code==202 and duplicate.json()["id"]==request["id"]
+        collision=client.post(base+"/requests",json={"text":"Changed intent","task_kind":"TRAINING"},headers=headers)
+        assert collision.status_code==409 and "different research request" in collision.text
+        profile_collision=client.post(base+"/requests",json={"text":"Try a bounded feature change","task_kind":"TRAINING","agent_profile":"codex-local"},headers=headers)
+        assert profile_collision.status_code==409
+        pin_collision=client.post(base+"/requests",json={"text":"Try a bounded feature change","task_kind":"TRAINING","baseline_id":"different-baseline"},headers=headers)
+        assert pin_collision.status_code==409
+        forged=client.post(base+"/requests",json={"text":"Do work","agent_profile":"codex-local","runtime_kind":"cli","executable":"C:/evil.exe"})
+        assert forged.status_code==422
         rejected=client.post(base+"/requests",json={"text":"use api_key=fixture_secret_value_12345","task_kind":"TRAINING"})
         assert rejected.status_code==400 and "fixture_secret_value_12345" not in rejected.text
+        query_secret=client.post(base+"/requests",json={"text":"Inspect https://example.test/data?token=fixture_secret_value_12345","task_kind":"TRAINING"})
+        assert query_secret.status_code==400 and "fixture_secret_value_12345" not in query_secret.text
+        endpoint_secret=client.post(base+"/requests",json={"text":"Do work","runtime_kind":"api",
+            "endpoint":"https://agent.example/run?token=fixture_secret_value_12345","credential_env":"AGENT_KEY"})
+        assert endpoint_secret.status_code==400 and "fixture_secret_value_12345" not in endpoint_secret.text
+        pin_secret=client.post(base+"/requests",json={"text":"Process data","task_kind":"Processing",
+            "data_spec":{"dataset_id":"fixture","sha256":"ff"*32,"source_url":"https://example.test/data?token=fixture_secret_value_12345","expected_outputs":["out.csv"]}})
+        assert pin_secret.status_code==400 and "fixture_secret_value_12345" not in pin_secret.text
         # Restart-style read through a newly composed workspace store remains SQLite-only/durable.
         assert platform.workspace(ws["id"]).workbench.get_request(ws["id"],request["id"])["id"]==request["id"]
 
@@ -51,11 +83,15 @@ def test_processing_request_runs_fixture_pipeline_in_isolated_diff_without_score
     ws=platform.workspaces.create(name="Processing research",slug="processing-research",actor_id="local-user")
     runtime=platform.workspace(ws.id)
     service=ResearchService(ws.id,runtime.workbench,tmp_path/"research",FixtureRuntime(),authorized_profile="fixture-acp")
-    req=service.submit("local-user","Inspect a data transform","Processing","fixture-acp",runtime_kind="acp",
+    req=service.submit("local-user","Inspect a data transform","Processing","fixture-acp",runtime_kind="cli",
         budget={"max_minutes":2,"max_repair_attempts":0},autonomy="propose_only",
-        baseline_id="base-v1",data_spec={"dataset_id":"fixture","version":"v1","sha256":"01"*32,"expected_outputs":["processed.csv"]})
+        baseline_id="base-v1",data_spec={"dataset_id":"fixture","version":"v1","sha256":"01"*32,"tokenizer":"sentencepiece","expected_outputs":["processed.csv"]},idempotency_key="request-key-1")
     assert req["status"]=="PENDING" and req["required_action"]=="" and req["missing_items"]==[]
     assert req["metrics_allowed"] is False and req["evaluation"] is None
+    replay=service.submit("local-user","Inspect a data transform","Processing","fixture-acp",runtime_kind="cli",
+        budget={"max_minutes":2,"max_repair_attempts":0},autonomy="propose_only",baseline_id="base-v1",
+        data_spec={"dataset_id":"fixture","version":"v1","sha256":"01"*32,"tokenizer":"sentencepiece","expected_outputs":["processed.csv"]},idempotency_key="request-key-1")
+    assert replay["id"]==req["id"] and replay["_idempotent_replay"] is True
     done=service.run_fixture_or_authorized(req["id"])
     assert done["status"]=="SUCCEEDED"
     assert done["report"]["comparability"]=="UNVERIFIED" and done["report"]["measured_run_id"] is None
@@ -78,7 +114,7 @@ def test_research_runtime_rejects_path_escape_and_never_creates_it(platform,tmp_
     ws=platform.workspaces.create(name="Traversal research",slug="traversal-research",actor_id="local-user")
     workbench=platform.workspace(ws.id).workbench
     service=ResearchService(ws.id,workbench,tmp_path/"research",Traversal(),authorized_profile="fixture")
-    req=service.submit("local-user","Process fixture","Processing","fixture",runtime_kind="acp",
+    req=service.submit("local-user","Process fixture","Processing","fixture",runtime_kind="cli",
         budget={"max_minutes":1},autonomy="propose_only",baseline_id="base",data_spec={"dataset_id":"fixture","sha256":"02"*32,"expected_outputs":["processed.csv"]})
     result=service.run_fixture_or_authorized(req["id"])
     assert result["status"]=="FAILED"
@@ -112,6 +148,70 @@ def test_runtime_adapters_use_local_fixtures_with_bounds(tmp_path,monkeypatch):
     assert acp.run(request,lambda _:None,lambda:False).text=="fixture"
 
 
+def test_codex_jsonl_envelope_requires_completed_final_message_and_decodes_files():
+    events=[{"type":"thread.started","thread_id":"thread-fixture"},
+            {"type":"item.completed","item":{"type":"agent_message","text":json.dumps({"text":"{}","files":{"src/a.py":base64.b64encode(b"pass\n").decode()}})}},
+            {"type":"turn.completed"}]
+    result=parse_codex_jsonl("\n".join(json.dumps(event) for event in events).encode())
+    assert result=={"text":"{}","files":{"src/a.py":base64.b64encode(b"pass\n").decode()},"session_id":"thread-fixture"}
+    request=RuntimeRequest("fixture","planner","ping",Path.cwd())
+    adapter=CodexCliRuntime("codex.cmd","gpt-6-luna","max")
+    assert adapter.model=="gpt-6-luna" and adapter.reasoning_effort=="max"
+    try:parse_codex_jsonl(b'{"type":"turn.completed"}\n')
+    except ValueError as exc:assert "no completed agent message" in str(exc)
+    else:raise AssertionError("incomplete Codex event envelope must not be treated as a response")
+    final=json.dumps({"text":"{}","files":{}})
+    unfinished=[{"type":"item.completed","item":{"type":"agent_message","text":final}}]
+    try:parse_codex_jsonl("\n".join(json.dumps(event) for event in unfinished).encode())
+    except ValueError as exc:assert "did not complete cleanly" in str(exc)
+    else:raise AssertionError("agent message without a terminal turn event is truncated")
+    failed=unfinished+[{"type":"turn.failed","error":{"message":"fixture failure"}}]
+    try:parse_codex_jsonl("\n".join(json.dumps(event) for event in failed).encode())
+    except ValueError as exc:assert "turn failed" in str(exc)
+    else:raise AssertionError("failed turn must not be accepted as success")
+    errored=events+[{"type":"error","message":"fixture failure"}]
+    try:parse_codex_jsonl("\n".join(json.dumps(event) for event in errored).encode())
+    except ValueError as exc:assert "reported an error" in str(exc)
+    else:raise AssertionError("error event must not be accepted as success")
+    try:parse_codex_jsonl(b'{broken}\n')
+    except ValueError as exc:assert "invalid JSONL" in str(exc)
+    else:raise AssertionError("malformed event must be rejected")
+    try:CodexCliRuntime("codex.cmd","","low")
+    except ValueError:pass
+    else:raise AssertionError("model choice must be explicit")
+
+
+def test_codex_runtime_uses_explicit_readonly_native_cli_and_parses_final_result(tmp_path,monkeypatch):
+    import io
+    from agent_platform.infrastructure import agent_runtime
+    payload={"text":"{\"objective\":\"fixture\",\"scope\":\"one task\"}","files":{}}
+    event_stream="\n".join(json.dumps(e) for e in [
+        {"type":"thread.started","thread_id":"thread-fixture"},
+        {"type":"item.completed","item":{"type":"agent_message","text":json.dumps(payload)}},
+        {"type":"turn.completed"}]).encode()
+    invoked={}
+    class FakeProcess:
+        def __init__(self):self.stdout=io.BytesIO(event_stream);self.stderr=io.BytesIO(b"");self.returncode=0
+        def poll(self):return self.returncode
+    def fake_popen(args,**kwargs):invoked.update(args=args,kwargs=kwargs);return FakeProcess()
+    monkeypatch.setattr(agent_runtime.subprocess,"Popen",fake_popen)
+    runtime=CodexCliRuntime("codex.exe","gpt-6-luna","max")
+    result=runtime.run(RuntimeRequest("fixture","planner","safe fixture prompt",tmp_path),lambda _:None,lambda:False)
+    assert result.text==payload["text"] and result.session_id=="thread-fixture"
+    args=invoked["args"]
+    assert args[:3]==["codex.exe","exec","--json"] and "--ephemeral" in args
+    assert args[args.index("--sandbox")+1]=="read-only"
+    assert args[args.index("--model")+1]=="gpt-6-luna"
+    assert args[args.index("--config")+1]=='model_reasoning_effort="max"'
+    assert args[-1].endswith("safe fixture prompt") and invoked["kwargs"]["shell"] is False
+    class FailedProcess(FakeProcess):
+        def __init__(self):super().__init__();self.returncode=1
+    monkeypatch.setattr(agent_runtime.subprocess,"Popen",lambda *_args,**_kwargs:FailedProcess())
+    try:runtime.run(RuntimeRequest("fixture","planner","safe fixture prompt",tmp_path),lambda _:None,lambda:False)
+    except RuntimeError as exc:assert "status 1" in str(exc)
+    else:raise AssertionError("nonzero Codex CLI exit must reject even a complete event stream")
+
+
 def test_api_adapter_sends_only_to_local_fixture_and_keeps_key_out_of_result(monkeypatch,tmp_path):
     observed={}
     class Handler(BaseHTTPRequestHandler):
@@ -137,7 +237,7 @@ def test_interrupted_agent_is_waiting_user_after_recovery_without_replay(platfor
     ws=platform.workspaces.create(name="Recovery research",slug="research-recovery",actor_id="local-user")
     workbench=platform.workspace(ws.id).workbench
     service=ResearchService(ws.id,workbench,tmp_path/"recovery",FixtureRuntime(),authorized_profile="fixture-acp")
-    req=service.submit("local-user","Process a fixture","Processing","fixture-acp",runtime_kind="acp",
+    req=service.submit("local-user","Process a fixture","Processing","fixture-acp",runtime_kind="cli",
         budget={"max_minutes":2},autonomy="propose_only",baseline_id="base",data_spec={"dataset_id":"fixture","sha256":"03"*32,"expected_outputs":["out.csv"]})
     workbench.update_request_progress(ws.id,req["id"],status="RUNNING",stage="coder",state="RUNNING",detail="simulated interrupted stage")
     recovered=service.recover_interrupted()
@@ -145,6 +245,124 @@ def test_interrupted_agent_is_waiting_user_after_recovery_without_replay(platfor
     assert len(recovered)==1 and result["status"]=="WAITING_USER"
     assert "explicitly resume or abandon" in result["required_action"]
     assert result["stages"][-1]["stage"]=="recovery" and result["stages"][-1]["state"]=="WAITING_USER"
+
+
+def test_pending_agent_request_is_quarantined_on_restart_and_claimed_once(platform,tmp_path):
+    from agent_platform.application.research_service import ResearchService
+    class CountingRuntime(FixtureRuntime):
+        def __init__(self):self.calls=0
+        def run(self,*args):self.calls+=1;return super().run(*args)
+    ws=platform.workspaces.create(name="Pending research",slug="research-pending-recovery",actor_id="local-user")
+    wb=platform.workspace(ws.id).workbench;runtime=CountingRuntime()
+    service=ResearchService(ws.id,wb,tmp_path/"pending",runtime,authorized_profile="fixture")
+    req=service.submit("local-user","Process a fixture","Processing","fixture",runtime_kind="cli",
+        budget={"max_minutes":1},autonomy="propose_only",baseline_id="base",
+        data_spec={"dataset_id":"fixture","sha256":"07"*32,"expected_outputs":["out.csv"]},idempotency_key="same-request")
+    duplicate=service.submit("local-user","Process a fixture","Processing","fixture",runtime_kind="cli",
+        budget={"max_minutes":1},autonomy="propose_only",baseline_id="base",
+        data_spec={"dataset_id":"fixture","sha256":"07"*32,"expected_outputs":["out.csv"]},idempotency_key="same-request")
+    assert duplicate["id"]==req["id"] and duplicate["_idempotent_replay"] is True
+    try:
+        service.submit("local-user","Different request text","Processing","fixture",runtime_kind="cli",
+            budget={"max_minutes":1},autonomy="propose_only",baseline_id="base",
+            data_spec={"dataset_id":"fixture","sha256":"07"*32,"expected_outputs":["out.csv"]},idempotency_key="same-request")
+    except ConflictError as exc:assert "different research request" in str(exc)
+    else:raise AssertionError("idempotency key reuse for a changed intent must be rejected")
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        claims=list(pool.map(lambda _:wb.claim_request(ws.id,req["id"]),range(8)))
+    assert sum(claims)==1
+    assert runtime.calls==0
+    third=service.submit("local-user","Run one fixture","Processing","fixture",runtime_kind="cli",
+        budget={"max_minutes":1},autonomy="propose_only",baseline_id="base",
+        data_spec={"dataset_id":"fixture","sha256":"09"*32,"expected_outputs":["out.csv"]})
+    service.run_fixture_or_authorized(third["id"])
+    done=service.run_fixture_or_authorized(third["id"])
+    assert done["status"]=="SUCCEEDED" and runtime.calls==3
+    # Persist both claimed and not-yet-dispatched requests, then exercise real SQLite startup recovery.
+    second=service.submit("local-user","Another fixture","Processing","fixture",runtime_kind="cli",
+        budget={"max_minutes":1},autonomy="propose_only",baseline_id="base",
+        data_spec={"dataset_id":"fixture","sha256":"08"*32,"expected_outputs":["out.csv"]})
+    calls_before_restart=runtime.calls
+    platform.close()
+    from agent_platform.apps.bootstrap import Platform
+    from agent_platform.apps.settings import Settings
+    restarted=Platform(Settings(catalog_path=platform.catalog.path))
+    restarted.initialize()
+    try:
+        restarted_wb=restarted.workspace(ws.id).workbench
+        recovered_pending=restarted_wb.get_request(ws.id,second["id"])
+        recovered_running=restarted_wb.get_request(ws.id,req["id"])
+        assert recovered_pending["status"]=="WAITING_USER" and recovered_running["status"]=="WAITING_USER"
+        assert "does not auto-launch" in recovered_pending["required_action"]
+        assert ResearchService(ws.id,wb,tmp_path/"pending",runtime,authorized_profile="fixture").run_fixture_or_authorized(second["id"])["status"]=="WAITING_USER"
+    finally:
+        restarted.close()
+    assert runtime.calls==calls_before_restart
+
+
+def test_codex_profile_stays_disabled_without_owner_flag_and_needs_native_exe(tmp_path,monkeypatch):
+    from agent_platform.apps.settings import Settings
+    from agent_platform.apps.bootstrap import _codex_profile
+    monkeypatch.delenv("AGENT_CODEX_CLI_ENABLED",raising=False)
+    monkeypatch.delenv("AGENT_CODEX_REASONING_EFFORT",raising=False)
+    settings=Settings.from_env(project_root=tmp_path)
+    assert settings.codex_cli_enabled is False and settings.codex_reasoning_effort=="max"
+    assert _codex_profile(settings,lambda _:"C:/fake/codex.exe")== (None,None)
+    enabled=Settings(codex_cli_enabled=True)
+    assert _codex_profile(enabled,lambda _:None)==(None,None)
+    runtime,profile=_codex_profile(enabled,lambda name:"C:/Program Files/Codex/codex.exe" if name=="codex.exe" else None)
+    assert profile=="codex-local" and runtime.model=="gpt-6-luna" and runtime.reasoning_effort=="max"
+    try:Settings(codex_reasoning_effort="medium",codex_model="gpt-6-sol",codex_cli_enabled=True)
+    except ValueError:pass
+    else:raise AssertionError("unsupported selected model must not fall back")
+    try:Settings(codex_reasoning_effort="low",codex_cli_enabled=True)
+    except ValueError:pass
+    else:raise AssertionError("the owner-approved Luna profile must use max reasoning effort")
+
+
+def test_codex_profile_resolves_verified_npm_native_and_rejects_wrapper_only_path(tmp_path):
+    import json
+    from agent_platform.apps.bootstrap import _codex_profile
+    from agent_platform.apps.settings import Settings
+
+    prefix=tmp_path/"npm"
+    prefix.mkdir()
+    wrapper=prefix/"codex.ps1";wrapper.write_text("wrapper fixture",encoding="utf-8")
+    cmd_wrapper=prefix/"codex.cmd";cmd_wrapper.write_text("wrapper fixture",encoding="utf-8")
+    package_root=prefix/"node_modules"/"@openai"/"codex"
+    package_root.mkdir(parents=True)
+    package=("0.155.1","@openai/codex")
+    (package_root/"package.json").write_text(json.dumps({"name":package[1],"version":package[0],
+        "bin":{"codex":"bin/codex.js"},"optionalDependencies":{
+            "@openai/codex-win32-x64":"npm:@openai/codex@0.155.1-win32-x64"}}),encoding="utf-8")
+    native_root=package_root/"node_modules"/"@openai"/"codex-win32-x64"
+    native_root.mkdir(parents=True)
+    (native_root/"package.json").write_text(json.dumps({"name":"@openai/codex","version":"0.155.1-win32-x64",
+        "os":["win32"],"cpu":["x64"]}),encoding="utf-8")
+    native=native_root/"vendor"/"x86_64-pc-windows-msvc"/"bin"/"codex.exe"
+    native.parent.mkdir(parents=True);native.write_bytes(b"MZ fixture")
+    paths={"codex.ps1":str(wrapper),"codex.cmd":str(cmd_wrapper),"codex":str(cmd_wrapper)}
+    which=lambda name:paths.get(name)
+    settings=Settings(codex_cli_enabled=True)
+
+    runtime,profile=_codex_profile(settings,which,windows=True,machine="AMD64")
+    assert profile=="codex-local" and runtime.executable==str(native.resolve())
+    native.unlink()
+    assert _codex_profile(settings,which,windows=True,machine="AMD64")== (None,None)
+
+
+def test_codex_profile_owner_budget_caps_cannot_be_overridden_by_request(platform,tmp_path):
+    from agent_platform.application.research_service import ResearchService
+    ws=platform.workspaces.create(name="Budget policy",slug="research-budget-policy",actor_id="local-user")
+    service=ResearchService(ws.id,platform.workspace(ws.id).workbench,tmp_path/"cap",FixtureRuntime(),
+                            authorized_profile="fixture",max_minutes_cap=5,max_repair_cap=0)
+    for budget,autonomy in [({"max_minutes":6,"max_repair_attempts":0},"propose_only"),
+                            ({"max_minutes":5,"max_repair_attempts":1},"bounded_repairs")]:
+        try:service.submit("local-user","Do bounded work","Processing","fixture",runtime_kind="cli",
+            budget=budget,autonomy=autonomy,baseline_id="base",
+            data_spec={"dataset_id":"fixture","sha256":"10"*32,"expected_outputs":["out.csv"]})
+        except ValueError as exc:assert "owner-configured" in str(exc)
+        else:raise AssertionError("request cannot raise the owner policy cap")
 
 
 def test_agent_tool_permission_pauses_request_for_human_decision(platform,tmp_path):
@@ -156,7 +374,7 @@ def test_agent_tool_permission_pauses_request_for_human_decision(platform,tmp_pa
     ws=platform.workspaces.create(name="Permission research",slug="research-permission",actor_id="local-user")
     workbench=platform.workspace(ws.id).workbench
     service=ResearchService(ws.id,workbench,tmp_path/"permission",PermissionRuntime(),authorized_profile="fixture")
-    req=service.submit("local-user","Process a fixture","Processing","fixture",runtime_kind="acp",
+    req=service.submit("local-user","Process a fixture","Processing","fixture",runtime_kind="cli",
         budget={"max_minutes":2},autonomy="propose_only",baseline_id="base",data_spec={"dataset_id":"fixture","sha256":"04"*32,"expected_outputs":["out.csv"]})
     result=service.run_fixture_or_authorized(req["id"])
     assert result["status"]=="WAITING_USER"
@@ -180,7 +398,7 @@ def test_bounded_syntax_repair_obeys_owner_repair_cap(platform,tmp_path):
     ws=platform.workspaces.create(name="Repair research",slug="research-repair",actor_id="local-user")
     runtime=OneRepair();workbench=platform.workspace(ws.id).workbench
     service=ResearchService(ws.id,workbench,tmp_path/"repair",runtime,authorized_profile="fixture")
-    req=service.submit("local-user","Repair fixture syntax","Processing","fixture",runtime_kind="acp",
+    req=service.submit("local-user","Repair fixture syntax","Processing","fixture",runtime_kind="cli",
         budget={"max_minutes":2,"max_repair_attempts":1},autonomy="bounded_repairs",
         baseline_id="base",data_spec={"dataset_id":"fixture","sha256":"05"*32,"expected_outputs":["out.csv"]})
     done=service.run_fixture_or_authorized(req["id"])
@@ -194,7 +412,7 @@ def test_confirmed_agent_cancellation_is_persisted_as_cancelled(platform,tmp_pat
     ws=platform.workspaces.create(name="Cancelled research",slug="research-cancelled",actor_id="local-user")
     workbench=platform.workspace(ws.id).workbench
     service=ResearchService(ws.id,workbench,tmp_path/"cancelled",CancelledRuntime(),authorized_profile="fixture")
-    req=service.submit("local-user","Cancel research fixture","Processing","fixture",runtime_kind="acp",
+    req=service.submit("local-user","Cancel research fixture","Processing","fixture",runtime_kind="cli",
         budget={"max_minutes":1},autonomy="propose_only",baseline_id="base",data_spec={"dataset_id":"fixture","sha256":"06"*32,"expected_outputs":["out.csv"]})
     result=service.run_fixture_or_authorized(req["id"])
     assert result["status"]=="CANCELLED" and result["stages"][-1]["state"]=="CANCELLED"

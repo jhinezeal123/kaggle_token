@@ -9,7 +9,7 @@ import sqlite3
 import hashlib
 from urllib.parse import urlsplit
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
@@ -203,13 +203,19 @@ def create_app(*, platform=None, settings=None, github_identity=None):
         return rt.workbench.save_config(body.model_dump())
 
     @app.post("/v1/workspaces/{workspace_id}/requests", status_code=202)
-    def create_request(workspace_id: str, body: AskCreate, request: Request, who: Actor = Depends(actor)):
+    def create_request(workspace_id: str, body: AskCreate, request: Request, background: BackgroundTasks,
+                       idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=160),
+                       who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who, write=True)
         profile = body.agent_profile.strip()
-        return rt.research.submit(who.id, body.text, body.task_kind, profile,
-            runtime_kind=body.runtime_kind, endpoint=body.endpoint, credential_env=body.credential_env,
+        result=rt.research.submit(who.id, body.text, body.task_kind, profile,
+            runtime_kind=body.runtime_kind or ("cli" if profile=="codex-local" else ""), endpoint=body.endpoint, credential_env=body.credential_env,
             budget=body.budget, autonomy=body.autonomy, baseline_id=body.baseline_id,
-            data_spec=body.data_spec, evaluation=body.evaluation)
+            data_spec=body.data_spec, evaluation=body.evaluation,idempotency_key=idempotency_key)
+        replay=result.pop("_idempotent_replay",False)
+        if result.get("status")=="PENDING" and not replay:
+            background.add_task(rt.research.run_fixture_or_authorized,result["id"])
+        return result
 
     @app.get("/v1/workspaces/{workspace_id}/requests")
     def list_requests(workspace_id: str, request: Request, limit: int = Query(100, ge=1, le=500), who: Actor = Depends(actor)):

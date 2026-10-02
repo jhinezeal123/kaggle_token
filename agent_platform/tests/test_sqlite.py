@@ -314,6 +314,33 @@ def test_ready_workspace_migrates_at_startup_and_api_get_does_not(platform):
         restarted.close()
 
 
+def test_workspace_v6_database_migrates_request_idempotency_on_temporary_file(tmp_path):
+    import json
+    path=tmp_path/"workspace-v6.sqlite3"
+    with closing(sqlite3.connect(path)) as connection:
+        schema.migrate_workspace(connection,target_version=6)
+        assert connection.execute("PRAGMA user_version").fetchone()[0]==6
+        old_payload={"id":"req_preserved","workspace_id":"ws_migration","created_by":"local-user",
+                     "text":"preserve this request","task_kind":"Processing","agent_profile":"",
+                     "status":"WAITING_USER","created_at":"2026-10-01T00:00:00+00:00",
+                     "updated_at":"2026-10-01T00:00:00+00:00","baseline_id":"base-v1"}
+        connection.execute("INSERT INTO requests(id,workspace_id,created_at,updated_at,payload) VALUES(?,?,?,?,?)",
+                           (old_payload["id"],old_payload["workspace_id"],old_payload["created_at"],old_payload["updated_at"],json.dumps(old_payload,sort_keys=True)))
+        connection.commit()
+        schema.migrate_workspace(connection)
+        assert connection.execute("PRAGMA user_version").fetchone()[0]==7
+        columns={row[1] for row in connection.execute("PRAGMA table_info(requests)")}
+        assert "idempotency_key" in columns
+        indexes={row[1] for row in connection.execute("PRAGMA index_list(requests)")}
+        assert "requests_idempotency" in indexes
+        preserved=json.loads(connection.execute("SELECT payload FROM requests WHERE id=?",(old_payload["id"],)).fetchone()[0])
+        assert preserved==old_payload
+        connection.execute("UPDATE requests SET idempotency_key=? WHERE id=?",("same-key",old_payload["id"]))
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute("INSERT INTO requests(id,workspace_id,created_at,updated_at,payload,idempotency_key) VALUES(?,?,?,?,?,?)",
+                               ("req_duplicate","ws_migration","2026-10-02T00:00:00+00:00","2026-10-02T00:00:00+00:00",json.dumps({"id":"req_duplicate"}),"same-key"))
+
+
 def test_missing_ready_workspace_is_not_recreated_empty(platform, tmp_path):
     ws, _, _ = setup_experiment(platform)
     healthy, _, _ = setup_experiment(platform)
