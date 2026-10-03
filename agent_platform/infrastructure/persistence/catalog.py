@@ -230,6 +230,35 @@ class Catalog:
         except sqlite3.IntegrityError as exc:
             raise NotFoundError("workspace not found") from exc
 
+    def add_owner_membership(self, workspace_id, user_id):
+        """Offline owner association for one existing workspace.
+
+        Called only by the local-mode CLI before shared mode is enabled. It adds an owner
+        membership without touching created_by, historical launchers or account references,
+        and it never rewrites an existing non-owner membership.
+        """
+        record = self._record(workspace_id)
+        if record["provisioning_state"] != "READY":
+            raise ConflictError("Workspace database needs provisioning/recovery")
+        if not isinstance(user_id, str) or not user_id:
+            raise ValueError("Owner identity must be a canonical non-empty actor id")
+        with closing(self._connect()) as connection:
+            with transaction(connection):
+                if not connection.execute("SELECT 1 FROM users WHERE id=?", (user_id,)).fetchone():
+                    raise NotFoundError("Owner identity must be seeded before association")
+                current = connection.execute(
+                    "SELECT role FROM workspace_members WHERE workspace_id=? AND user_id=?",
+                    (workspace_id, user_id),
+                ).fetchone()
+                if current and current["role"] != "owner":
+                    raise ConflictError("Existing membership is not owner; use the member grant path")
+                connection.execute(
+                    """INSERT INTO workspace_members(workspace_id,user_id,role) VALUES(?,?,'owner')
+                       ON CONFLICT(workspace_id,user_id) DO UPDATE SET role='owner'""",
+                    (workspace_id, user_id),
+                )
+        return True
+
     def save_local_account_snapshot(self, snapshot):
         account_ref = snapshot.get("account_ref")
         if not isinstance(account_ref, str) or not _WORKSPACE_SAFE_ACCOUNT_REF.fullmatch(account_ref):

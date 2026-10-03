@@ -186,6 +186,10 @@ class ResearchService:
                "autonomy": request.get("autonomy"), "budget": request.get("budget") or {}}
         return hashlib.sha256(json.dumps(pin, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
+    def selects_authorized_runtime(self, agent_profile, runtime_kind):
+        """True when a submission would launch the configured local agent CLI."""
+        return agent_profile==self.authorized_profile and self.runtime is not None and runtime_kind=="cli"
+
     def submit(self, actor_id: str, text: str, task_kind: str, agent_profile: str = "", *,
                runtime_kind: str = "", endpoint: str = "", credential_env: str = "",
                budget: dict[str, Any] | None = None, autonomy: str = "",
@@ -243,7 +247,7 @@ class ResearchService:
                   "baseline":bool(baseline),"dataset":pinned_dataset,
                   "evaluation":True if processing else pinned_evaluation,
                   "processing_output_contract":output_contract if processing else True}
-        selected=(agent_profile==self.authorized_profile and self.runtime is not None and runtime_kind=="cli")
+        selected=self.selects_authorized_runtime(agent_profile,runtime_kind)
         if not selected:required["installed_cli_or_runtime_authorization"]=False
         missing=[name for name,ok in required.items() if not ok]
         mode="processing_only" if processing else "measured_evaluation"

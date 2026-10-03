@@ -1,6 +1,88 @@
 from dataclasses import dataclass, field
+import ipaddress
 import os
 from pathlib import Path
+import re
+from urllib.parse import urlsplit
+
+TAILSCALE_ACTOR_PREFIX = "tailscale:"
+TAILSCALE_LOGIN_MAX = 320
+_LOGIN_BODY = re.compile(r"^[^\s,\x00-\x1f\x7f]+$")
+_DNS_HOST = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
+
+
+def _has_control(value: str) -> bool:
+    return any(character < " " or character == "\x7f" for character in value)
+
+
+def tailscale_actor_id(login: str) -> str:
+    """Canonical actor id for a verified Serve login (mirrors the github:<id> convention)."""
+    return TAILSCALE_ACTOR_PREFIX + login
+
+
+def canonical_tailscale_login(value: str) -> str:
+    """Canonical Serve login, shared by settings, auth and the CLI.
+
+    Control characters are rejected on the raw value *before* surrounding spaces are
+    removed, so a smuggled CR/LF/TAB can never canonicalise into an allowlisted login.
+    """
+    if not isinstance(value, str):
+        raise ValueError("Tailscale login must be a string")
+    if _has_control(value):
+        raise ValueError("Tailscale login must not contain control characters")
+    login = value.strip().lower()
+    if not login or len(login) > TAILSCALE_LOGIN_MAX or not _LOGIN_BODY.match(login):
+        raise ValueError("Tailscale login is empty, overlong, or contains invalid characters")
+    return login
+
+
+def canonical_https_origin(value: str) -> str:
+    """Return the canonical lowercase HTTPS DNS origin, or raise when the value is not one.
+
+    Serve publishes a MagicDNS name, so the configured origin is deliberately limited to a
+    DNS host: IP literals (including bracketed IPv6) are rejected rather than half-supported.
+    Every rejection happens before parsing, because urlsplit silently deletes CR/LF/TAB.
+
+    The canonical spelling omits the default HTTPS port: ``https://host:443`` is accepted on
+    input and returned as ``https://host``, so the stored origin is exactly what a browser
+    serialises in its ``Origin`` header (which omits ``:443``). Any non-default port is kept
+    exactly as written. Exactly one trailing slash is tolerated on input and never returned;
+    two or more are a path, not a spelling, and are rejected.
+    """
+    if not isinstance(value, str):
+        raise ValueError("AGENT_PUBLIC_URL must be a string")
+    if _has_control(value) or any(character.isspace() for character in value):
+        raise ValueError("AGENT_PUBLIC_URL must not contain control characters or whitespace")
+    candidate = value[:-1] if value.endswith("/") else value
+    parts = urlsplit(candidate)
+    if parts.scheme != "https" or not parts.hostname:
+        raise ValueError("AGENT_PUBLIC_URL must be an https origin in tailscale mode")
+    host = parts.hostname
+    if host != host.lower() or len(host) > 253 or not _DNS_HOST.match(host):
+        raise ValueError("AGENT_PUBLIC_URL must be a lowercase DNS host, not an IP literal or wildcard")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        # An IPv4 literal also matches the DNS label pattern; reject it explicitly.
+        raise ValueError("AGENT_PUBLIC_URL must be a DNS name, not an IP literal")
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError("AGENT_PUBLIC_URL has a malformed or out-of-range port") from None
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("AGENT_PUBLIC_URL port must be from 1 to 65535")
+    origin = f"https://{host}{f':{port}' if port not in (None, 443) else ''}"
+    accepted = {origin}
+    if port == 443:
+        # The explicit default spelling is the same audience, so it is normalised, not refused.
+        accepted.add(f"https://{host}:443")
+    # Reconstructing and comparing rejects userinfo, paths, queries, fragments, stray colons,
+    # non-canonical port spellings (`:0443`, `:+443`, `:`) and anything urlsplit normalises.
+    if candidate not in accepted:
+        raise ValueError("AGENT_PUBLIC_URL must be a canonical HTTPS origin without path, query or fragment")
+    return origin
 
 
 def environment(path: str = ".env.platform") -> dict[str, str]:
@@ -26,6 +108,8 @@ class Settings:
     github_client_secret: str = field(default="", repr=False)
     notion_api_token: str = field(default="", repr=False)
     github_allowed_logins: tuple[str, ...] = ()
+    tailscale_allowed_logins: tuple[str, ...] = ()
+    tailscale_owner_login: str = ""
     public_url: str = "http://127.0.0.1:8780"
     codex_cli_enabled: bool = False
     codex_model: str = "gpt-6-luna"
@@ -37,13 +121,46 @@ class Settings:
     def __post_init__(self):
         if self.busy_timeout_ms < 100 or self.busy_timeout_ms > 30000:
             raise ValueError("AGENT_SQLITE_BUSY_TIMEOUT_MS must be between 100 and 30000")
-        if self.auth_mode not in {"local", "github"}:
-            raise ValueError("AGENT_AUTH_MODE must be local or github")
+        if self.auth_mode not in {"local", "github", "tailscale"}:
+            raise ValueError("AGENT_AUTH_MODE must be local, github or tailscale")
         if self.auth_mode == "github" and (
             not self.github_client_id or not self.github_client_secret or not self.github_allowed_logins
             or not self.public_url.startswith("https://")
         ):
             raise ValueError("Team mode requires GitHub OAuth credentials, allowed logins and an HTTPS AGENT_PUBLIC_URL")
+        if not isinstance(self.tailscale_owner_login, str):
+            raise ValueError("AGENT_TAILSCALE_OWNER_LOGIN must be a string")
+        if not isinstance(self.tailscale_allowed_logins, tuple) or any(
+                not isinstance(login, str) for login in self.tailscale_allowed_logins):
+            raise ValueError("AGENT_TAILSCALE_ALLOWED_LOGINS must be a tuple of logins")
+        # Validated in every mode: the offline owner association needs the owner login
+        # configured while auth_mode is still "local", before any HTTPS origin exists.
+        if self.tailscale_allowed_logins:
+            allowed = tuple(canonical_tailscale_login(login) for login in self.tailscale_allowed_logins)
+            if allowed != self.tailscale_allowed_logins:
+                raise ValueError("AGENT_TAILSCALE_ALLOWED_LOGINS must contain canonical lowercase logins")
+            if len(set(allowed)) != len(allowed):
+                raise ValueError("AGENT_TAILSCALE_ALLOWED_LOGINS must not repeat a login")
+            if not self.tailscale_owner_login:
+                raise ValueError("AGENT_TAILSCALE_OWNER_LOGIN is required when an allowlist is configured")
+            if canonical_tailscale_login(self.tailscale_owner_login) not in allowed:
+                raise ValueError("AGENT_TAILSCALE_OWNER_LOGIN must be one of the allowed logins")
+            if canonical_tailscale_login(self.tailscale_owner_login) != self.tailscale_owner_login:
+                raise ValueError("AGENT_TAILSCALE_OWNER_LOGIN must be a canonical lowercase login")
+        elif self.tailscale_owner_login:
+            # The owner login alone is valid in local mode: it is what the offline
+            # `workspace add-owner` association checks against, before shared mode exists.
+            if canonical_tailscale_login(self.tailscale_owner_login) != self.tailscale_owner_login:
+                raise ValueError("AGENT_TAILSCALE_OWNER_LOGIN must be a canonical lowercase login")
+        if self.auth_mode == "tailscale":
+            if not self.tailscale_allowed_logins:
+                raise ValueError("Tailscale mode requires AGENT_TAILSCALE_ALLOWED_LOGINS")
+            # A directly constructed Settings must already be canonical. Environment parsing
+            # normalises the tolerated spellings (one trailing slash, explicit default :443),
+            # so a value that is still non-canonical here is a caller error and fails fast
+            # instead of being silently reinterpreted.
+            if canonical_https_origin(self.public_url) != self.public_url:
+                raise ValueError("Tailscale mode requires a canonical HTTPS AGENT_PUBLIC_URL origin")
         if self.codex_reasoning_effort not in {"low", "medium", "high", "xhigh", "max", "ultra"}:
             raise ValueError("AGENT_CODEX_REASONING_EFFORT is not supported")
         if self.codex_cli_enabled and (self.codex_model != "gpt-6-luna" or self.codex_reasoning_effort != "max"):
@@ -61,17 +178,30 @@ class Settings:
         kaggle_account_root=Path(account_root) if account_root else None
         if root and kaggle_account_root is not None and not kaggle_account_root.is_absolute():
             kaggle_account_root=root/kaggle_account_root
+        auth_mode=env.get("AGENT_AUTH_MODE", "local")
+        public_url=env.get("AGENT_PUBLIC_URL", "http://127.0.0.1:8780")
+        if auth_mode == "tailscale":
+            # Validate the raw configured value. Stripping path characters first would accept
+            # "https://host////" as a bare origin; only the canonical spelling, exactly one
+            # trailing slash, or the explicit default :443 spelling is admitted, then normalised.
+            public_url=canonical_https_origin(public_url)
+        else:
+            public_url=public_url.rstrip("/")
+        owner_env=env.get("AGENT_TAILSCALE_OWNER_LOGIN", "")
+        tailscale_owner_login=canonical_tailscale_login(owner_env) if owner_env.strip() else ""
         return cls(
             catalog_path=catalog_path,
             kaggle_account_root=kaggle_account_root,
             busy_timeout_ms=int(env.get("AGENT_SQLITE_BUSY_TIMEOUT_MS", "5000")),
-            auth_mode=env.get("AGENT_AUTH_MODE", "local"),
+            auth_mode=auth_mode,
             local_user=env.get("AGENT_LOCAL_USER", "local-user"),
             github_client_id=env.get("AGENT_GITHUB_CLIENT_ID", ""),
             github_client_secret=env.get("AGENT_GITHUB_CLIENT_SECRET", ""),
             notion_api_token=env.get("AGENT_NOTION_TOKEN", ""),
             github_allowed_logins=tuple(x.strip().lower() for x in env.get("AGENT_GITHUB_ALLOWED_LOGINS", "").split(",") if x.strip()),
-            public_url=env.get("AGENT_PUBLIC_URL", "http://127.0.0.1:8780").rstrip("/"),
+            tailscale_allowed_logins=tuple(canonical_tailscale_login(x) for x in env.get("AGENT_TAILSCALE_ALLOWED_LOGINS", "").split(",") if x.strip()),
+            tailscale_owner_login=tailscale_owner_login,
+            public_url=public_url,
             codex_cli_enabled=env.get("AGENT_CODEX_CLI_ENABLED", "false").lower() == "true",
             codex_model=env.get("AGENT_CODEX_MODEL", "gpt-6-luna"),
             codex_reasoning_effort=env.get("AGENT_CODEX_REASONING_EFFORT", "max"),

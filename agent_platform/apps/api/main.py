@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from agent_platform.apps.bootstrap import Platform
-from agent_platform.apps.settings import Settings
+from agent_platform.apps.settings import Settings, tailscale_actor_id
 from agent_platform.execution.bundle import RECIPES, load_verified, sha256
 from agent_platform.domain.enums import RunStatus
 from agent_platform.ports.errors import ApplicationError, ConflictError, NotFoundError, PermissionDeniedError
@@ -130,35 +130,72 @@ def create_app(*, platform=None, settings=None, github_identity=None):
             "accounts": accounts,
         })
 
-    def require_local_account_owner(current):
-        if current.settings.auth_mode != "local":
-            raise HTTPException(status_code=403,detail="Kaggle account inventory is local-owner-only until workspace account grants are implemented")
+    def require_machine_owner(current, who):
+        """Coordinator-scoped privileges never follow workspace membership.
+
+        A member who creates their own workspace owns that workspace, but is never the
+        coordinator owner.
+        """
+        settings = current.settings
+        if settings.auth_mode == "local":
+            if who.id != settings.local_user:
+                raise HTTPException(status_code=403, detail="Coordinator administration is local-owner-only")
+            return
+        if settings.auth_mode == "tailscale":
+            if not settings.tailscale_owner_login or who.id != tailscale_actor_id(settings.tailscale_owner_login):
+                raise HTTPException(status_code=403,
+                                    detail="Coordinator administration is limited to the configured coordinator owner")
+            return
+        raise HTTPException(status_code=403,detail="Kaggle account inventory is local-owner-only until workspace account grants are implemented")
+
+    def require_workspace_provisioner(current, who):
+        """Shared mode is coordinator-managed: only the configured coordinator owner creates spaces.
+
+        Workspace ownership alone never authorises space creation, and nothing here transfers or
+        promotes ownership. Per-workspace resource grants are storage-only so far (catalog schema 4
+        holds the table, no route reads it), and there is no owner-transfer mechanism, so a
+        member-created space would be stranded with no actor able to configure it. Local and GitHub
+        modes keep their existing behaviour.
+        """
+        if current.settings.auth_mode == "tailscale":
+            require_machine_owner(current, who)
+
+    def require_shared_credential_owner(current, who):
+        """Temporary safe restriction until per-workspace resource grants are implemented.
+
+        Every path that spends a globally configured private resource -- a provider account and
+        its budget, local execution, workspace workload configuration, or a shared
+        Notion/W&B credential -- is limited to the configured coordinator owner. Ordinary idea
+        requests, comments, notes, scoped reads and cancelling your own run stay open to members.
+        """
+        if current.settings.auth_mode == "tailscale":
+            require_machine_owner(current, who)
 
     @app.get("/v1/accounts")
     def list_accounts(request: Request, who: Actor = Depends(actor)):
-        current=request.app.state.platform;require_local_account_owner(current)
+        current=request.app.state.platform;require_machine_owner(current,who)
         # Cached SQLite snapshots only; never authenticates or calls Kaggle from a read path.
         return jsonable_encoder(current.accounts.list())
 
     @app.get("/v1/accounts/discovery")
     def account_discovery_status(request: Request, who: Actor = Depends(actor)):
-        current=request.app.state.platform;require_local_account_owner(current)
+        current=request.app.state.platform;require_machine_owner(current,who)
         return jsonable_encoder(current.accounts.discovery_status())
 
     @app.post("/v1/accounts/refresh", status_code=202)
     def refresh_account(body: AccountRefreshCreate, request: Request, who: Actor = Depends(actor)):
-        current=request.app.state.platform;require_local_account_owner(current)
+        current=request.app.state.platform;require_machine_owner(current,who)
         job_id = current.accounts.request_refresh(body.account_ref)
         return {"id": job_id, "account_ref": body.account_ref, "state": "pending"}
 
     @app.get("/v1/accounts/refresh")
     def list_account_refresh_jobs(request: Request, limit: int=Query(default=50,ge=1,le=100), who: Actor = Depends(actor)):
-        current=request.app.state.platform;require_local_account_owner(current)
+        current=request.app.state.platform;require_machine_owner(current,who)
         return jsonable_encoder(current.accounts.refresh_jobs(limit))
 
     @app.get("/v1/accounts/refresh/{job_id}")
     def account_refresh_status(job_id: str, request: Request, who: Actor = Depends(actor)):
-        current=request.app.state.platform;require_local_account_owner(current)
+        current=request.app.state.platform;require_machine_owner(current,who)
         job = current.accounts.refresh_job(job_id)
         if job is None:
             raise NotFoundError("Account refresh job not found")
@@ -178,6 +215,7 @@ def create_app(*, platform=None, settings=None, github_identity=None):
 
     @app.post("/v1/workspaces", status_code=201)
     def create_workspace(body: WorkspaceCreate, request: Request, who: Actor = Depends(actor)):
+        require_workspace_provisioner(request.app.state.platform, who)
         created = jsonable_encoder(request.app.state.platform.workspaces.create(
             name=body.name, slug=body.slug, description=body.description, actor_id=who.id,
         ))
@@ -186,6 +224,11 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     @app.post("/v1/workspaces/{workspace_id}/provision")
     def recover_provision(workspace_id: str, request: Request, who: Actor = Depends(actor)):
         current = request.app.state.platform
+        # Machine ownership is checked first, so a plain member is refused before any workspace
+        # lookup and the response cannot disclose whether another workspace exists. An existing
+        # workspace owner is still required on top of it, and a non-member sees the same not-found
+        # answer as an unknown identifier.
+        require_workspace_provisioner(current, who)
         current.catalog.authorize(workspace_id, who.id, owner=True)
         current.catalog.provision(workspace_id)
         return {"workspace_id": workspace_id, "state": "READY"}
@@ -199,6 +242,7 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     @app.post("/v1/workspaces/{workspace_id}/experiments", status_code=201)
     def create_experiment(workspace_id: str, body: ExperimentCreate, request: Request, who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who, write=True)
+        require_shared_credential_owner(request.app.state.platform, who)
         if body.base_experiment_id:
             rt.experiments.require(body.base_experiment_id)
         values = body.model_dump(exclude={"code_ref", "notebook_path"})
@@ -223,6 +267,7 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     @app.put("/v1/workspaces/{workspace_id}/config")
     def put_workspace_config(workspace_id: str, body: WorkspaceConfigUpdate, request: Request, who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who, write=True)
+        require_shared_credential_owner(request.app.state.platform, who)
         return rt.workbench.save_config(body.model_dump())
 
     @app.get("/v1/workspaces/{workspace_id}/notion")
@@ -234,18 +279,21 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     def configure_notion_mirror(workspace_id: str, body: NotionConfigure, request: Request,
                                 who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who, owner=True)
+        require_shared_credential_owner(request.app.state.platform, who)
         return jsonable_encoder(rt.notion.configure(body.parent_page_id))
 
     @app.post("/v1/workspaces/{workspace_id}/notion/initialize", status_code=202)
     def initialize_notion_mirror(workspace_id: str, body: NotionInitialize, request: Request,
                                  who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who, owner=True)
+        require_shared_credential_owner(request.app.state.platform, who)
         return jsonable_encoder(rt.notion.initialize(confirm_absent=body.confirm_absent))
 
     @app.post("/v1/workspaces/{workspace_id}/notion/sync", status_code=202)
     def sync_notion_mirror(workspace_id: str, body: NotionSync, request: Request,
                            who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who, owner=True)
+        require_shared_credential_owner(request.app.state.platform, who)
         return jsonable_encoder(rt.notion.request_sync(confirm_absent_run_id=body.confirm_absent_run_id))
 
     @app.post("/v1/workspaces/{workspace_id}/requests", status_code=202)
@@ -254,8 +302,11 @@ def create_app(*, platform=None, settings=None, github_identity=None):
                        who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who, write=True)
         profile = body.agent_profile.strip()
+        runtime_kind = body.runtime_kind or ("cli" if profile == "codex-local" else "")
+        if rt.research.selects_authorized_runtime(profile, runtime_kind):
+            require_shared_credential_owner(request.app.state.platform, who)
         result=rt.research.submit(who.id, body.text, body.task_kind, profile,
-            runtime_kind=body.runtime_kind or ("cli" if profile=="codex-local" else ""), endpoint=body.endpoint, credential_env=body.credential_env,
+            runtime_kind=runtime_kind, endpoint=body.endpoint, credential_env=body.credential_env,
             budget=body.budget, autonomy=body.autonomy, baseline_id=body.baseline_id,
             data_spec=body.data_spec, evaluation=body.evaluation,idempotency_key=idempotency_key)
         replay=result.pop("_idempotent_replay",False)
@@ -278,6 +329,7 @@ def create_app(*, platform=None, settings=None, github_identity=None):
                              idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=160),
                              who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who, write=True, owner=True)
+        require_shared_credential_owner(request.app.state.platform, who)
         if not idempotency_key or not re.fullmatch(r"[A-Za-z0-9._:-]{1,160}", idempotency_key):
             raise HTTPException(status_code=422, detail="An explicit idempotency key is required for proposal approval")
         proposal = rt.workbench.get_request(workspace_id, request_id)
@@ -298,6 +350,7 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     def launch_run(workspace_id: str, experiment_id: str, body: RunCreate, request: Request,
                    idempotency_key: str | None = Header(default=None, max_length=160), who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who, write=True)
+        require_shared_credential_owner(request.app.state.platform, who)
         experiment = rt.experiments.require(experiment_id)
         kaggle_policy=None;kaggle_username=None
         if body.provider=="local":
@@ -422,6 +475,7 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     def resume_run(workspace_id: str, run_id: str, body: ResumeCreate, request: Request,
                    idempotency_key: str | None = Header(default=None, max_length=160), who: Actor = Depends(actor)):
         rt,_=scoped(request,workspace_id,who,write=True)
+        require_shared_credential_owner(request.app.state.platform, who)
         source=rt.runs.require(run_id)
         if source.status not in {RunStatus.FAILED,RunStatus.CANCELLED}:
             raise ConflictError("Resume requires a stopped FAILED or CANCELLED source run")
@@ -488,11 +542,13 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     def bind_tracking_run(workspace_id: str, run_id: str, body: TrackingBindCreate,
                           request: Request, who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who, write=True, owner=True)
+        require_shared_credential_owner(request.app.state.platform, who)
         return jsonable_encoder(rt.tracking.bind(run_id, body.entity, body.project, body.remote_run_id, who.id))
 
     @app.post("/v1/workspaces/{workspace_id}/runs/{run_id}/tracking/refresh", status_code=202)
     def refresh_tracking_run(workspace_id: str, run_id: str, request: Request, who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who, write=True, owner=True)
+        require_shared_credential_owner(request.app.state.platform, who)
         return jsonable_encoder(rt.tracking.request_refresh(run_id))
 
     @app.get("/v1/workspaces/{workspace_id}/runs/{run_id}/logs")
@@ -569,6 +625,8 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     @app.post("/v1/workspaces/{workspace_id}/commands", status_code=202)
     def command(workspace_id: str, body: AskCreate, request: Request, who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who, write=True)
+        if rt.research.selects_authorized_runtime(body.agent_profile, body.runtime_kind):
+            require_shared_credential_owner(request.app.state.platform, who)
         return rt.research.submit(who.id, body.text, body.task_kind, body.agent_profile,
             runtime_kind=body.runtime_kind, endpoint=body.endpoint, credential_env=body.credential_env,
             budget=body.budget, autonomy=body.autonomy, baseline_id=body.baseline_id,

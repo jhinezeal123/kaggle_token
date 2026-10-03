@@ -50,6 +50,9 @@ def parser():
     ws.add_parser("list")
     create = ws.add_parser("create"); create.add_argument("name"); create.add_argument("slug"); create.add_argument("--description", default="")
     use = ws.add_parser("use"); use.add_argument("workspace_id")
+    add_owner = ws.add_parser("add-owner", help="offline: associate the configured coordinator owner with an existing workspace")
+    add_owner.add_argument("--login", required=True, help="must equal AGENT_TAILSCALE_OWNER_LOGIN")
+    add_owner.add_argument("--confirm", action="store_true")
     config = sub.add_parser("config"); config.add_argument("--set-api")
     ask = sub.add_parser("ask"); ask.add_argument("text"); ask.add_argument("--type", default="TRAINING", choices=["TRAINING","EDA","Processing","Testing","Other"]); ask.add_argument("--agent-profile", default="")
     ask.add_argument("--max-minutes",type=int,default=5);ask.add_argument("--autonomy",choices=["propose_only","bounded_repairs"],default="propose_only");ask.add_argument("--max-repair-attempts",type=int,default=0)
@@ -140,6 +143,13 @@ def main(argv=None):
         emit(result,args.json);return 0
     if args.group == "serve":
         try:
+            import ipaddress
+            try:
+                loopback = ipaddress.ip_address(args.host).is_loopback
+            except ValueError:
+                loopback = args.host.strip().lower() == "localhost"
+            if not loopback:
+                raise ValueError("serve binds a loopback host only; publish the coordinator through Tailscale Serve")
             import uvicorn
             from agent_platform.apps.api.main import create_app
             from agent_platform.apps.settings import Settings
@@ -147,6 +157,31 @@ def main(argv=None):
             return 0
         except KeyboardInterrupt:return 130
         except (OSError,RuntimeError,ValueError) as exc:return fail(exc,args.json)
+    if args.group == "workspace" and args.action == "add-owner":
+        # Offline, direct-catalog association. Runs only in local mode, before shared mode.
+        if not args.confirm: return fail("add-owner requires --confirm", args.json)
+        if not args.workspace: return fail("add-owner requires --workspace <id>", args.json)
+        try:
+            from agent_platform.apps.settings import Settings, canonical_tailscale_login, tailscale_actor_id
+            from agent_platform.infrastructure.persistence.catalog import Catalog
+            from agent_platform.ports.errors import ApplicationError
+            settings=Settings.from_env(project_root=project)
+            if settings.auth_mode != "local":
+                return fail("add-owner runs only in local mode, before shared mode is enabled", args.json)
+            login=canonical_tailscale_login(args.login)
+            if not settings.tailscale_owner_login or login != settings.tailscale_owner_login:
+                return fail("add-owner requires the configured AGENT_TAILSCALE_OWNER_LOGIN", args.json)
+            if not Path(settings.catalog_path).is_file():
+                return fail("No platform catalog found; initialize the coordinator before associating an owner", args.json)
+            catalog=Catalog(settings.catalog_path, busy_timeout_ms=settings.busy_timeout_ms)
+            catalog.authorize(args.workspace, settings.local_user, owner=True)
+            catalog.ensure_user(tailscale_actor_id(login), login)
+            catalog.add_owner_membership(args.workspace, tailscale_actor_id(login))
+            result={"workspace_id":args.workspace,"user_id":tailscale_actor_id(login),"role":"owner","auth_mode":settings.auth_mode}
+        except ApplicationError as exc:
+            return fail(f"{type(exc).__name__}: {exc}", args.json)
+        except (OSError,RuntimeError,ValueError) as exc:return fail(exc,args.json)
+        emit(result,args.json);return 0
     try:cfg=read_config(project)
     except RuntimeError as exc:return fail(exc,args.json)
     if args.group == "config":

@@ -49,6 +49,7 @@ from agent_platform.infrastructure.persistence.tracking_cache import SQLiteTrack
 from agent_platform.infrastructure.persistence.notion_mirror import SQLiteNotionMirrorStore
 from agent_platform.infrastructure.notion_transport import NotionHttpTransport
 from agent_platform.infrastructure.wandb_reader import WandbSdkProcessReader
+from agent_platform.apps.settings import tailscale_actor_id
 
 logger = logging.getLogger(__name__)
 _NOTION_JOB_MAX_SECONDS = 50.0
@@ -291,6 +292,9 @@ class Platform:
                 runtime.tracking.recover_interrupted()
             if self.settings.auth_mode == "local":
                 self.catalog.ensure_user(self.settings.local_user, self.settings.local_user)
+            # Deterministic preseed so an authenticated cached GET never creates users.
+            for login in self.settings.tailscale_allowed_logins:
+                self.catalog.ensure_user(tailscale_actor_id(login), login)
             self.scheduler.start()
             self._initialized = True
         except BaseException as startup_error:
