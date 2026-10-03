@@ -105,21 +105,25 @@ class RunRepository(_VersionedRepository):
             ).fetchone()
         return decode(Run, row["payload"]) if row else None
 
-    def list_for_research_request(self, request_id, *, after=None, limit=25):
+    def list_for_research_request(self, request_id, *, workspace_id, after=None, limit=25):
         """Runs whose frozen, immutable spec pins this research request.
 
         The relation is read from the persisted snapshot
         (``execution_spec.research_proposal.request_id``), never from the
         experiment, the creation time or the global run list, so two approved
         attempts of one request stay two rows and an unrelated manual run of the
-        same experiment is never linked. Ordered like ``list_page`` so the same
-        ``(created_at, id)`` cursor keeps paging stable.
+        same experiment is never linked. The workspace is an explicit argument so
+        the session-bound adapter and the global in-memory adapter answer the same
+        question; a foreign workspace returns nothing. Ordered like ``list_page``
+        so the same ``(created_at, id)`` cursor keeps paging stable.
         """
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("Run page size must be between 1 and 100")
+        if workspace_id != self.session.workspace_id:
+            return []
         sql = ("SELECT payload FROM runs WHERE workspace_id=?"
                " AND json_extract(payload,'$.spec_snapshot.execution_spec.research_proposal.request_id')=?")
-        values: tuple = (self.session.workspace_id, request_id)
+        values: tuple = (workspace_id, request_id)
         if after is not None:
             created_at, run_id = after
             sql += " AND (created_at>? OR (created_at=? AND id>?))"

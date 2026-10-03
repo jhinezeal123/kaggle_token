@@ -6,15 +6,25 @@ approved run, the persisted run row, and the collected execution record and
 artifacts. The request's own ``report`` is never touched - it describes a
 prepared proposal and its validators require it to stay explicitly unmeasured.
 
+A row is reported as an attempt of the request only when its frozen provenance
+still agrees with the saved request record that released it (workspace, pinned
+baseline, approver, context, diff, source and data pins). A row that merely
+copies the request id - or that disagrees with those released pins - is counted
+as an unlinked mismatch and emits no metric, verdict or detail of its own. The
+proposal source and dataset files are never re-read, so an approved attempt
+stays an approved attempt after its files disappear.
+
 This module performs no write, launch, job, event, provider or agent call, and
 it never turns a compiled file, a present report file or a missing active
 session into a success claim. A metric is reported only for a verified success
-that the collected execution record and every required artifact corroborate; any
-weaker claim is returned as an explicit unverified claim with its reason.
+that the persisted collection receipt and every required artifact corroborate;
+any weaker claim is returned as an explicit unverified claim with its reason.
 """
 from __future__ import annotations
 
 import math
+import re
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
@@ -28,6 +38,16 @@ from agent_platform.ports.workbench import RunEvidenceStore
 DEFAULT_LIMIT = 25
 MAX_LIMIT = 100
 _ARTIFACT_PAGE = 100
+# The artifact tables are bounded like the other local history stores. A read
+# that stops at this bound is an explicitly incomplete inventory: it never
+# claims a required output is missing and it never corroborates a metric.
+_ARTIFACT_TOTAL_BOUND = 500
+# One persisted artifact row cannot exceed the runner's own per-file bound.
+_MAX_ARTIFACT_BYTES = 100_000_000
+_DIGEST = re.compile(r"[0-9a-fA-F]{64}")
+# The one frozen recipe whose data scope is synthetic by construction; a declared
+# synthetic-data text is never taken as proof by itself.
+_SYNTHETIC_TRAINING_RECIPE = "training.linear_synthetic"
 _ACTIVE_STATUSES = frozenset({RunStatus.PENDING, RunStatus.QUEUED, RunStatus.STARTING,
                               RunStatus.RUNNING, RunStatus.CANCEL_REQUESTED,
                               RunStatus.SUBMISSION_UNCERTAIN})
@@ -61,11 +81,23 @@ def _mapping(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _text(value: Any) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _digest(value: Any) -> str | None:
+    return value if isinstance(value, str) and _DIGEST.fullmatch(value) else None
+
+
 def _finite(value: Any) -> float | None:
-    """A real persisted finite number, never a bool, string, NaN or infinity."""
+    """A real persisted finite number, never a bool, string, NaN, infinity or an
+    integer too large to be a real measurement."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
     return number if math.isfinite(number) else None
 
 
@@ -74,9 +106,142 @@ def _metric_claim(run: Run) -> dict[str, Any] | None:
     value = _finite(run.primary_metric_value)
     if not isinstance(run.primary_metric_name, str) or not run.primary_metric_name or value is None:
         return None
+    metrics = run.metrics if isinstance(run.metrics, dict) else {}
     return {"name": run.primary_metric_name, "value": value,
-            "all": {name: number for name, raw in sorted(run.metrics.items())
-                    if (number := _finite(raw)) is not None}}
+            "all": {name: number for name, raw in metrics.items()
+                    if isinstance(name, str) and (number := _finite(raw)) is not None}}
+
+
+def _artifact_rows(evidence: RunEvidenceStore, run_id: str) -> tuple[list[dict[str, Any]], bool]:
+    """Read the persisted artifact rows in bounded pages; report completeness."""
+    rows: list[dict[str, Any]] = []
+    offset = 0
+    while offset < _ARTIFACT_TOTAL_BOUND:
+        page = evidence.artifacts(run_id, offset, _ARTIFACT_PAGE)
+        offset += len(page)
+        rows.extend(item for item in page if isinstance(item, dict))
+        if len(page) < _ARTIFACT_PAGE:
+            return rows, True
+    return rows, False
+
+
+def _artifact_ok(item: dict[str, Any]) -> bool:
+    """One collected artifact receipt: a declared kind, a well-formed digest and a
+    recorded size inside the runner's own bound."""
+    size = item.get("size_bytes")
+    return (_text(item.get("kind")) is not None and _digest(item.get("sha256")) is not None
+            and isinstance(size, int) and not isinstance(size, bool)
+            and 0 <= size <= _MAX_ARTIFACT_BYTES)
+
+
+def _required_kinds(spec: dict[str, Any]) -> list[str] | None:
+    """The declared required artifact kinds, or ``None`` for a malformed contract.
+
+    ``None`` is never read as "nothing is required": an absent, empty or
+    non-string list cannot corroborate a measurement.
+    """
+    declared = _mapping(spec.get("result_schema")).get("required_artifact_kinds")
+    if not isinstance(declared, list) or not declared or any(_text(kind) is None for kind in declared):
+        return None
+    return list(declared)
+
+
+def _receipt_ok(record: Any) -> bool:
+    """The persisted collection receipt identity behind a success claim."""
+    return (_text(getattr(record, "handle", None)) is not None
+            and _digest(getattr(record, "manifest_sha256", None)) is not None
+            and _text(getattr(record, "bundle_ref", None)) is not None)
+
+
+def _score_contract(spec: dict[str, Any], evaluation: dict[str, Any]) -> str:
+    """The score semantics the frozen spec actually declares, not its type string."""
+    schema = _mapping(spec.get("result_schema"))
+    if spec.get("notebook_type") == "TRAINING":
+        if (schema.get("kind") == "registered-training-metric"
+                and _text(evaluation.get("metric")) is not None
+                and schema.get("metric") == evaluation.get("metric")
+                and schema.get("version") == evaluation.get("version")
+                and schema.get("direction") == evaluation.get("direction")):
+            return "registered_training_metric"
+        return "unknown"
+    if spec.get("notebook_type") == "ETC" and schema.get("kind") == "etc-task-output":
+        return "outputs_only"
+    return "unknown"
+
+
+def _data_scope(spec: dict[str, Any]) -> str:
+    """The data scope the frozen spec pins, not the presence of a declaration text."""
+    if _text(spec.get("data_path")) is not None or _digest(spec.get("data_path_sha256")) is not None:
+        return "pinned_file"
+    if (spec.get("notebook_type") == "TRAINING" and spec.get("recipe") == _SYNTHETIC_TRAINING_RECIPE
+            and spec.get("data_path") is None):
+        return "synthetic"
+    return "unspecified"
+
+
+def _approved_attempt(run: Run, request: dict[str, Any], request_id: str, workspace_id: str) -> bool:
+    """Whether the frozen run pins still match the saved request that released them.
+
+    Only persisted, immutable fields are compared. The saved proposal source, the
+    prompt, the source file and the dataset file are never re-read here, so an
+    approved attempt - including a checkpoint-resume child, which copies its
+    parent's frozen proposal - stays an approved attempt after those files move.
+    """
+    if run.workspace_id != workspace_id:
+        return False
+    if research_proposal_request_id(run.spec_snapshot) != request_id:
+        return False
+    spec = _execution_spec(run)
+    proposal = _mapping(spec.get("research_proposal"))
+    if spec.get("workspace_id") != workspace_id:
+        return False
+    if spec.get("experiment_id") != request.get("baseline_id"):
+        return False
+    if run.experiment_id != request.get("baseline_id"):
+        return False
+    if proposal.get("approved_by") != request.get("created_by"):
+        return False
+    if proposal.get("context_sha256") != request.get("context_sha256"):
+        return False
+    if proposal.get("diff_sha256") != request.get("diff_sha256"):
+        return False
+    source = _digest(proposal.get("source_sha256"))
+    if source is None or source != spec.get("source_sha256"):
+        return False
+    if spec.get("data_spec") != request.get("data_spec"):
+        return False
+    task_kind = request.get("task_kind")
+    if task_kind == "TRAINING":
+        # The bounded synthetic contract: no dataset bytes, a matching evaluation
+        # pin and a matching score schema are part of the released request.
+        return (spec.get("notebook_type") == "TRAINING"
+                and spec.get("recipe") == _SYNTHETIC_TRAINING_RECIPE
+                and spec.get("data_path") is None and proposal.get("data_sha256") is None
+                and isinstance(spec.get("evaluation"), dict)
+                and spec.get("evaluation") == request.get("evaluation"))
+    if task_kind == "Processing":
+        data = _digest(proposal.get("data_sha256"))
+        return (spec.get("notebook_type") == "ETC" and data is not None
+                and data == spec.get("data_path_sha256")
+                and _mapping(spec.get("data_spec")).get("sha256") == data
+                and _text(spec.get("data_path")) is not None)
+    return False
+
+
+@dataclass
+class _Verification:
+    """One shared evidence rule for the measured metric and for comparability."""
+    spec: dict[str, Any]
+    evaluation: dict[str, Any]
+    record: Any
+    artifacts: list[dict[str, Any]]
+    inventory_complete: bool
+    required: list[str] | None
+    present: list[str]
+    missing: list[str] | None
+    claim: dict[str, Any] | None
+    metric: dict[str, Any] | None
+    reasons: list[str]
 
 
 class ResearchExecutionReports:
@@ -96,22 +261,26 @@ class ResearchExecutionReports:
             raise ValueError(f"Execution report page size must be between 1 and {MAX_LIMIT}")
         request = self.requests.get_request(self.workspace_id, request_id)
         reference: Run | None = None
+        reference_verification: _Verification | None = None
         if reference_run_id is not None:
             # Validate the explicit, user-selected persisted reference before any
-            # detail is emitted: an unknown or foreign run is a 404, not a guess.
+            # detail is emitted: unknown or foreign is a 404, not a guess.
             reference = self.runs.get(reference_run_id)
-            if reference is None:
+            if reference is None or reference.workspace_id != self.workspace_id:
                 raise NotFoundError("Reference run not found in this workspace")
-        rows = list(self.runs.list_for_research_request(request_id, after=after, limit=limit))
+            reference_verification = self._verify(reference)
+        rows = list(self.runs.list_for_research_request(request_id, workspace_id=self.workspace_id,
+                                                        after=after, limit=limit))
+        # Defence in depth: the lookup is workspace-scoped on every adapter, and a
+        # row of another workspace is still never emitted or used as a cursor.
+        page_rows = [run for run in rows if run.workspace_id == self.workspace_id]
         attempts: list[dict[str, Any]] = []
-        mismatched = 0
-        for run in rows:
-            if research_proposal_request_id(run.spec_snapshot) != request_id:
-                # Defence in depth: a row whose frozen provenance disagrees is
-                # never reported as an attempt of this request.
+        mismatched = len(rows) - len(page_rows)
+        for run in page_rows:
+            if not _approved_attempt(run, request, request_id, self.workspace_id):
                 mismatched += 1
                 continue
-            attempts.append(self._attempt(run, reference))
+            attempts.append(self._attempt(run, self._verify(run), reference, reference_verification))
         truncated = len(rows) == limit
         return {
             "kind": "measured_execution_report",
@@ -122,7 +291,7 @@ class ResearchExecutionReports:
             "page": {"limit": limit,
                      "after": None if after is None else f"{after[0]}|{after[1]}",
                      "returned": len(attempts),
-                     "next_after": execution_cursor(rows[-1]) if truncated and rows else None,
+                     "next_after": execution_cursor(page_rows[-1]) if truncated and page_rows else None,
                      "truncated": truncated},
             "attempts": attempts,
             "comparison": self._comparison_summary(reference, attempts),
@@ -130,6 +299,56 @@ class ResearchExecutionReports:
                           "writes_performed": False,
                           "measured_facts_only": True},
         }
+
+    def _verify(self, run: Run) -> _Verification:
+        """Collect every persisted fact behind one attempt exactly once.
+
+        The measured metric and the comparison eligibility read this same rule, so
+        a claim can never be corroborated in one place and uncorroborated in the
+        other. All three facts must agree: the frozen score contract, the
+        persisted collection receipt and the complete required-output inventory.
+        """
+        spec = _execution_spec(run)
+        evaluation = _mapping(spec.get("evaluation"))
+        record = self.evidence.execution(run.id)
+        artifacts, complete = _artifact_rows(self.evidence, run.id)
+        required = _required_kinds(spec)
+        present = sorted({item["kind"] for item in artifacts if _text(item.get("kind")) is not None})
+        verified_kinds = {item["kind"] for item in artifacts
+                          if _text(item.get("kind")) is not None and _artifact_ok(item)}
+        missing = None if not complete or required is None else [kind for kind in required if kind not in present]
+        claim = _metric_claim(run)
+        contract = _score_contract(spec, evaluation)
+        reasons: list[str] = []
+        if contract == "outputs_only":
+            reasons.append("outputs_only_task_has_no_registered_score")
+        elif contract != "registered_training_metric":
+            reasons.append("unknown_or_malformed_score_contract")
+        if required is None:
+            reasons.append("invalid_required_output_contract")
+        if record is None:
+            reasons.append("no_collected_execution_record")
+        elif record.state != "SUCCEEDED":
+            reasons.append("collected_execution_record_not_successful")
+        elif not _receipt_ok(record):
+            reasons.append("collected_execution_receipt_metadata_invalid")
+        if not complete:
+            reasons.append("artifact_inventory_incomplete")
+        elif missing:
+            reasons.append("missing_required_artifact_kinds")
+        elif not set(required or []).issubset(verified_kinds):
+            reasons.append("required_artifact_metadata_invalid")
+        if run.error_message:
+            reasons.append("run_records_a_failure_message")
+        verified = (run.status == RunStatus.SUCCEEDED and contract == "registered_training_metric"
+                    and claim is not None and record is not None and record.state == "SUCCEEDED"
+                    and _receipt_ok(record) and complete and required is not None
+                    and not missing and set(required).issubset(verified_kinds)
+                    and not run.error_message)
+        return _Verification(spec=spec, evaluation=evaluation, record=record, artifacts=artifacts,
+                             inventory_complete=complete, required=required, present=present,
+                             missing=missing, claim=claim, metric=claim if verified else None,
+                             reasons=reasons)
 
     def _request_identity(self, request: dict[str, Any]) -> dict[str, Any]:
         stages = request.get("stages")
@@ -149,32 +368,24 @@ class ResearchExecutionReports:
                                                           "updated_at": last.get("updated_at")}},
         }
 
-    def _attempt(self, run: Run, reference: Run | None) -> dict[str, Any]:
-        spec = _execution_spec(run)
+    def _attempt(self, run: Run, verification: _Verification, reference: Run | None,
+                 reference_verification: _Verification | None) -> dict[str, Any]:
+        spec, evaluation = verification.spec, verification.evaluation
         proposal = _mapping(spec.get("research_proposal"))
-        evaluation, data_spec = _mapping(spec.get("evaluation")), _mapping(spec.get("data_spec"))
-        record = self.evidence.execution(run.id)
-        artifacts = [item for item in self.evidence.artifacts(run.id, 0, _ARTIFACT_PAGE) if isinstance(item, dict)]
-        required = [kind for kind in _mapping(spec.get("result_schema")).get("required_artifact_kinds", [])
-                    if isinstance(kind, str)]
-        present = sorted({item["kind"] for item in artifacts if isinstance(item.get("kind"), str)})
-        missing = [kind for kind in required if kind not in present]
-        training = spec.get("notebook_type") == "TRAINING"
-        claim = _metric_claim(run)
-        # A metric is reported only when three independently persisted facts agree:
-        # the run row is a verified success, the collected execution record is a
-        # success, and every required artifact kind the frozen spec declares is
-        # present. A bare success claim without that evidence stays a claim.
-        corroborated = (run.status == RunStatus.SUCCEEDED and training and claim is not None
-                        and record is not None and record.state == "SUCCEEDED" and not missing)
-        metric = claim if corroborated else None
+        data_spec = _mapping(spec.get("data_spec"))
+        record = verification.record
+        claim, metric = verification.claim, verification.metric
+        contract, data_scope = _score_contract(spec, evaluation), _data_scope(spec)
+        # An official score needs a registered metric contract on pinned competition
+        # data; a declaration alone is never proof, and an outputs-only task never
+        # carries one.
+        official_score = (data_spec.get("official_score") is True
+                          and contract == "registered_training_metric" and data_scope == "pinned_file")
         reasons: list[str] = []
         if run.status == RunStatus.SUCCEEDED:
-            if not training:
-                reasons.append("outputs_only_task_has_no_registered_score")
-            elif claim is None:
+            if contract == "registered_training_metric" and claim is None:
                 reasons.append("success_without_registered_finite_metric")
-            elif metric is None:
+            elif contract == "registered_training_metric" and metric is None:
                 reasons.append("success_claim_uncorroborated_by_collected_evidence")
         elif run.status in _ACTIVE_STATUSES:
             reasons.append("not_terminal_no_measured_score")
@@ -186,12 +397,9 @@ class ResearchExecutionReports:
             reasons.append("terminal_without_registered_score")
         if run.status == RunStatus.SUBMISSION_UNCERTAIN:
             reasons.append("submission_outcome_uncertain")
-        if record is None:
-            reasons.append("no_collected_execution_record")
-        if missing:
-            reasons.append("missing_required_artifact_kinds")
-        if run.error_message:
-            reasons.append("run_records_a_failure_message")
+        reasons.extend(verification.reasons)
+        if data_spec.get("official_score") is True and not official_score:
+            reasons.append("official_score_declaration_not_supported")
         return {
             "run_id": run.id, "experiment_id": run.experiment_id, "status": run.status.value,
             "terminal": run.status.terminal, "provider": run.provider,
@@ -202,14 +410,12 @@ class ResearchExecutionReports:
             "scope": {
                 "provider": run.provider, "notebook_type": spec.get("notebook_type"),
                 "task_subtype": spec.get("task_subtype"), "recipe": spec.get("recipe"),
-                "task_scope": "scored_training" if training else "outputs_only",
-                "data": ("synthetic" if isinstance(evaluation.get("synthetic_data_policy"), str)
-                         and evaluation["synthetic_data_policy"].strip()
-                         else ("pinned_file" if isinstance(spec.get("data_path"), str)
-                               and spec["data_path"] else "unspecified")),
-                "official_score": data_spec.get("official_score") is True,
+                "task_scope": {"registered_training_metric": "scored_training",
+                               "outputs_only": "outputs_only"}.get(contract, "unknown"),
+                "data": data_scope,
+                "official_score": official_score,
                 "evaluation_metric": evaluation.get("metric"), "evaluation_direction": evaluation.get("direction"),
-                "score_registered": training,
+                "score_registered": contract == "registered_training_metric",
             },
             "provenance": {
                 "request_id": proposal.get("request_id"), "frozen": True,
@@ -221,35 +427,45 @@ class ResearchExecutionReports:
                 "handle_recorded": bool(record is not None and record.handle),
                 "manifest_sha256": None if record is None else record.manifest_sha256,
                 "bundle_ref": None if record is None else record.bundle_ref,
-                "artifacts_truncated": len(artifacts) == _ARTIFACT_PAGE,
+                "artifacts_truncated": not verification.inventory_complete,
             },
             "metric": metric,
             "persisted_metric_claim": claim,
             "artifacts": {
-                "required_kinds": required, "present_kinds": present, "missing_required_kinds": missing,
+                "required_kinds": None if verification.required is None else list(verification.required),
+                "present_kinds": verification.present,
+                "missing_required_kinds": None if verification.missing is None else list(verification.missing),
+                "inventory_complete": verification.inventory_complete,
+                "inventory_limit": _ARTIFACT_TOTAL_BOUND,
                 "items": [{"kind": item.get("kind"), "relative_path": item.get("relative_path"),
                            "sha256": item.get("sha256"), "size_bytes": item.get("size_bytes"),
-                           "created_at": item.get("created_at")} for item in artifacts],
+                           "created_at": item.get("created_at")} for item in verification.artifacts],
             },
             "measured": metric is not None,
             "reasons": reasons,
-            "comparison": self._attempt_comparison(run, spec, reference),
+            "comparison": self._attempt_comparison(run, verification, reference, reference_verification),
         }
 
-    def _attempt_comparison(self, run: Run, spec: dict[str, Any], reference: Run | None) -> dict[str, Any]:
-        if reference is None:
+    def _attempt_comparison(self, run: Run, verification: _Verification, reference: Run | None,
+                            reference_verification: _Verification | None) -> dict[str, Any]:
+        if reference is None or reference_verification is None:
             return {"state": "no_reference", "reference_run_id": None, "verdict": None,
                     "reason": "No explicit reference_run_id was supplied; no comparability is claimed."}
         if reference.id == run.id:
             return {"state": "self_reference", "reference_run_id": reference.id, "verdict": None,
                     "reason": "The supplied reference is this same persisted attempt."}
-        reference_spec = _execution_spec(reference)
-        if spec.get("notebook_type") != "TRAINING" or reference_spec.get("notebook_type") != "TRAINING":
+        if (verification.spec.get("notebook_type") != "TRAINING"
+                or reference_verification.spec.get("notebook_type") != "TRAINING"):
             return {"state": "not_comparable", "reference_run_id": reference.id, "verdict": None,
                     "reason": "Comparability needs two TRAINING attempts; tasks without a registered score are never scored here."}
         if run.status != RunStatus.SUCCEEDED or reference.status != RunStatus.SUCCEEDED:
             return {"state": "not_comparable", "reference_run_id": reference.id, "verdict": None,
                     "reason": "Both attempts need verified success before any verdict; a pending, failed or cancelled attempt is never comparable."}
+        if verification.metric is None or reference_verification.metric is None:
+            # The same corroboration rule as the measured metric: a status or a bare
+            # score is not evidence that the comparison could execute.
+            return {"state": "not_comparable", "reference_run_id": reference.id, "verdict": None,
+                    "reason": "Both attempts need a measured score corroborated by their collected evidence before any verdict."}
         # Existing pure comparison of two persisted run snapshots.
         return {"state": "verdict", "reference_run_id": reference.id, "reason": None,
                 "verdict": compare_runs(run, reference)}

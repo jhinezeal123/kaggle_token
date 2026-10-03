@@ -52,11 +52,12 @@ class InMemoryRunRepository(_Repo):
     def find_by_request_key(self, request_key):
         return next((x for x in self._values() if x.request_key == request_key), None)
 
-    def list_for_research_request(self, request_id, *, after=None, limit: int = 25):
-        """Same frozen-provenance lookup and cursor semantics as the SQLite adapter."""
+    def list_for_research_request(self, request_id, *, workspace_id, after=None, limit: int = 25):
+        """Same frozen-provenance lookup, workspace scope and cursor semantics as SQLite."""
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("Run page size must be between 1 and 100")
-        rows = [x for x in self._values() if research_proposal_request_id(x.spec_snapshot) == request_id]
+        rows = [x for x in self._values()
+                if x.workspace_id == workspace_id and research_proposal_request_id(x.spec_snapshot) == request_id]
         rows.sort(key=lambda x: (x.created_at, x.id))
         if after is not None:
             created_at, run_id = after
