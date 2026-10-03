@@ -1383,3 +1383,21 @@ N2 bounded Notion log-delta checkpoint, 2026-10-03 (temporary SQLite, real local
   **automatic polling** are all OPEN; macro milestone **M5 stays unchecked**, as do M3, M4 and every
   other unpassed checklist item. No runtime performance, latency or ETA figure is claimed, and the live
   preview, the user's database and its ports were not touched by this checkpoint.
+
+## 2026-10-04 — GUI approval checkpoint integrated into latest main
+
+Accepted original slice `ccae7398` (tree `e91c8fa`) and its integrated form `eb49345` (tree
+`0f77cee`), cherry-picked unchanged onto `98d468d`: the four slice paths stay byte-equal to the
+accepted commit and every other path, including the 230-path backend identity, matches main. One
+frozen frontend build returned OS exit 0 in 4.5 s and reproduced the accepted dist byte for byte.
+One complete browser acceptance over the integrated real ASGI/SQLite source reported 288/288 named
+checks with a real OS exit code 0 in 232.8 s against a 600 s deadline, no unexpected console failure,
+and the same fixture profile and durable run/job/event counts as the accepted run.
+
+The runs it executed are the local CPU lane over a private temporary SQLite fixture — genuine
+training and processing work, nothing fabricated — while the live agent profile, Kaggle and quota
+providers, Notion/W&B credentials and Tailscale stay unexercised and their gates stay open.
+Operator-facing behaviour and its limits are documented in
+`agent_platform/docs/PROPOSAL_APPROVAL_UI.md`. This checkpoint adds documentation only: M3, M4, M5
+and every other unpassed checklist item keep their existing state, no runtime, latency or ETA figure
+is claimed, and the live preview, the user's database and its ports were not touched.
