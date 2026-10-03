@@ -752,10 +752,20 @@ def scenario_roles(shots: Path) -> Receipt:
                 fx.origin, path.replace("/sync", "/confirm-absent"), method="POST",
                 body={"reason": "qa fixture checked the page"}, headers={"X-QA-Actor": login})
             receipt.equal(f"{name}.direct_confirm_absent_refused", status_confirm, 403)
+            # The same bounded write WITH the configured origin: this is the shape a real
+            # browser sends, so the refusal above cannot be an origin-guard artefact.
+            status_confirm_origin, _ = http_json(
+                fx.origin, path.replace("/sync", "/confirm-absent"), method="POST",
+                body={"reason": "qa fixture checked the page"},
+                headers={"X-QA-Actor": login, "Origin": PUBLIC_URL})
+            receipt.equal(f"{name}.direct_confirm_absent_refused_with_configured_origin",
+                          status_confirm_origin, 403)
         receipt.equal("roles.no_job_created_by_any_refused_write", len(fx.jobs()), len(jobs_before))
         receipt.check("roles.cached_state_unchanged_by_refused_writes",
-                      all(fx.log_status("shared", key).get("state") == "SYNCED" for key in ("ack",)),
-                      fx.log_status("shared", "ack"))
+                      all(fx.log_status("shared", key).get("state") == "SYNCED" for key in ("ack",))
+                      and fx.log_status("owner", "owner").get("state") == "SYNCED",
+                      {"shared": fx.log_status("shared", "ack"),
+                       "owner": fx.log_status("owner", "owner")})
         entries = access_entries(fx.access_log)
         receipt.check("roles.member_read_was_authorized",
                       bool([row for row in entries if row["method"] == "GET"
