@@ -90,6 +90,10 @@ contract after the parent stopped cannot change the resumed experiment.
   at the highest step refuse. An earlier invalid declared record refuses the whole history even when a
   later one is valid. History is read in explicit bounded pages (100 rows, 500-row ceiling) and a
   longer history is refused rather than silently truncated at the store default.
+- The read itself is bounded: the declared size must be an integer inside the single 20 MB
+  structured-record limit before anything else, the real file size must equal it, and only then are
+  the bytes read and re-checked against the stored size and hash. A replaced or oversized record is
+  therefore refused from metadata and `stat` alone, without ever allocating its bytes.
 - The child specification is the persisted parent intent copied verbatim plus exactly the resume
   envelope: `resume_state`, `parent_run_id`, `resume_bundle_ref`, `resume_manifest_sha256`, the
   inherited `logical_run_id`, and `config.steps` = selected step + `additional_steps`. No other field
@@ -108,7 +112,10 @@ contract after the parent stopped cannot change the resumed experiment.
 - Queue dispatch re-derives the expected child from the durable parent and requires exact equality
   with the persisted child spec before any bundle or environment work, and the requester is re-checked
   against the durable parent, so a launch permission revoked before the queue is drained denies the
-  actual start.
+  actual start. A child admitted while queued keeps exactly one durable intent across a platform
+  restart: replaying the same idempotency key and body on a new platform over the same catalog and
+  artifact paths returns that same child with no second run, job or admission event, and the same key
+  with different steps is still a `409` collision.
 - The parent is never modified: its promoted checkpoint, status and evidence stay exactly as recorded.
   Kaggle/G1 gates still refuse any manifest carrying `parent_run_id` or `resume_checkpoint`, so this
   resume remains local-only.
@@ -223,4 +230,13 @@ The shipped failure path only ever promotes `output/checkpoint.json` through `co
 real parent carries exactly one promoted row. Multi-record selection, tie handling and the
 whole-history rule are therefore exercised with explicitly labelled declared fixture rows in a real
 frozen parent bundle, and the pure selection helper is unit-tested with labelled fixture states; no
-real multi-checkpoint promotion is claimed.
+real multi-checkpoint promotion is claimed. The same labelling applies to the malformed rows that
+prove the read bound.
+
+The positive resume controls assert more than equal numbers: the fixture writes the start step and the
+number of steps it really executed into its result payload and `report.json`, and the resumed child
+must report that it began at the verified promoted step and executed only its additional steps, while
+the uninterrupted control reports ten from zero. That proves the harness handed the admitted fixture a
+usable continuation and that the fixture consumed it, without any claim about arbitrary generated
+model correctness. Resume of a stopped attempt is also proven across a real platform restart, with the
+live proposal source and workspace contract mutated and then deleted before the restart.

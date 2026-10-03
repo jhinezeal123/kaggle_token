@@ -5,6 +5,11 @@ import re
 from pathlib import Path
 from .bundle import CHECKPOINT_VALIDATION_STRUCTURED, load_verified, sha256
 
+# The single local size bound for one structured checkpoint record: it is enforced
+# both on already-read bytes and, by the bundle store, on declared sizes and real
+# file sizes before any read.
+MAX_CHECKPOINT_BYTES = 20_000_000
+
 def _python_pin_matches(actual, expected, *, major_minor=False):
     if not isinstance(actual,str) or not re.fullmatch(r"\d{1,2}\.\d{1,2}\.\d{1,3}",actual):return False
     if not isinstance(expected,str):return False
@@ -139,7 +144,7 @@ def validate_checkpoint_record(manifest,raw):
     """
     if not isinstance(raw,(bytes,bytearray)):
         raise ValueError("Required checkpoint artifact is missing from the workload outputs")
-    if len(raw)>20_000_000:raise ValueError("Training checkpoint exceeds the 20 MB local limit")
+    if len(raw)>MAX_CHECKPOINT_BYTES:raise ValueError("Training checkpoint exceeds the 20 MB local limit")
     try:record=json.loads(bytes(raw).decode("utf-8"))
     except (UnicodeDecodeError,ValueError) as exc:raise ValueError("Training checkpoint record is malformed") from exc
     state=record.get("state") if isinstance(record,dict) else None

@@ -133,7 +133,9 @@ _TRAINING_WORKLOAD_TEMPLATE = textwrap.dedent(r'''
             weight, start = float(resume["model"]["weight"]), int(resume["step"])
             if int(resume["sampler_position"]) != start:
                 raise ValueError("resume state is not a consistent step")
+        executed = 0
         for step in range(start, steps):
+            executed += 1
             weight += rate * 0.5 * (target - weight)
             if delay:
                 time.sleep(delay)
@@ -145,8 +147,9 @@ _TRAINING_WORKLOAD_TEMPLATE = textwrap.dedent(r'''
                 raise RuntimeError("synthetic proposal training failed after a verified checkpoint")
         __EXTRA_CHECKPOINTS__
         mse = (weight - target) ** 2
-        (output / "report.json").write_text(json.dumps({"steps": steps, "final_weight": weight}, sort_keys=True), encoding="utf-8")
-        return {"measurements": __MEASUREMENTS__, "payload": {"steps": steps, "seed": config.get("seed"), "final_weight": weight},
+        observed = {"steps": steps, "start_step": start, "executed_steps": executed, "final_weight": weight}
+        (output / "report.json").write_text(json.dumps(observed, sort_keys=True), encoding="utf-8")
+        return {"measurements": __MEASUREMENTS__, "payload": dict(observed, seed=config.get("seed")),
                 "artifacts": __ARTIFACTS__}
 ''').lstrip()
 
@@ -569,16 +572,19 @@ def _record_bytes(state):
         sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
-def _declare_fixture_checkpoint(runtime, run_id, bundle, name, state):
+def _declare_fixture_checkpoint(runtime, run_id, bundle, name, state, *, declared_size=None, raw=None):
     """Declare one extra promoted checkpoint row.
 
     The shipped producer only ever promotes output/checkpoint.json, so these rows
     are labelled fixtures used to exercise the deterministic selection contract.
+    A ``declared_size`` that differs from the bytes really written is a labelled
+    malformed-row fixture.
     """
     relative = f"output/{name}"
-    raw = _record_bytes(state)
+    raw = _record_bytes(state) if raw is None else raw
     (Path(bundle) / relative).write_bytes(raw)
-    runtime.workbench.add_artifact(run_id, "checkpoint", relative, hashlib.sha256(raw).hexdigest(), len(raw),
+    runtime.workbench.add_artifact(run_id, "checkpoint", relative, hashlib.sha256(raw).hexdigest(),
+                                   len(raw) if declared_size is None else declared_size,
                                    {"resume_state": "verified-after-process-tree-termination"})
     return relative
 
@@ -665,6 +671,18 @@ def test_failed_training_proposal_resumes_into_a_linked_child_attempt(platform):
     assert control_run.metrics["mse"] == child.metrics["mse"]
     assert child_result["payload"]["final_weight"] == control_result["payload"]["final_weight"]
     assert (child_result["payload"]["steps"], control_result["payload"]["steps"]) == (10, 10)
+    # Continuation, not a re-run: the child starts exactly at the promoted parent
+    # step and executes only the additional steps, while the control runs all ten
+    # from scratch. Equality above alone could also hold if the workload ignored
+    # the continuation, so the loop counts are asserted from the real result and
+    # the written report.
+    assert child_result["payload"]["start_step"] == parent_state["step"] == 5
+    assert child_result["payload"]["executed_steps"] == 5
+    assert control_result["payload"]["start_step"] == 0
+    assert control_result["payload"]["executed_steps"] == 10
+    child_report = json.loads((child_bundle / "output" / "report.json").read_text(encoding="utf-8"))
+    assert (child_report["start_step"], child_report["executed_steps"]) == (5, 5)
+    assert child_report["final_weight"] == child_result["payload"]["final_weight"]
 
 
 def test_cancelled_training_proposal_resumes_from_its_promoted_checkpoint(platform):
@@ -716,6 +734,128 @@ def test_cancelled_training_proposal_resumes_from_its_promoted_checkpoint(platfo
     child = _run_queued(platform, runtime, resumed.json()["id"])
     assert child.status == RunStatus.SUCCEEDED, child.error_message
     assert child.spec_snapshot["execution_spec"]["resume_state"] == state
+    # The cancelled parent's promoted step is only known after the fact, so the
+    # child's own result must show that it continued from exactly that step and
+    # executed only its five additional steps.
+    child_bundle = Path(runtime.workbench.execution(child.id).bundle_ref)
+    child_result = json.loads((child_bundle / "output" / "result.json").read_text(encoding="utf-8"))
+    assert child_result["payload"]["start_step"] == state["step"]
+    assert child_result["payload"]["executed_steps"] == 5
+    assert child_result["payload"]["steps"] == state["step"] + 5
+
+
+def test_queued_proposal_resume_survives_a_platform_restart_with_one_durable_intent(platform, monkeypatch):
+    """A queued resume keeps exactly one child across a real restart of the platform.
+
+    The child is admitted, then the whole platform is closed while the child is
+    still queued. A second platform opens the same temporary SQLite catalog and
+    the same artifact paths, the same idempotency key and body are replayed
+    through the API, and the durable child must be returned unchanged with no
+    second run, job or event. The live proposal and workspace resources are
+    destroyed before the restart, so the child that finally runs on the new
+    runtime can only come from the frozen parent bundle.
+    """
+    prepared, parent_id, parent = _stopped_failed_proposal(platform, key="training-resume-restart-parent")
+    workspace, runtime = prepared.workspace, prepared.runtime
+    execution = runtime.workbench.execution(parent_id)
+    frozen = Path(execution.bundle_ref)
+    row = _promoted_checkpoint(runtime, parent_id)
+    parent_state = json.loads(_checkpoint_bytes(frozen, row).decode("utf-8"))["state"]
+    frozen_workload = (frozen / "workload.py").read_bytes()
+    parent_spec = parent.spec_snapshot["execution_spec"]
+
+    with _client(platform) as client:
+        admitted = _resume(client, workspace.id, parent_id, steps=5, key="training-resume-restart-child")
+        assert admitted.status_code == 202, admitted.text
+    child_id = admitted.json()["id"]
+    child_spec = runtime.runs.require(child_id).spec_snapshot["execution_spec"]
+    assert runtime.runs.require(child_id).status == RunStatus.QUEUED
+    assert child_spec["resume_state"] == parent_state and child_spec["parent_run_id"] == parent_id
+    child_execution_before = runtime.workbench.execution(child_id)
+    assert child_execution_before is None or child_execution_before.bundle_ref is None
+
+    def child_events(runtime_under_test):
+        return [event.event_type for event in runtime_under_test.events.list(workspace.id)
+                if event.aggregate_id == child_id]
+
+    counts = runtime.jobs.counts_by_state()
+    # Exactly two durable jobs exist: the parent's (already drained) and this one
+    # pending child submission, which _run_queued dequeues by its run id below.
+    assert counts["pending"] == 1 and counts["running"] == 0 and sum(counts.values()) == 2, counts
+    events_before = child_events(runtime)
+    assert events_before == ["run.queued"]
+    catalog_path = platform.catalog.path
+    artifacts_root = platform.catalog.data_dir / "artifacts"
+    assert Path(catalog_path).is_file() and artifacts_root.is_dir()
+
+    # The live proposal source and the workspace data/evaluation contract are
+    # mutated and then destroyed before the restart: nothing but the frozen
+    # parent bundle can feed the child that finally runs on the new runtime.
+    live = platform.catalog.data_dir / "research" / prepared.request_id / "source" / "workload.py"
+    assert live.is_file()
+    live.write_bytes(live.read_bytes().replace(b"target = 2.0", b"target = 9.0"))
+    runtime.workbench.save_config({"evaluation": {**SYNTHETIC_EVALUATION, "dataset": "replaced dataset",
+                                                  "scope": "replaced scope"},
+                                   "data": {"name": "replaced dataset", "sha256": "0" * 64,
+                                            "split": "replaced"}})
+    live.unlink()
+
+    class EmptyInventory:
+        def discover(self): return []
+        def refresh(self, account_ref): raise AssertionError("unexpected account refresh")
+
+    platform.close()
+    monkeypatch.setattr("agent_platform.apps.bootstrap.LocalKaggleAccountInventory", lambda *args, **kwargs: EmptyInventory())
+    restarted = Platform(Settings(catalog_path=catalog_path))
+    restarted.initialize()
+    try:
+        restarted.scheduler.stop()
+        runtime2 = restarted.workspace(workspace.id)
+        # Same real catalog and same artifact paths after the restart.
+        assert Path(restarted.catalog.path) == Path(catalog_path)
+        assert restarted.catalog.data_dir / "artifacts" == artifacts_root
+
+        with _client(restarted) as client:
+            replay = _resume(client, workspace.id, parent_id, steps=5, key="training-resume-restart-child")
+            assert replay.status_code == 202, replay.text
+            assert replay.json()["id"] == child_id
+            # The same key with a different body is still a collision.
+            conflict = _resume(client, workspace.id, parent_id, steps=6, key="training-resume-restart-child")
+            assert conflict.status_code == 409, conflict.text
+            assert "different launch intent" in conflict.json()["error"], conflict.json()
+
+        # Exactly one child, one submit job and one admission event survived the restart.
+        runs2 = runtime2.runs.list(workspace_id=workspace.id)
+        assert len(runs2) == 2 and {run.id for run in runs2} == {parent_id, child_id}
+        counts2 = runtime2.jobs.counts_by_state()
+        assert counts2["pending"] == 1 and counts2["running"] == 0 and sum(counts2.values()) == 2, counts2
+        assert child_events(runtime2) == events_before == ["run.queued"]
+        assert runtime2.runs.require(child_id).spec_snapshot["execution_spec"] == child_spec
+
+        # The frozen parent provenance is untouched by the restart and the replay.
+        parent2 = runtime2.runs.require(parent_id)
+        assert parent2.status == RunStatus.FAILED
+        execution2 = runtime2.workbench.execution(parent_id)
+        assert (execution2.state, execution2.bundle_ref, execution2.manifest_sha256) == \
+               (execution.state, execution.bundle_ref, execution.manifest_sha256)
+        assert parent2.spec_snapshot["execution_spec"] == parent_spec
+        assert (frozen / "workload.py").read_bytes() == frozen_workload
+        assert _promoted_checkpoint(runtime2, parent_id) == row
+
+        # The child completes on the new runtime, from the frozen parent only.
+        child = _run_queued(restarted, runtime2, child_id)
+        assert child.status == RunStatus.SUCCEEDED, child.error_message
+        child_bundle = Path(runtime2.workbench.execution(child_id).bundle_ref)
+        assert (child_bundle / "workload.py").read_bytes() == frozen_workload
+        assert json.loads((child_bundle / "input" / "resume-state.json").read_text(encoding="utf-8")) == parent_state
+        child_result = json.loads((child_bundle / "output" / "result.json").read_text(encoding="utf-8"))
+        assert child_result["payload"]["start_step"] == parent_state["step"] == 5
+        assert child_result["payload"]["executed_steps"] == 5
+        assert child_result["payload"]["steps"] == 10
+        assert child_result["payload"]["seed"] == parent_spec["config"]["seed"]
+        assert runtime2.runs.require(child_id).status == RunStatus.SUCCEEDED
+    finally:
+        restarted.close()
 
 
 @pytest.mark.parametrize("case,expected", [
@@ -728,6 +868,7 @@ def test_cancelled_training_proposal_resumes_from_its_promoted_checkpoint(platfo
     ("result_envelope", "uncollected result envelope"),
     ("conflicting_tie", "Conflicting checkpoints share the highest step"),
     ("earlier_invalid", "failed its stored hash or size"),
+    ("same_size_forged_bytes", "failed its stored hash or size"),
 ])
 def test_proposal_resume_refuses_tampered_or_unverified_parent_state(platform, tmp_path, case, expected):
     prepared, parent_id, parent = _stopped_failed_proposal(platform, key=f"training-resume-tamper-{case}")
@@ -760,6 +901,13 @@ def test_proposal_resume_refuses_tampered_or_unverified_parent_state(platform, t
             forged["step"] = manifest["config"]["steps"] + 1
             forged["sampler_position"] = forged["step"]
         _declare_fixture_checkpoint(runtime, parent_id, bundle, "checkpoint-forged.json", forged)
+    elif case == "same_size_forged_bytes":
+        # Same declared and real size, different bytes: only the post-read hash
+        # recheck can refuse this, which is exactly what it is for.
+        raw = bytearray(_checkpoint_bytes(bundle, row))
+        raw[5] = ord("9") if raw[5] != ord("9") else ord("8")
+        (bundle / row["relative_path"]).write_bytes(bytes(raw))
+        assert len(raw) == row["size_bytes"]
     elif case == "edited_manifest":
         (bundle / "manifest.json").write_text("{}\n", encoding="utf-8")
     elif case == "unpromoted_row":
@@ -789,6 +937,72 @@ def test_proposal_resume_refuses_tampered_or_unverified_parent_state(platform, t
     assert len(runtime.runs.list(workspace_id=workspace.id)) == runs_before
     assert runtime.jobs.counts_by_state().get("pending", 0) == 0
     assert runtime.runs.require(parent_id).status == RunStatus.FAILED
+
+
+def test_oversized_or_mismatched_declared_checkpoint_is_refused_before_any_read(platform, tmp_path, monkeypatch):
+    """A replaced checkpoint is refused from its stored size and real size, never by reading it.
+
+    Each labelled malformed row sits on its own stopped parent, because declared
+    rows are durable catalog records and would otherwise all be candidates at
+    once. The monkeypatched read hook is a tripwire proving the bytes were never
+    requested: a replaced oversized record cannot exhaust the coordinator before
+    validation. No large file exists anywhere in this test.
+    """
+    not_read = []
+    original = Path.read_bytes
+
+    def guarded(self):
+        if self.name in {"checkpoint-huge.json", "checkpoint-short.json"}:
+            not_read.append(self.name)
+            raise AssertionError("declared parent checkpoint bytes must not be read")
+        return original(self)
+
+    monkeypatch.setattr(Path, "read_bytes", guarded)
+
+    # Phase one: a declared size far above the bound, while the real file stays tiny.
+    prepared, parent_id, parent = _stopped_failed_proposal(platform, key="training-resume-bounded-read-huge")
+    workspace, runtime = prepared.workspace, prepared.runtime
+    execution = runtime.workbench.execution(parent_id)
+    oversized = tmp_path / "oversized"
+    shutil.copytree(execution.bundle_ref, oversized)
+    state = json.loads(_checkpoint_bytes(oversized, _promoted_checkpoint(runtime, parent_id)).decode("utf-8"))["state"]
+    huge = _declare_fixture_checkpoint(runtime, parent_id, oversized, "checkpoint-huge.json",
+                                       _copy(state), declared_size=20_000_001)
+    assert (oversized / huge).stat().st_size < 1024
+    runtime.workbench.save_execution(parent_id, execution.state, execution.handle,
+                                     manifest_sha256=execution.manifest_sha256, bundle_ref=str(oversized))
+    with _client(platform) as client:
+        refused = _resume(client, workspace.id, parent_id, steps=5, key="training-resume-bounded-read-huge")
+    assert refused.status_code in {400, 409}, (refused.status_code, refused.text)
+    assert "size is outside the 20 MB local limit" in refused.json()["error"], refused.json()
+    assert not_read == [], not_read
+    assert runtime.jobs.counts_by_state().get("pending", 0) == 0
+    assert runtime.runs.require(parent_id).status == RunStatus.FAILED
+
+    # Phase two: a declared size that disagrees with the real file size is refused
+    # from stat alone, again with no read of that checkpoint.
+    prepared2, parent2, parent_run2 = _stopped_failed_proposal(
+        platform, key="training-resume-bounded-read-short")
+    workspace2, runtime2 = prepared2.workspace, prepared2.runtime
+    execution2 = runtime2.workbench.execution(parent2)
+    mismatch = tmp_path / "mismatch"
+    shutil.copytree(execution2.bundle_ref, mismatch)
+    state2 = json.loads(_checkpoint_bytes(mismatch, _promoted_checkpoint(runtime2, parent2)).decode("utf-8"))["state"]
+    short_raw = _record_bytes(_copy(state2))
+    short = _declare_fixture_checkpoint(runtime2, parent2, mismatch, "checkpoint-short.json",
+                                        _copy(state2), declared_size=len(short_raw) - 1, raw=short_raw)
+    assert (mismatch / short).stat().st_size == len(short_raw)
+    runtime2.workbench.save_execution(parent2, execution2.state, execution2.handle,
+                                      manifest_sha256=execution2.manifest_sha256, bundle_ref=str(mismatch))
+    with _client(platform) as client:
+        mismatched = _resume(client, workspace2.id, parent2, steps=5, key="training-resume-bounded-read-short")
+    assert mismatched.status_code in {400, 409}, (mismatched.status_code, mismatched.text)
+    assert "failed its stored hash or size" in mismatched.json()["error"], mismatched.json()
+    assert not_read == [], not_read
+    assert len(runtime2.runs.list(workspace_id=workspace2.id)) == 1
+    assert runtime2.runs.require(parent2).status == RunStatus.FAILED
+    assert parent_run2.status == RunStatus.FAILED and parent.status == RunStatus.FAILED
+    assert len(runtime.runs.list(workspace_id=workspace.id)) == 1
 
 
 def test_proposal_resume_ignores_undeclared_higher_step_outputs(platform, tmp_path):

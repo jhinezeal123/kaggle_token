@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 from agent_platform.execution.bundle import create_bundle, load_verified, sha256
-from agent_platform.execution.runner import validate_checkpoint_record
+from agent_platform.execution.runner import MAX_CHECKPOINT_BYTES, validate_checkpoint_record
 from agent_platform.ports.workbench import ParentHistory, PreparedBundle
 from agent_platform.ports.research_proposals import ResearchProposalInputs, canonical_proposal_diff
 
@@ -20,11 +20,23 @@ class LocalBundleStore:
             if (not isinstance(relative,str) or "\\" in relative or Path(relative).is_absolute()
                     or any(part in {"",".",".."} for part in relative.split("/"))):
                 raise ValueError("Declared parent checkpoint path is invalid")
+            # Bound the read before it happens: a replaced oversized or
+            # size-mismatched record is refused from its stored metadata and its
+            # real file size, never by allocating its bytes first.
+            stored_size=item.get("size_bytes")
+            if type(stored_size) is not int or stored_size<0 or stored_size>MAX_CHECKPOINT_BYTES:
+                raise ValueError("Declared parent checkpoint size is outside the 20 MB local limit")
             path=(root/relative).resolve()
             if root not in path.parents or not path.is_file():
                 raise ValueError("Declared parent checkpoint is missing from its frozen bundle")
+            try:actual_size=path.stat().st_size
+            except OSError as exc:raise ValueError("Declared parent checkpoint is missing from its frozen bundle") from exc
+            if actual_size!=stored_size:
+                raise ValueError("Declared parent checkpoint failed its stored hash or size")
             raw=path.read_bytes()
-            if sha256(raw)!=item.get("sha256") or len(raw)!=item.get("size_bytes"):
+            # Re-check after the read so a record changed between stat and read is
+            # refused on the bytes actually used.
+            if len(raw)!=stored_size or sha256(raw)!=item.get("sha256"):
                 raise ValueError("Declared parent checkpoint failed its stored hash or size")
             state=validate_checkpoint_record(manifest,raw)
             checkpoints.append({"path":relative,"sha256":item.get("sha256"),"size_bytes":len(raw),"state":state,
