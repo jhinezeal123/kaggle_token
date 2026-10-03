@@ -1157,3 +1157,59 @@ N2 bounded Notion log-delta checkpoint, 2026-10-03 (temporary SQLite, real local
   above stand unchanged, and the native run budget remains max_runs=1, used=1, remaining=0. The local
   preview at 8781 and the frozen services were not touched, no credentials were read or printed, and no
   vendor API was called for this checkpoint.
+
+## Training proposal execution - owner-approved synthetic local CPU acceptance (2026-10-04)
+
+- **Delivered path (owner-approved).** A persisted research proposal whose task kind is TRAINING can be
+  approved by its owner and run locally: `AskCreate` -> planner/coder/analyst research -> `req_<32hex>`
+  proposal -> `POST /v1/workspaces/{ws}/requests/{rid}/run` with `{"confirm": true}` and an
+  `Idempotency-Key` -> task-aware execution spec -> `RunService.launch` -> `run.submit` ->
+  `RunExecutionService.execute_submission` -> `LocalBundleStore` -> `LocalNotebookEnv` on the real
+  supervisor. The recipe stays the existing `training.linear_synthetic` on the built-in
+  `training_linear.py` with the pinned synthetic inputs: no new recipe registry, framework, provider,
+  GPU path or dependency download, and the Processing entry point and its reviewed runner reference are
+  byte-for-byte unchanged.
+- **Required contract.** The Training proposal result schema pins the protected four-cell template, the
+  runner reference, a preflight that writes and re-reads a bounded checkpoint, the registered finite
+  metric (`mse`, minimize) with an optional metric list, a bounded integer seed, dataset/split identity
+  and provenance. Schema, version, metric, dataset, split, scope, direction and
+  `synthetic_data_policy` are accepted only as non-whitespace strings, and a data declaration that
+  names another `notebook_type` is refused at admission. All of this is refused before any run or job
+  row exists, and approved values and the pinned evaluation hash are preserved unchanged.
+- **Checkpoint acceptance (structural).** The opt-in `checkpoint_validation: structured-record-v1` is
+  pinned in the Training proposal schema and any other value is refused at bundle creation. At both
+  execution and collection time **every** declared checkpoint-labelled artifact must be a bounded JSON
+  record with a structured `state`, a canonical SHA256 over that state, exact
+  code/data/evaluation/compatibility pins, a Python runtime matching the pinned runtime under the
+  existing rules, and a bounded integer progress step. A checkpoint history is supported and at least
+  one record is required, so an earlier malformed or forged record can never hide behind a later valid
+  one. This is structural acceptance only: no mathematical correctness of the generated model state is
+  claimed, `official_score` stays false and comparability stays unverified.
+- **Regression falsifications actually observed.** Against the reviewed pre-fix source, an admitted
+  Training proposal whose main returned a finite `mse` and declared a checkpoint with a missing `state`,
+  a rehashed forged `code_sha256` pin or a `3.0.0` runtime was accepted with `RunStatus.SUCCEEDED`, and
+  loose contract-field values were accepted; against the multi-checkpoint pre-fix source a
+  malformed-first / valid-last pair was likewise accepted with `SUCCEEDED`. All of these now fail with
+  no `output/result.json` and no success evidence, while the valid singular checkpoint and the
+  two-valid-record case still succeed with hash-verified artifacts.
+- **Evidence (actual).** Full platform suite on the frozen rebased source (`agent_platform/tests`,
+  Python 3.12.3 / pytest 8.4.2): **555 passed, 4 skipped, 1 warning, 414.97 s, actual OS exit code 0**,
+  child pid 16344 and a 900 s deadline not hit. The four skips are environment-gated and remain
+  unpassed (POSIX-only process-group containment, the optional exact-pinned W&B SDK contract, and two
+  Windows symlink-privilege checks). Focused runs were 39 / 31 / 16 passed, exit 0 throughout. Durable
+  receipts are under `%TEMP%\training-proposal-checkpoint-review\`, and the detailed slice record is
+  `agent_platform/docs/TRAINING_PROPOSAL_EXECUTION.md`.
+- **Sources.** `054cc0c` (owner-approved Training execution path) -> `0354fbd` (contract validation and
+  the required success checkpoint) -> `e3f541a` (validate every declared checkpoint record), rebased
+  cleanly onto the verified base `89d41ed1a2ab74b496cade461ceebb5de3b55ccd`; the reviewed production
+  blobs are preserved byte-for-byte outside the approved Training delta, and `git diff --check` against
+  that base passes.
+- **Open gates (unchanged, not claimed).** Proposal-sourced checkpoint resume stays explicitly
+  deferred: it is refused at the resume API after the persisted source is authorized and before any
+  checkpoint read or new intent/job, because the bundle store reloads mutable proposal bytes and a
+  rebuilt spec cannot equal a resume spec; direct declared-workload training resume is intact. Real
+  competition-data training, dependency or wheel installation, remote and generated-source execution,
+  and real native agent/CLI Training proof are neither performed nor claimed. No competition score and
+  no mathematical model correctness is claimed, macro milestones M3, M4 and M5 remain unchecked, the
+  native run budget stays max_runs=1 / used=1 / remaining=0, no Kaggle traffic occurred, and the 8781
+  preview and the frozen services were not touched.
