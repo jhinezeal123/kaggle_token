@@ -13,8 +13,11 @@ import stat
 import uuid
 
 from .coordinator_lock import CoordinatorLock
-from .schema import CATALOG_VERSION, SUPPORTED_CATALOG_VERSIONS, WORKSPACE_VERSION, migrate_catalog
-from .session import connect
+from .schema import (
+    CATALOG_VERSION, SUPPORTED_CATALOG_VERSIONS, WORKSPACE_VERSION,
+    known_workspace_version, migrate_catalog, migrate_workspace,
+)
+from .session import connect, transaction
 
 
 _FORMAT = "agent-platform-local-backup"
@@ -65,7 +68,8 @@ class LocalBackup:
                 output = stage.joinpath(*PurePosixPath(rel).parts)
                 output.parent.mkdir(parents=True, exist_ok=True)
                 self._sqlite_backup(source / "workspaces" / f"{workspace['id']}.sqlite3", output)
-                self._verify_database(output, WORKSPACE_VERSION, f"workspace {workspace['id']} snapshot")
+                self._verify_database(
+                    output, workspace["schema_version"], f"workspace {workspace['id']} snapshot")
                 file_records.append(self._file_record(output, rel, "workspace_database"))
 
             for path, relative in self._tree_files(source / "artifacts", "artifacts"):
@@ -95,7 +99,7 @@ class LocalBackup:
                 "format_version": _FORMAT_VERSION,
                 "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "catalog_schema_version": catalog_version,
-                "workspace_schema_version": WORKSPACE_VERSION,
+                "workspace_schema_version": inventory["workspace_schema_version"],
                 "workspaces": inventory["workspaces"],
                 "requests": inventory["requests"],
                 "files": file_records,
@@ -125,6 +129,8 @@ class LocalBackup:
         inventory = self._verify_bundle(backup)
         archived_catalog_version = self._known_catalog_version(
             inventory.get("catalog_schema_version"), "Backup catalog")
+        archived_workspace_version = self._known_workspace_version(
+            inventory.get("workspace_schema_version"), "Backup workspace")
         stage = self._stage_directory(target, "restore")
         try:
             for record in inventory["files"]:
@@ -150,13 +156,23 @@ class LocalBackup:
             _, active_reasons = self._inspect_source(stage)
             if active_reasons:
                 raise ValueError("Backup contains work that is not safe to restore offline:\n- " + "\n- ".join(active_reasons))
+            self._verify_report_artifacts(stage, catalog_inventory["requests"])
+            if archived_workspace_version != WORKSPACE_VERSION:
+                # Only the staged copies advance, and only through the application's
+                # own additive migration; the archive, its manifest and the source
+                # data directory keep their original bytes and hashes.
+                for workspace in catalog_inventory["workspaces"]:
+                    self._migrate_staged_workspace(
+                        stage.joinpath(*PurePosixPath(workspace["path"]).parts), archived_workspace_version)
+                self._reindex_staged_workspaces(stage, catalog_inventory["workspaces"])
+                self._verify_database(stage / "catalog.sqlite3", CATALOG_VERSION, "restored catalog")
+                self._verify_catalog_auth_empty(stage / "catalog.sqlite3")
             for workspace in catalog_inventory["workspaces"]:
                 self._verify_database(
                     stage.joinpath(*PurePosixPath(workspace["path"]).parts),
                     WORKSPACE_VERSION,
                     f"restored workspace {workspace['id']}",
                 )
-            self._verify_report_artifacts(stage, catalog_inventory["requests"])
             self._rebase_bundle_references(stage, target, catalog_inventory["workspaces"])
             for workspace in catalog_inventory["workspaces"]:
                 self._verify_database(
@@ -200,16 +216,16 @@ class LocalBackup:
                     raise ValueError(f"Catalog workspace {workspace_id} has an invalid database path")
                 if row["provisioning_state"] not in {"READY", "FAILED"}:
                     reasons.append(f"workspace {workspace_id} is {row['provisioning_state']}")
-                if row["schema_version"] != WORKSPACE_VERSION:
-                    raise ValueError(f"Workspace {workspace_id} is not at the supported schema version")
+                workspace_version = self._known_workspace_version(
+                    row["schema_version"], f"Workspace {workspace_id}")
                 db_path = data_dir / "workspaces" / f"{workspace_id}.sqlite3"
                 self._regular_file(db_path, f"workspace {workspace_id} database")
-                self._verify_database(db_path, WORKSPACE_VERSION, f"workspace {workspace_id}")
+                self._verify_database(db_path, workspace_version, f"workspace {workspace_id}")
                 workspaces.append({
                     "id": workspace_id,
                     "path": expected,
                     "provisioning_state": row["provisioning_state"],
-                    "schema_version": WORKSPACE_VERSION,
+                    "schema_version": workspace_version,
                 })
                 with self._readonly(db_path) as workspace_db:
                     for job in workspace_db.execute(
@@ -249,7 +265,18 @@ class LocalBackup:
             raise ValueError("Research request IDs must be unique across workspaces for path-safe backup")
         requests.sort(key=lambda item: (item["workspace_id"], item["id"]))
         workspaces.sort(key=lambda item: item["id"])
-        return {"workspaces": workspaces, "requests": requests, "catalog_version": catalog_version}, sorted(reasons)
+        # A single manifest field describes the archived workspace shape, so a data
+        # directory that mixes released workspace versions is refused instead of
+        # being archived under one of them.
+        versions = {item["schema_version"] for item in workspaces}
+        if len(versions) > 1:
+            raise ValueError("Data directory mixes workspace schema versions")
+        return {
+            "workspaces": workspaces,
+            "requests": requests,
+            "catalog_version": catalog_version,
+            "workspace_schema_version": versions.pop() if versions else WORKSPACE_VERSION,
+        }, sorted(reasons)
 
     def _inspect_restored_catalog(self, data_dir: Path) -> dict:
         catalog_path = data_dir / "catalog.sqlite3"
@@ -264,7 +291,7 @@ class LocalBackup:
                 if not isinstance(workspace_id, str) or not _WORKSPACE_ID.fullmatch(workspace_id):
                     raise ValueError("Restored catalog has an invalid workspace ID")
                 expected = f"workspaces/{workspace_id}.sqlite3"
-                if row["database_name"] != expected or row["schema_version"] != WORKSPACE_VERSION:
+                if row["database_name"] != expected:
                     raise ValueError(f"Restored catalog entry for {workspace_id} is incompatible")
                 if row["provisioning_state"] not in {"READY", "FAILED"}:
                     raise ValueError(f"Restored workspace {workspace_id} was not quiescent")
@@ -274,7 +301,8 @@ class LocalBackup:
                     "id": workspace_id,
                     "path": expected,
                     "provisioning_state": row["provisioning_state"],
-                    "schema_version": WORKSPACE_VERSION,
+                    "schema_version": self._known_workspace_version(
+                        row["schema_version"], f"Restored workspace {workspace_id}"),
                 })
                 with self._readonly(workspace_path) as workspace_db:
                     for request_row in workspace_db.execute("SELECT id,payload FROM requests ORDER BY id"):
@@ -382,8 +410,11 @@ class LocalBackup:
         if manifest.get("format") != _FORMAT or manifest.get("format_version") != _FORMAT_VERSION:
             raise ValueError("Unsupported backup format or version")
         catalog_version = self._known_catalog_version(manifest.get("catalog_schema_version"), "Backup catalog")
-        if manifest.get("workspace_schema_version") != WORKSPACE_VERSION:
-            raise ValueError("Backup database schema versions are incompatible with this application")
+        # The archived workspace shape may be any released version, including a
+        # previous one: acceptance is explicit and strict, and the manifest must
+        # agree with every per-workspace entry below.
+        workspace_version = self._known_workspace_version(
+            manifest.get("workspace_schema_version"), "Backup workspace")
         if not isinstance(manifest.get("created_at"), str):
             raise ValueError("Backup creation timestamp is malformed")
         workspaces = manifest.get("workspaces")
@@ -400,7 +431,7 @@ class LocalBackup:
                 or not _WORKSPACE_ID.fullmatch(item["id"])
                 or item.get("path") != f"workspaces/{item['id']}.sqlite3"
                 or item.get("provisioning_state") not in {"READY", "FAILED"}
-                or item.get("schema_version") != WORKSPACE_VERSION
+                or item.get("schema_version") != workspace_version
                 or item["id"] in workspace_ids
             ):
                 raise ValueError("Backup workspace index is malformed")
@@ -466,7 +497,7 @@ class LocalBackup:
         for workspace in workspaces:
             self._verify_database(
                 backup.joinpath(*PurePosixPath(workspace["path"]).parts),
-                WORKSPACE_VERSION,
+                workspace_version,
                 f"backup workspace {workspace['id']}",
             )
         self._verify_report_artifacts(backup, requests)
@@ -509,6 +540,14 @@ class LocalBackup:
         return value
 
     @staticmethod
+    def _known_workspace_version(value: object, label: str) -> int:
+        """Strict acceptance of a released workspace version; booleans and unknown values are refused."""
+        try:
+            return known_workspace_version(value)
+        except ValueError as exc:
+            raise ValueError(f"{label} schema version is incompatible with this application") from exc
+
+    @staticmethod
     def _database_version(path: Path) -> int:
         """Read the declared schema version without writing, migrating or creating the file."""
         with LocalBackup._readonly(path) as connection:
@@ -523,6 +562,36 @@ class LocalBackup:
             granted = connection.execute("SELECT COUNT(*) FROM workspace_account_grants").fetchone()[0]
             if granted:
                 raise ValueError("Migrated restore introduced workspace account grants")
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _migrate_staged_workspace(path: Path, archived_version: int) -> None:
+        """Advance only one staged restored workspace copy; the archive is never written."""
+        connection = connect(path)
+        try:
+            migrate_workspace(connection)
+            if archived_version == 9:
+                # The released 9 -> 10 step is purely additive: it may only create
+                # the empty log-mirror table, never fabricate sync state. Anything
+                # that reappears here means the copy was not the released shape.
+                created = connection.execute("SELECT COUNT(*) FROM notion_log_syncs").fetchone()[0]
+                if created:
+                    raise ValueError("Migrated restore introduced Notion log sync rows")
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _reindex_staged_workspaces(data_dir: Path, workspaces: list[dict]) -> None:
+        """Record the advanced version of each staged copy in the staged catalog only."""
+        connection = connect(data_dir / "catalog.sqlite3")
+        try:
+            with transaction(connection):
+                for workspace in workspaces:
+                    connection.execute(
+                        "UPDATE workspaces SET schema_version=? WHERE id=?",
+                        (WORKSPACE_VERSION, workspace["id"]),
+                    )
         finally:
             connection.close()
 

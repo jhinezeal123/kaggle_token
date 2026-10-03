@@ -12,6 +12,10 @@ from typing import Any
 from urllib.parse import urlencode
 
 from agent_platform.ports.notion import NotionTransportError, RemoteCollection, RemotePage
+from agent_platform.ports.notion_logs import (
+    RemoteBlock, RemoteBlockPage, RemoteLogPart, RemoteRunPageRef, log_part_caption, notion_len,
+    notion_slices,
+)
 
 
 NOTION_VERSION = "2026-03-11"
@@ -19,6 +23,14 @@ MAX_RESPONSE_BYTES = 1_048_576
 PARENT_CHILD_PAGE_SIZE = 100
 MAX_PARENT_CHILD_PAGES = 3
 MAX_COLLECTION_DETAIL_READS = 10
+# Documented bounds for appending block children: at most 100 children per
+# request, 2 000 characters per rich-text content item, 100 rich-text items per
+# array, and 500 KB / 1 000 elements per request payload.
+MAX_BLOCK_CHILD_PAGES = 2
+MAX_CHILDREN_PER_REQUEST = 100
+MAX_RICH_TEXT_CHARS = 2_000
+MAX_RICH_TEXT_ITEMS = 100
+MAX_PAYLOAD_BYTES = 500_000
 PLATFORM_PROPERTIES = (
     "Name", "AI Lab Run ID", "AI Lab Create Marker", "State", "Notebook Type",
     "Idea", "Launcher", "Pins", "Measurements", "Data Scope", "ETA seconds",
@@ -42,6 +54,51 @@ def _parent_page_id(parent):
     if not isinstance(parent, dict):
         return None
     return parent.get("page_id") or (parent.get("page", {}) or {}).get("id")
+
+
+def _parent_identifier(parent):
+    """Return the declared parent type and its direct ID for a block or page.
+
+    The declared type decides which ID is returned: a data-source parent also
+    carries the database ID, and reporting that instead would make a mapped run
+    page look like it belongs to a different collection.
+    """
+    if not isinstance(parent, dict):
+        return None, None
+    kind = parent.get("type") if isinstance(parent.get("type"), str) else None
+    declared = parent.get(kind) if kind else None
+    if isinstance(declared, str) and declared:
+        return kind, declared
+    for key in ("data_source_id", "block_id", "page_id", "database_id"):
+        value = parent.get(key)
+        if isinstance(value, str) and value:
+            return kind, value
+    for key in ("page", "database", "data_source"):
+        nested = parent.get(key)
+        if isinstance(nested, dict) and isinstance(nested.get("id"), str) and nested["id"]:
+            return kind, nested["id"]
+    return kind, None
+
+
+def _block(raw):
+    """Normalize one block object; a malformed block is never silently accepted."""
+    if not isinstance(raw, dict):
+        raise NotionTransportError("NOTION_INVALID_RESPONSE")
+    block_id, block_type = raw.get("id"), raw.get("type")
+    if not isinstance(block_id, str) or not block_id or not isinstance(block_type, str) or not block_type:
+        raise NotionTransportError("NOTION_INVALID_RESPONSE")
+    payload = raw.get(block_type) if isinstance(raw.get(block_type), dict) else {}
+    rich_text, caption = payload.get("rich_text"), payload.get("caption")
+    language = payload.get("language")
+    parent_type, parent_id = _parent_identifier(raw.get("parent"))
+    return RemoteBlock(
+        block_id=block_id, block_type=block_type,
+        text=_rich_text(rich_text if isinstance(rich_text, list) else []),
+        caption=_rich_text(caption if isinstance(caption, list) else []),
+        language=language if isinstance(language, str) and language else None,
+        has_children=raw.get("has_children") is True, in_trash=raw.get("in_trash") is True,
+        parent_type=parent_type, parent_id=parent_id,
+    )
 
 
 def _page_values(page):
@@ -407,3 +464,93 @@ class NotionHttpTransport:
         if not page.get("id"):
             raise NotionTransportError("NOTION_PAGE_UNVERIFIED", outcome_unknown=True)
         return RemotePage(str(page["id"]), str(page.get("url", "")), _page_values(page))
+
+    def get_page_ref(self, page_id):
+        """Read a page together with the parent data source it was created under."""
+        page = self._request("GET", f"/pages/{page_id}")
+        if not page.get("id"):
+            raise NotionTransportError("NOTION_PAGE_UNVERIFIED")
+        parent_type, parent_id = _parent_identifier(page.get("parent"))
+        return RemoteRunPageRef(
+            str(page["id"]), str(page.get("url", "")),
+            parent_id if parent_type == "data_source_id" else None, _page_values(page),
+        )
+
+    def get_block(self, block_id):
+        return _block(self._request("GET", f"/blocks/{block_id}"))
+
+    def list_child_blocks(self, block_id):
+        """Read at most MAX_BLOCK_CHILD_PAGES pages; a remaining page is reported, not walked."""
+        items, cursor = [], None
+        for _ in range(MAX_BLOCK_CHILD_PAGES):
+            query = {"page_size": PARENT_CHILD_PAGE_SIZE}
+            if cursor:
+                query["start_cursor"] = cursor
+            result = self._request("GET", f"/blocks/{block_id}/children?" + urlencode(query))
+            blocks, has_more = result.get("results"), result.get("has_more")
+            if not isinstance(blocks, list) or type(has_more) is not bool:
+                raise NotionTransportError("NOTION_INVALID_RESPONSE")
+            items.extend(_block(item) for item in blocks)
+            if has_more is False:
+                return RemoteBlockPage(tuple(items), False)
+            cursor = result.get("next_cursor")
+            if not isinstance(cursor, str) or not cursor:
+                return RemoteBlockPage(tuple(items), True)
+        return RemoteBlockPage(tuple(items), True)
+
+    @staticmethod
+    def _single_rich_item(text):
+        if not isinstance(text, str) or not text or notion_len(text) > MAX_RICH_TEXT_CHARS:
+            raise NotionTransportError("NOTION_PAYLOAD_TOO_LARGE")
+        return [{"type": "text", "text": {"content": text}}]
+
+    @staticmethod
+    def _rich_items(text):
+        if not isinstance(text, str) or not text or notion_len(text) > MAX_RICH_TEXT_CHARS * MAX_RICH_TEXT_ITEMS:
+            raise NotionTransportError("NOTION_PAYLOAD_TOO_LARGE")
+        chunks = notion_slices(text, MAX_RICH_TEXT_CHARS)
+        if len(chunks) > MAX_RICH_TEXT_ITEMS:
+            raise NotionTransportError("NOTION_PAYLOAD_TOO_LARGE")
+        return [{"type": "text", "text": {"content": chunk}} for chunk in chunks]
+
+    def _append_children(self, parent_block_id, body, *, expected):
+        result = self._request("PATCH", f"/blocks/{parent_block_id}/children", body)
+        blocks = result.get("results")
+        if not isinstance(blocks, list) or len(blocks) != expected:
+            # The request was dispatched and answered; a body this application
+            # cannot read is not proof that nothing was created.
+            raise NotionTransportError("NOTION_BLOCKS_UNVERIFIED", outcome_unknown=True)
+        try:
+            return tuple(_block(item) for item in blocks)
+        except NotionTransportError as exc:
+            raise NotionTransportError("NOTION_BLOCKS_UNVERIFIED", outcome_unknown=True) from exc
+
+    def create_logs_toggle(self, parent_block_id, marker):
+        body = {"children": [{
+            "object": "block", "type": "toggle",
+            "toggle": {"rich_text": self._single_rich_item(marker)},
+        }]}
+        return self._append_children(parent_block_id, body, expected=1)[0]
+
+    def append_log_parts(self, parent_block_id, marker, parts):
+        if not isinstance(parts, list) or not parts or len(parts) > MAX_CHILDREN_PER_REQUEST:
+            raise NotionTransportError("NOTION_PAYLOAD_TOO_LARGE")
+        children = []
+        for part in parts:
+            if (not isinstance(part, RemoteLogPart) or type(part.part_index) is not int
+                    or type(part.part_count) is not int or part.part_count != len(parts)
+                    or not 0 <= part.part_index < part.part_count
+                    or not isinstance(part.language, str) or not 0 < len(part.language) <= 40):
+                raise ValueError("Invalid Notion log part")
+            children.append({
+                "object": "block", "type": "code",
+                "code": {
+                    "rich_text": self._rich_items(part.text), "language": part.language,
+                    "caption": self._single_rich_item(log_part_caption(marker, part.part_index, part.part_count)),
+                },
+            })
+        body = {"children": children}
+        encoded = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        if len(encoded) > MAX_PAYLOAD_BYTES:
+            raise NotionTransportError("NOTION_PAYLOAD_TOO_LARGE")
+        return self._append_children(parent_block_id, body, expected=len(children))

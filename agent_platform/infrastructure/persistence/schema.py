@@ -1,7 +1,7 @@
 """Small, app-managed SQLite migrations using only Python's sqlite3 module."""
 
 CATALOG_VERSION = 4
-WORKSPACE_VERSION = 9
+WORKSPACE_VERSION = 10
 
 # Catalog schema versions this application can verify or restore: the current
 # version plus the immediately previous released one, whose archives stay
@@ -10,6 +10,13 @@ WORKSPACE_VERSION = 9
 SUPPORTED_CATALOG_VERSIONS = (3, 4)
 if SUPPORTED_CATALOG_VERSIONS[-1] != CATALOG_VERSION:
     raise RuntimeError("Supported catalog versions must end at the current catalog version")
+
+# Workspace schema versions this application can verify or restore, under the
+# same rule: a released workspace archive stays readable because every
+# workspace step is additive, and a restore advances only its own staged copy.
+SUPPORTED_WORKSPACE_VERSIONS = (9, 10)
+if SUPPORTED_WORKSPACE_VERSIONS[-1] != WORKSPACE_VERSION:
+    raise RuntimeError("Supported workspace versions must end at the current workspace version")
 
 
 def _migrate(connection, steps, target_version: int) -> None:
@@ -297,11 +304,58 @@ WORKSPACE_MIGRATIONS = [
         )""",
         "CREATE INDEX notion_run_mirrors_state ON notion_run_mirrors(binding_version,state,updated_at)",
     ],
+    [
+        # Additive only: creates one empty per-run Notion log-mirror table. No
+        # existing row, column or index is rewritten, no sync is implied by the
+        # migration, and the local run_logs rows stay the raw source of truth.
+        # `job_id` is the durable job that owns the current attempt for this run
+        # (same idea as notion_mirror.sync_job_id) and `recovery_reason` records
+        # the bounded reason an owner used to clear one ambiguous append.
+        """CREATE TABLE notion_log_syncs (
+            binding_version INTEGER NOT NULL CHECK(binding_version>=1),
+            local_run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+            remote_page_id TEXT,
+            toggle_block_id TEXT,
+            toggle_marker TEXT NOT NULL,
+            toggle_phase TEXT NOT NULL
+                CHECK(toggle_phase IN ('PREPARED','SEND_INTENT','UNCERTAIN','READY','WAITING_USER','ERROR')),
+            acknowledged_through INTEGER NOT NULL DEFAULT 0 CHECK(acknowledged_through>=0),
+            pending_first_sequence INTEGER,
+            pending_last_sequence INTEGER,
+            pending_sha256 TEXT,
+            pending_marker TEXT,
+            pending_payload TEXT CHECK(pending_payload IS NULL OR json_valid(pending_payload)),
+            pending_phase TEXT
+                CHECK(pending_phase IS NULL OR pending_phase IN ('PREPARED','SEND_INTENT','UNCERTAIN')),
+            job_id TEXT,
+            recovery_reason TEXT,
+            state TEXT NOT NULL CHECK(state IN ('OFF','PENDING','RUNNING','SYNCED','WAITING_USER','ERROR')),
+            error_category TEXT,
+            required_action TEXT,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(binding_version,local_run_id),
+            UNIQUE(binding_version,toggle_marker),
+            UNIQUE(binding_version,remote_page_id)
+        )""",
+        "CREATE INDEX notion_log_syncs_state ON notion_log_syncs(binding_version,state,updated_at)",
+    ],
 ]
 
 
 def migrate_catalog(connection, target_version: int = CATALOG_VERSION) -> None:
     _migrate(connection, CATALOG_MIGRATIONS, target_version)
+
+
+def known_workspace_version(value: object) -> int:
+    """Strictly accept a released workspace schema version or refuse it.
+
+    Booleans, floats, strings, unknown, older and newer values are all refused:
+    a version read from a catalog row, a manifest or a database header is never
+    coerced into an accepted one.
+    """
+    if type(value) is not int or value not in SUPPORTED_WORKSPACE_VERSIONS:
+        raise ValueError("Workspace schema version is incompatible with this application")
+    return value
 
 
 def migrate_workspace(connection, target_version: int = WORKSPACE_VERSION) -> None:

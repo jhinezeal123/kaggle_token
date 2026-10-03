@@ -14,7 +14,7 @@ import stat
 import uuid
 from urllib.parse import urlsplit
 
-from .schema import SUPPORTED_CATALOG_VERSIONS, WORKSPACE_VERSION
+from .schema import SUPPORTED_CATALOG_VERSIONS, known_workspace_version
 
 
 _WORKSPACE_ID = re.compile(r"ws_[0-9a-f]{32}\Z")
@@ -81,8 +81,11 @@ class LocalMarkdownExporter:
             expected = f"workspaces/{workspace_id}.sqlite3"
             if row["database_name"] != expected:
                 raise ValueError("Catalog workspace database path does not match the generated workspace ID")
-            if row["provisioning_state"] != "READY" or row["schema_version"] != WORKSPACE_VERSION:
+            if row["provisioning_state"] != "READY":
                 raise ValueError("Workspace is not ready at the supported schema version")
+            # A released archive keeps its recorded workspace shape readable: the
+            # catalog row and the database header must agree on a known version.
+            expected_workspace_version = known_workspace_version(row["schema_version"])
             workspace_db = data_dir / "workspaces" / f"{workspace_id}.sqlite3"
             self._regular_file(workspace_db, "workspace database")
             resolved_db = workspace_db.resolve(strict=True)
@@ -94,7 +97,7 @@ class LocalMarkdownExporter:
             }
 
         with self._readonly(workspace_db, "workspace") as workspace:
-            if self._schema_version(workspace, "workspace") != WORKSPACE_VERSION:
+            if self._schema_version(workspace, "workspace") != expected_workspace_version:
                 raise ValueError("Workspace database schema version is unsupported")
             experiments = [self._experiment(item) for item in workspace.execute(
                 "SELECT id,payload FROM experiments WHERE workspace_id=? ORDER BY created_at,id", (workspace_id,)

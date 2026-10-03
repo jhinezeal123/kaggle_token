@@ -369,7 +369,7 @@ def test_workspace_v8_database_migrates_notion_mirror_without_losing_runs_jobs_o
         )
         connection.commit()
         schema.migrate_workspace(connection)
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == schema.WORKSPACE_VERSION
         assert json.loads(connection.execute("SELECT payload FROM runs WHERE id='run_before_v9'").fetchone()[0]) == run_payload
         assert json.loads(connection.execute("SELECT payload FROM events WHERE id='evt_before_v9'").fetchone()[0]) == event_payload
         job = connection.execute("SELECT kind,payload,state,attempts,last_error FROM jobs WHERE id='job_before_v9'").fetchone()

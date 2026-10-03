@@ -434,7 +434,7 @@ def test_backup_and_verify_accept_a_real_v3_catalog_without_rewriting_it(tmp_pat
     # The manifest records the version that was actually archived.
     manifest = json.loads((backup_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["catalog_schema_version"] == 3
-    assert manifest["workspace_schema_version"] == 9
+    assert manifest["workspace_schema_version"] == backup_module.WORKSPACE_VERSION
     with closing(sqlite3.connect(backup_dir / "catalog.sqlite3")) as archived:
         assert archived.execute("PRAGMA user_version").fetchone()[0] == 3
         tables = {row[0] for row in archived.execute("SELECT name FROM sqlite_master WHERE type='table'")}

@@ -841,3 +841,118 @@ Historical revision 1 evidence, 2026-09-30 — retained for traceability, not cu
   old volume retained, other project's PostgreSQL unchanged.
 
 These historical passes do not validate SQLite, replacement auth, scheduler execution or new CLI.
+
+## N1 CORE - durable redacted run-log deltas to a collapsed Notion toggle (local acceptance)
+
+Status: CORE is implemented and locally accepted. The service is UNWIRED: no API, CLI or GUI
+exposes it and no lane auto-queues its job, so the macro items M3/M4/M5 and the overall Notion
+log-mirror feature checkbox stay unchecked. Nothing in this section claims the feature is
+product-reachable, and no live Notion insert, rendering or rate-limit behaviour was exercised.
+
+Checked CORE criteria
+
+- [x] One collapsed toggle per mirrored run page. A bounded child read adopts exactly one usable
+      toggle carrying this run's marker; duplicates, a wrong block type, a moved toggle or an
+      unverifiable child list park instead of writing.
+- [x] Durable redacted batch. The selected records are joined and passed through the project's
+      existing fail-closed credential gate before anything is hashed or sent; the redacted batch,
+      its marker, its sequence range and its SHA-256 are pinned in `notion_log_syncs`. The pinned
+      bytes are authoritative afterwards and are never rebuilt from the retained rows, so new
+      output, a retention prune or a changed log generation cannot alter or empty what is sent.
+- [x] Batch-boundary safety. A credential whose introducer is inside a batch and whose value would
+      continue in the next one parks `NOTION_LOGS_REDACTION_UNSAFE` with zero provider calls, no
+      pin and no acknowledged position moved. This is a bounded fail-closed gate, not universal
+      secret detection; the documented bounds are continuations shorter than eight token
+      characters and credentials that carry no recognized introducer.
+- [x] Readback by exact block ID. Every created block is re-read and compared (type, language,
+      caption, text, parent, trash state) and the whole pinned payload is re-hashed before any
+      acknowledgement.
+- [x] Fence on every call and every transition. A live claim, the current binding revision,
+      enabled + READY, a non-empty data source and the run's ACK page mapping are re-proved
+      immediately before each provider call and inside each durable transition.
+- [x] Serialized recovery. An in-flight attempt refuses recovery even when its lease looks
+      expired, a phase that may already have been dispatched (`SEND_INTENT`) is never reset by
+      absence, and only a settled ambiguity may reset the specific phase. Recovery makes no
+      provider call and never rewrites a claim.
+- [x] Raw local `run_logs` rows are never rewritten, redacted in place or cleared, and the
+      released retention rule is untouched.
+- [x] Backwards compatibility. Workspace schema 9 -> 10 is an additive staged-copy step; the
+      catalog version stays 4; a v9 source still reads and exports, and a v9 archive still
+      restores (the restore stages a copy and migrates that copy).
+
+Local acceptance evidence (final frozen source, pinned CPython 3.12.3 / pytest 8.4.2)
+
+- N1 CORE suite plus backwards-compatibility suite: 83 passed (64 + 19), exit 0, 36.66 s pytest,
+  37.95 s wrapper wall.
+- Focused redaction/batch-boundary gate: 9 passed, exit 0, 4.33 s. The two pre-existing redaction
+  tests (split across stored rows; residual residue) still pass, exit 0.
+- Earlier final fence/recovery round: 51 passed plus 1 pre-existing warning, exit 0 (68.76 s), and
+  82 passed plus 1 skipped, exit 0 (68.63 s). The skip is the pre-existing Windows
+  symlink-privilege case at `test_backup.py:393`; it counts as unpassed.
+- Layout and mirror regression after the documentation change: 27 passed plus 1 pre-existing
+  warning, exit 0 (34.74 s).
+- Every suite uses real temporary SQLite files and a local recorded transport boundary. No fake
+  external success and no live vendor call is part of this evidence.
+
+Defects found in review and fixed (each with a durable regression)
+
+- A persisted pending batch was rebuilt from live retained rows, and an existing PREPARED pin could
+  be overwritten. The pin is now authoritative and immutable while any pending intent exists.
+- `finish` could mark a run SYNCED while a batch was still unresolved, and the acknowledgement
+  result was not checked before settling.
+- Recovery could reset an UNCERTAIN phase while the owning job was still running, and accepted
+  blank or credential-shaped reasons.
+- The external-call fence was proved at attempt start instead of before every call, so a binding
+  change or lease loss mid-attempt could still reach the provider.
+- The call budget is a service-call budget: a child-list call may issue two HTTP requests, and
+  every request is separately bounded by the lane's production 50 s job deadline and its own
+  request timeout.
+- Rich-text length is counted in UTF-16 code units consistently at the application and transport
+  boundary (astral characters count as two).
+- An incomplete child scan fails closed instead of inferring absence or uniqueness from the
+  scanned prefix.
+- A credential split across the batch boundary could leave an unlabelled continuation in the next
+  batch.
+
+Strict bounds
+
+- 2 read pages per child scan; 16 service calls per attempt (at most 32 HTTP requests, each
+  bounded by the production 50 s job deadline with a 10 s finalization margin); 50 records or
+  16 000 characters per batch; 2 000 UTF-16 units per block; 8 blocks per batch.
+- A partial, oversized or unverifiable scan parks `WAITING_USER` for a manual decision; it never
+  writes, and absence inside a bounded read is never treated as proof.
+
+Not proven here
+
+- No real Notion insert was attempted, no real collapsed-toggle rendering was observed, and no
+  real 429/529 `Retry-After` behaviour was exercised.
+- A toggle that has accumulated more than the bounded two pages of blocks cannot be reconciled
+  automatically; that shape requires an owner decision.
+
+Gate state as recorded by the root (not re-derived by N1)
+
+- Tailscale Serve and the two-device proof: not run.
+- cpu Save: UNCERTAIN, max 1, used 1, remaining 0.
+- Native CLI calls: 11, remaining 0.
+
+Incident record
+
+- The protected previews on ports 8781 and 8799 were stopped by an older CP2 worker's global kill
+  command; there is no per-PID causal receipt. The root verified both are absent. N1 performed no
+  cleanup and no restoration.
+
+Full platform suite record (pinned interpreter, unbuffered, one child process per run)
+
+- Run 1: 393 passed, 1 failed, 4 skipped, 1 warning in 368.35 s. The failure was
+  `agent_platform/tests/test_workbench.py::test_generated_notebook_uses_shared_supervisor_and_effective_saved_cap`:
+  the generated notebook's child process had not written `child.pid` before the recorded one-second
+  limit had already raised and the bundle was reported TIMED_OUT. That test is not in an N1 path.
+  The wrapper did not capture this run's exit code; pytest's own summary line reports the failure.
+- Isolation: the same test alone passes (1 passed, exit 0, 3.59 s). That supports a timing
+  inference for the first run and does not establish the cause.
+- Run 2, identical command on identical source (the repeat is justified by the failure above):
+  394 passed, 4 skipped, 1 warning in 334.88 s, exit 0.
+- The 4 skips are the unchanged baseline skips and count as unpassed: the accounts Windows symlink,
+  the backup Windows symlink privilege (WinError 1314), the optional exact-pinned W&B SDK contract,
+  and the POSIX-only workbench process-group containment.
+- No N1 source file changed between the two runs; only this documentation was appended.
