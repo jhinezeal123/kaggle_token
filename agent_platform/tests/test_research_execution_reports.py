@@ -99,8 +99,13 @@ def _execution_spec_of(runtime, run_id):
 
 
 def _manual_run(runtime, workspace_id, experiment_id, *, spec=None, status=RunStatus.SUCCEEDED,
-                metrics=("mse", 0.5), request_key=None, created_at=None):
-    """A persisted immutable run row: the honest way to stage a foreign reference."""
+                metrics=("mse", 0.5), request_key=None, created_at=None, metric_row=None):
+    """A persisted immutable run row: the honest way to stage a foreign reference.
+
+    ``metric_row`` optionally replaces the persisted metric fields with an explicit
+    ``(primary_metric_name, primary_metric_value, metrics_map)`` triple, which is how
+    a bad metric row is staged.
+    """
     run = Run(workspace_id=workspace_id, experiment_id=experiment_id, provider="local",
               requested_by="local-user", request_key=request_key,
               spec_snapshot=spec if spec is not None else {"execution_spec": {"notebook_type": "TRAINING"}})
@@ -115,6 +120,8 @@ def _manual_run(runtime, workspace_id, experiment_id, *, spec=None, status=RunSt
         run.transition(step)
     if metrics is not None and status == RunStatus.SUCCEEDED:
         run.record_metric(metrics[0], metrics[1], primary=True)
+    if metric_row is not None:
+        run.primary_metric_name, run.primary_metric_value, run.metrics = metric_row[0], metric_row[1], dict(metric_row[2])
     runtime.run_repository.save(run)
     return run
 
@@ -122,7 +129,7 @@ def _manual_run(runtime, workspace_id, experiment_id, *, spec=None, status=RunSt
 def _contract_row(runtime, workspace_id, experiment_id, spec, *, request_key, metrics=("mse", 0.5),
                   receipt=("SUCCEEDED", "fixture-handle", "a" * 64, "fixtures/bundle"),
                   artifacts=(("checkpoint", "b" * 64, 128), ("report", "c" * 64, 256)),
-                  error_message=None, created_at=None):
+                  error_message=None, created_at=None, metric_row=None):
     """A labelled persisted-contract fixture.
 
     It stages a persisted run row plus exactly the ``run_execution`` and
@@ -132,7 +139,7 @@ def _contract_row(runtime, workspace_id, experiment_id, spec, *, request_key, me
     executed here. ``receipt`` is ``(state, handle, manifest_sha256, bundle_ref)``.
     """
     run = _manual_run(runtime, workspace_id, experiment_id, spec={"execution_spec": deepcopy(spec)},
-                      request_key=request_key, metrics=metrics, created_at=created_at)
+                      request_key=request_key, metrics=metrics, created_at=created_at, metric_row=metric_row)
     if receipt is not None:
         state, handle, manifest_sha256, bundle_ref = receipt
         runtime.workbench.save_execution(run.id, state, handle,
@@ -1010,6 +1017,84 @@ def test_a_persisted_metric_too_large_for_a_real_measurement_is_never_a_score(pl
     assert attempt["persisted_metric_claim"] is None
     assert "success_without_registered_finite_metric" in attempt["reasons"]
     assert by_id[prepared.run_id]["measured"] is True
+
+
+def test_a_measured_score_must_be_the_frozen_registered_metric(platform):
+    """A persisted primary metric that is not the frozen evaluation metric, has no
+    entry in the persisted map, or contradicts that entry is never measured.
+
+    Every row here is a labelled persisted-contract fixture: it stages an otherwise
+    complete collection (receipt plus required artifacts) whose metric fields were
+    written directly, which is exactly the bad row this rule must refuse.
+    """
+    prepared = _training_success(platform)
+    runtime, workspace_id = prepared.runtime, prepared.workspace.id
+    genuine = _execution_spec_of(runtime, prepared.run_id)
+    bad_rows = {
+        # The frozen evaluation registers mse; the row claims another persisted metric.
+        "wrong_primary_name": ("accuracy", 0.9, {"accuracy": 0.9, "mse": 0.5}),
+        # The registered metric has no entry in the persisted map at all.
+        "missing_registered_entry": ("mse", 0.5, {"accuracy": 0.9}),
+        # The persisted primary value contradicts the map entry for that metric.
+        "contradictory_primary_value": ("mse", 0.75, {"mse": 0.5}),
+    }
+    rows = {name: _contract_row(runtime, workspace_id, prepared.experiment.id, genuine,
+                                request_key=f"metric-{name}", metrics=None, metric_row=metric_row)
+            for name, metric_row in bad_rows.items()}
+    with training_harness._client(platform) as client:
+        payload = _get(client, workspace_id, prepared.request_id).json()
+        corrupted = _get(client, workspace_id, prepared.request_id,
+                         reference_run_id=rows["wrong_primary_name"].id).json()
+    by_id = {attempt["run_id"]: attempt for attempt in payload["attempts"]}
+    for name, run in rows.items():
+        attempt = by_id[run.id]
+        assert attempt["status"] == "SUCCEEDED", name
+        assert attempt["metric"] is None and attempt["measured"] is False, name
+        assert "persisted_metric_claim_mismatches_frozen_evaluation" in attempt["reasons"], name
+        # The claim is still reported exactly as persisted, for honest diagnosis.
+        assert attempt["persisted_metric_claim"] == {"name": bad_rows[name][0], "value": bad_rows[name][1],
+                                                     "all": bad_rows[name][2]}, name
+        assert attempt["scope"]["score_registered"] is True, name
+    # A corrupted reference can never produce a verdict, for any operand.
+    assert corrupted["comparison"]["state"] == "no_comparable_attempt"
+    assert corrupted["comparison"]["verdicts"] == []
+    for attempt in corrupted["attempts"]:
+        assert attempt["comparison"]["verdict"] is None, attempt["run_id"]
+    genuine_attempt = {item["run_id"]: item for item in corrupted["attempts"]}[prepared.run_id]
+    assert genuine_attempt["comparison"]["state"] == "not_comparable"
+    assert genuine_attempt["comparison"]["reference_run_id"] == rows["wrong_primary_name"].id
+    # The genuine measured attempt of the same request is unaffected.
+    assert by_id[prepared.run_id]["measured"] is True
+    assert by_id[prepared.run_id]["metric"]["name"] == "mse"
+    assert by_id[prepared.run_id]["metric"]["value"] == prepared.run.metrics["mse"]
+
+
+def test_genuine_registered_metrics_stay_measured_including_an_exact_zero(platform):
+    """One real local CPU success whose frozen evaluation registers two metrics: the
+    registered primary is exactly 0.0 and the persisted map also holds a second
+    registered measurement. Neither fact may disturb the measured score, and the
+    second measurement may never substitute for the registered one."""
+    zero_source = training_harness._training_source(
+        measurements='{"mse": mse, "rmse": 1.0 + mse ** 0.5}').replace("target = 2.0", "target = 0.0")
+    assert "target = 0.0" in zero_source
+    prepared = training_harness._prepare_training_proposal(
+        platform, evaluation={**training_harness.SYNTHETIC_EVALUATION, "metrics": ["mse", "rmse"]},
+        source=zero_source)
+    with training_harness._client(platform) as client:
+        approved = training_harness._approve(client, prepared.workspace.id, prepared.request_id,
+                                             "metric-exact-zero")
+        assert approved.status_code == 202, approved.text
+        run_id = approved.json()["id"]
+    run = training_harness._run_queued(platform, prepared.runtime, run_id)
+    assert run.status == RunStatus.SUCCEEDED, run.error_message
+    assert run.metrics == {"mse": 0.0, "rmse": 1.0}
+    assert run.primary_metric_name == "mse" and run.primary_metric_value == 0.0
+    with training_harness._client(platform) as client:
+        payload = _get(client, prepared.workspace.id, prepared.request_id).json()
+    attempt = payload["attempts"][0]
+    assert attempt["measured"] is True and attempt["reasons"] == []
+    assert attempt["metric"] == {"name": "mse", "value": 0.0, "all": {"mse": 0.0, "rmse": 1.0}}
+    assert attempt["persisted_metric_claim"] == attempt["metric"]
 
 
 def test_authorized_member_can_read_the_measured_report_and_outsiders_cannot(platform):

@@ -319,6 +319,16 @@ class ResearchExecutionReports:
         missing = None if not complete or required is None else [kind for kind in required if kind not in present]
         claim = _metric_claim(run)
         contract = _score_contract(spec, evaluation)
+        # A measured score must be the registered metric of the frozen evaluation,
+        # corroborated by the persisted map: not another persisted metric, not a
+        # missing registered entry and not a primary value that contradicts the
+        # entry the map holds for that metric. The claim itself is still reported.
+        registered = _text(evaluation.get("metric"))
+        metrics = run.metrics if isinstance(run.metrics, dict) else {}
+        registered_value = _finite(metrics.get(registered)) if registered is not None else None
+        claim_is_registered = (contract == "registered_training_metric" and claim is not None
+                               and claim["name"] == registered and registered_value is not None
+                               and claim["value"] == registered_value)
         reasons: list[str] = []
         if contract == "outputs_only":
             reasons.append("outputs_only_task_has_no_registered_score")
@@ -340,8 +350,10 @@ class ResearchExecutionReports:
             reasons.append("required_artifact_metadata_invalid")
         if run.error_message:
             reasons.append("run_records_a_failure_message")
-        verified = (run.status == RunStatus.SUCCEEDED and contract == "registered_training_metric"
-                    and claim is not None and record is not None and record.state == "SUCCEEDED"
+        if contract == "registered_training_metric" and not claim_is_registered:
+            reasons.append("persisted_metric_claim_mismatches_frozen_evaluation")
+        verified = (run.status == RunStatus.SUCCEEDED and claim_is_registered
+                    and record is not None and record.state == "SUCCEEDED"
                     and _receipt_ok(record) and complete and required is not None
                     and not missing and set(required).issubset(verified_kinds)
                     and not run.error_message)
