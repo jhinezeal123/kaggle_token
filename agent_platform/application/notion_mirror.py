@@ -48,6 +48,64 @@ class NotionMirrorService:
             "required_action": binding.required_action,
         }
 
+    def run_status(self, run_id, current_run_version):
+        """Project cached mirror state for a run without contacting Notion."""
+        binding = self.store.status()
+        mirror = self.store.get_run_mirror(run_id)
+        same_binding = mirror is not None and mirror.binding_version == binding.version
+        raw_page_id = mirror.remote_page_id if same_binding and binding.enabled else None
+        # A page handle is only surfaced when it is a well-formed UUID, so the GUI can
+        # never render a link or a "current page" action for an unvalidated value.
+        page_id = None
+        page_url = None
+        if raw_page_id is not None and _PAGE_ID.fullmatch(raw_page_id):
+            canonical = str(uuid.UUID(raw_page_id))
+            page_id = canonical
+            page_url = f"https://www.notion.so/{uuid.UUID(raw_page_id).hex}"
+
+        pending = False
+        if not binding.enabled:
+            state = "DISABLED"
+        elif mirror is None:
+            state = "UNMAPPED"
+        elif not same_binding:
+            state = "STALE_BINDING"
+        elif mirror.create_state == "UNCERTAIN":
+            state = "UNCERTAIN"
+        else:
+            acknowledged = mirror.acknowledged_version or 0
+            # Revision dirtiness is tracked independently of the reported state: a failed or
+            # in-flight sync normally leaves desired/current ahead of the acknowledged revision,
+            # so dirtiness alone must never be allowed to overwrite a real outcome.
+            pending = mirror.desired_version > acknowledged or current_run_version > acknowledged
+            if mirror.state in {"ERROR", "WAITING_USER", "RUNNING"}:
+                state = mirror.state
+            elif mirror.state == "PENDING":
+                state = "PENDING"
+            else:
+                # Only a settled snapshot (for example SYNCED) is re-labelled by dirtiness.
+                state = "PENDING" if pending else mirror.state
+
+        return {
+            "run_id": run_id,
+            "status": state,
+            "enabled": binding.enabled,
+            "binding_version": binding.version,
+            "mirror_binding_version": mirror.binding_version if mirror else None,
+            "collection_state": binding.collection_state,
+            "collection_url": binding.database_url if binding.enabled and binding.collection_state == "READY" else None,
+            "page_id": page_id,
+            "page_url": page_url,
+            "current_run_version": current_run_version,
+            "desired_version": mirror.desired_version if same_binding else None,
+            "acknowledged_version": mirror.acknowledged_version if same_binding else None,
+            "pending": pending,
+            "create_state": mirror.create_state if same_binding else None,
+            "last_sync_at": binding.last_sync_at,
+            "error_category": mirror.error_category if same_binding else None,
+            "required_action": binding.required_action if binding.enabled else None,
+        }
+
     def configure(self, parent_page_id):
         if not isinstance(parent_page_id, str) or not _PAGE_ID.fullmatch(parent_page_id):
             raise ValueError("Notion parent page ID must be a hyphenated UUID")

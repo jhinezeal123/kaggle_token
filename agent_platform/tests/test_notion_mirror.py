@@ -1037,3 +1037,191 @@ def test_secret_stays_out_of_settings_repr_api_cli_database_and_export(platform,
         assert secret.encode() not in Path(path).read_bytes()
     with closing(connect(platform.catalog.workspace_path(workspace.id))) as db:
         assert all(secret not in str(row) for row in db.execute("SELECT kind,payload,last_error FROM jobs"))
+
+
+def test_cached_run_status_covers_off_unmapped_pending_uncertain_and_stale_binding(platform):
+    workspace, runtime, experiment = setup_experiment(platform)
+    runtime, transport = _install_fixture(platform, runtime)
+    run = _new_run(runtime, experiment)
+
+    assert runtime.notion.run_status(run.id, run.version)["status"] == "DISABLED"
+    _configured(runtime)
+    assert runtime.notion.run_status(run.id, run.version)["status"] == "UNMAPPED"
+    _initialize(runtime)
+
+    runtime.notion.request_sync()
+    _, outcome = _service_job(runtime, "notion.runs.sync")
+    assert not outcome.retry and not outcome.category
+    calls_after_sync = transport.calls
+
+    mapped = runtime.notion.run_status(run.id, run.version)
+    assert mapped["status"] == "SYNCED"
+    assert mapped["desired_version"] == mapped["acknowledged_version"] == run.version
+    # The fixture's synthetic handle ("page_1") is not a UUID, so no page link is emitted.
+    assert mapped["page_id"] is None and mapped["page_url"] is None
+    assert mapped["collection_state"] == "READY"
+
+    # A validated UUID becomes a canonical lowercase, dash-free public page URL.
+    synthetic_page = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+    with runtime.session.transaction(), runtime.session.connection() as db:
+        db.execute("UPDATE notion_run_mirrors SET remote_page_id=? WHERE local_run_id=?", (synthetic_page, run.id))
+    linked = runtime.notion.run_status(run.id, run.version)
+    assert linked["page_id"] == synthetic_page.lower()
+    assert linked["page_url"] == "https://www.notion.so/aaaaaaaabbbbccccddddeeeeeeeeeeee"
+
+    newer = runtime.runs.heartbeat(run.id, metrics={"processed_value": 5.0}, eta_seconds=12, actor_id="local-user")
+    pending = runtime.notion.run_status(run.id, newer.version)
+    assert pending["status"] == "PENDING" and pending["pending"] is True
+    assert pending["acknowledged_version"] < pending["current_run_version"]
+
+    with runtime.session.transaction(), runtime.session.connection() as db:
+        db.execute(
+            "UPDATE notion_run_mirrors SET remote_page_id=NULL,create_state='UNCERTAIN',state='WAITING_USER' WHERE local_run_id=?",
+            (run.id,),
+        )
+    uncertain = runtime.notion.run_status(run.id, newer.version)
+    assert uncertain["status"] == "UNCERTAIN" and uncertain["page_url"] is None
+
+    runtime.notion.configure("00aa00aa-1111-2222-3333-444444444444")
+    stale = runtime.notion.run_status(run.id, newer.version)
+    assert stale["status"] == "STALE_BINDING"
+    assert stale["binding_version"] == 2 and stale["mirror_binding_version"] == 1
+    assert stale["page_id"] is None and stale["page_url"] is None
+    assert transport.calls == calls_after_sync
+
+
+def test_run_notion_status_api_is_member_read_only_and_scopes_run_to_workspace(platform):
+    workspace, runtime, experiment = setup_experiment(platform)
+    run = _new_run(runtime, experiment)
+    other_workspace, other_runtime, other_experiment = setup_experiment(platform)
+    other_run = _new_run(other_runtime, other_experiment)
+    platform.catalog.ensure_user("github:mirror-viewer", "mirror-viewer")
+    platform.catalog.grant(workspace.id, "local-user", "github:mirror-viewer", "viewer")
+    platform.settings = replace(
+        platform.settings, auth_mode="github", github_client_id="fixture-id",
+        github_client_secret="fixture-only", github_allowed_logins=("mirror-viewer",),
+        public_url="https://team.example",
+    )
+
+    with TestClient(create_app(platform=platform), base_url="https://team.example") as client:
+        token = platform.catalog.create_session("github:mirror-viewer")
+        client.cookies.set(SESSION_COOKIE, token, domain="team.example", path="/")
+        csrf = {"X-AI-Lab-CSRF": client.get("/v1/me").json()["csrf_token"]}
+        route = f"/v1/workspaces/{workspace.id}/runs/{run.id}/notion"
+        response = client.get(route)
+        assert response.status_code == 200
+        assert response.json()["status"] == "DISABLED"
+        assert response.json()["current_run_version"] == run.version
+        assert client.get(f"/v1/workspaces/{workspace.id}/runs/{other_run.id}/notion").status_code == 404
+        assert client.get(f"/v1/workspaces/{workspace.id}/runs/missing/notion").status_code == 404
+        assert client.post(f"/v1/workspaces/{workspace.id}/notion/initialize", json={}, headers=csrf).status_code == 403
+
+
+def test_run_status_keeps_error_state_when_stored_revision_is_ahead_of_ack(platform):
+    """A failed sync normally leaves desired > acknowledged; that must not mask the failure."""
+    _, runtime, experiment = setup_experiment(platform)
+    runtime, transport = _install_fixture(platform, runtime)
+    _configured(runtime)
+    _initialize(runtime)
+    run = _new_run(runtime, experiment)
+    transport.corrupt_readback = True
+    transport.reject_updates = True
+    runtime.notion.request_sync()
+    _, outcome = _service_job(runtime, "notion.runs.sync")
+    assert outcome.category == "NOTION_READBACK_MISMATCH"
+
+    calls = transport.calls
+    status = runtime.notion.run_status(run.id, run.version)
+    assert status["status"] == "ERROR"
+    assert status["error_category"] == "NOTION_READBACK_MISMATCH"
+    assert status["acknowledged_version"] is None
+    assert status["desired_version"] == run.version
+    # Dirtiness is still reported, but only alongside the stored outcome.
+    assert status["pending"] is True
+    assert transport.calls == calls, "Reading cached status must not contact the vendor"
+
+
+def test_run_status_keeps_waiting_user_state_when_create_is_not_uncertain(platform):
+    """WAITING_USER survives even though the run revision is ahead of the acknowledged one."""
+    _, runtime, experiment = setup_experiment(platform)
+    runtime, transport = _install_fixture(platform, runtime)
+    _configured(runtime)
+    _initialize(runtime)
+    run = _new_run(runtime, experiment)
+    marker = f"ailab:run:{runtime.session.workspace_id}:{run.id}"
+    data_source_id = runtime.notion.status()["data_source_id"]
+    for index in (1, 2):
+        transport.pages[f"page_dup{index}"] = {
+            "data_source_id": data_source_id,
+            "values": {"AI Lab Run ID": run.id, "AI Lab Create Marker": marker},
+            "member_fields": {},
+        }
+    runtime.notion.request_sync()
+    _, outcome = _service_job(runtime, "notion.runs.sync")
+    assert outcome.category == "NOTION_DUPLICATE_RUN_PAGE"
+
+    calls = transport.calls
+    status = runtime.notion.run_status(run.id, run.version)
+    # The create outcome is not ambiguous here, so WAITING_USER is the state that must show.
+    assert status["create_state"] != "UNCERTAIN"
+    assert status["status"] == "WAITING_USER"
+    assert status["error_category"] == "NOTION_DUPLICATE_RUN_PAGE"
+    assert status["desired_version"] == run.version and status["acknowledged_version"] is None
+    assert status["pending"] is True
+    assert transport.calls == calls, "Reading cached status must not contact the vendor"
+
+
+def test_run_status_keeps_running_state_for_a_real_claimed_create(platform):
+    """An in-flight create holds RUNNING even while the local revision is unacknowledged."""
+    _, runtime, experiment = setup_experiment(platform)
+    runtime = _install_fixture(platform, runtime)[0]
+    _configured(runtime)
+    _initialize(runtime)
+    run = _new_run(runtime, experiment)
+    runtime.notion.request_sync()
+    job = runtime.jobs.dequeue(kind="notion.runs.sync")
+    assert job is not None
+    binding_version = runtime.notion.status()["binding_version"]
+    marker = f"ailab:run:{runtime.session.workspace_id}:{run.id}"
+    snapshot = runtime.notion._snapshot(run)
+    mirror = runtime.notion.store.prepare_run(
+        job.id, binding_version, job.lease_token, run.id, run.version, marker, snapshot,
+        runtime.notion._digest(snapshot),
+    )
+    assert mirror is not None
+    assert runtime.notion.store.mark_run_create_intent(
+        job.id, binding_version, job.lease_token, run.id, mirror.desired_version, mirror.desired_hash,
+    )
+
+    status = runtime.notion.run_status(run.id, run.version)
+    assert status["create_state"] == "CREATE_INTENT"
+    assert status["status"] == "RUNNING"
+    assert status["desired_version"] == run.version and status["acknowledged_version"] is None
+    assert status["pending"] is True
+    runtime.jobs.fail(job, "fixture ended mid-create", retry=False)
+
+
+def test_run_notion_status_api_reports_stored_error_with_stale_ack(platform):
+    """The cached member read route reports the real outcome, not a synthesised PENDING."""
+    workspace, runtime, experiment = setup_experiment(platform)
+    runtime, transport = _install_fixture(platform, runtime)
+    _configured(runtime)
+    _initialize(runtime)
+    run = _new_run(runtime, experiment)
+    transport.corrupt_readback = True
+    transport.reject_updates = True
+    runtime.notion.request_sync()
+    _, outcome = _service_job(runtime, "notion.runs.sync")
+    assert outcome.category == "NOTION_READBACK_MISMATCH"
+
+    calls = transport.calls
+    with TestClient(create_app(platform=platform), base_url="http://127.0.0.1",
+                    client=("127.0.0.1", 50000)) as client:
+        response = client.get(f"/v1/workspaces/{workspace.id}/runs/{run.id}/notion")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ERROR"
+    assert body["error_category"] == "NOTION_READBACK_MISMATCH"
+    assert body["acknowledged_version"] is None and body["desired_version"] == run.version
+    assert body["pending"] is True
+    assert transport.calls == calls, "The cached read route must not contact the vendor"

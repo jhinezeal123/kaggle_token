@@ -61,6 +61,15 @@ class SQLiteNotionMirrorStore:
         with self.session.connection() as db:
             return self._binding(self._row(db))
 
+    def get_run_mirror(self, run_id):
+        """Read the newest persisted binding snapshot for one local run."""
+        with self.session.connection() as db:
+            row = db.execute(
+                "SELECT * FROM notion_run_mirrors WHERE local_run_id=? ORDER BY binding_version DESC LIMIT 1",
+                (run_id,),
+            ).fetchone()
+        return self._run_mirror(row)
+
     def _job_state(self, db, job_id):
         if not job_id:
             return None

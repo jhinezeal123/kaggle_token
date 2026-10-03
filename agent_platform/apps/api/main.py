@@ -469,6 +469,12 @@ def create_app(*, platform=None, settings=None, github_identity=None):
         rt, _ = scoped(request, workspace_id, who)
         return jsonable_encoder(rt.tracking.snapshot(run_id))
 
+    @app.get("/v1/workspaces/{workspace_id}/runs/{run_id}/notion")
+    def notion_run_status(workspace_id: str, run_id: str, request: Request, who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who)
+        run = rt.runs.require(run_id)
+        return jsonable_encoder(rt.notion.run_status(run_id, run.version))
+
     @app.get("/v1/workspaces/{workspace_id}/runs/{run_id}/tracking/history")
     def tracking_history_page(workspace_id: str, run_id: str, request: Request,
                               metric_key: str = Query(..., min_length=1, max_length=256),

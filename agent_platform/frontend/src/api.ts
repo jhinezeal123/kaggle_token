@@ -43,6 +43,20 @@ export type TrackingHistoryPage = {
 };
 export type TrackingRefreshJob = {job_id:string;status:"pending"|"running";reused:boolean};
 
+export type NotionWorkspaceStatus = {
+  enabled:boolean;binding_version:number;parent_page_id:string|null;collection_state:string;
+  database_url:string|null;collection_job_id:string|null;sync_state:string;sync_job_id:string|null;
+  desired_sync_version:number;acknowledged_sync_version:number;pending:boolean;
+  last_sync_at:string|null;error_category:string|null;required_action:string|null;job_id?:string|null;
+};
+export type NotionRunStatus = {
+  run_id:string;status:"DISABLED"|"UNMAPPED"|"STALE_BINDING"|"UNCERTAIN"|"PENDING"|"SYNCED"|"WAITING_USER"|"ERROR"|"RUNNING";
+  enabled:boolean;binding_version:number;mirror_binding_version:number|null;collection_state:string;
+  collection_url:string|null;page_id:string|null;page_url:string|null;current_run_version:number;
+  desired_version:number|null;acknowledged_version:number|null;pending:boolean;create_state:string|null;
+  last_sync_at:string|null;error_category:string|null;required_action:string|null;
+};
+
 export type KaggleAccount = {
   account_ref:string; provider:"kaggle"; alias:string; username:string|null; credential_present:boolean;
   identity_verified:boolean; state:string; observed_at?:string|null; required_action?:string;
