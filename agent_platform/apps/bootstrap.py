@@ -34,6 +34,7 @@ from agent_platform.infrastructure.kaggle_sessions import refresh_active_session
 from agent_platform.infrastructure.local_notebook_env import LocalNotebookEnv
 from agent_platform.infrastructure.notebook_env_router import NotebookEnvRouter
 from agent_platform.infrastructure.persistence.bundle_store import LocalBundleStore
+from agent_platform.infrastructure.persistence.research_proposal_inputs import LocalResearchProposalInputs
 from agent_platform.infrastructure.persistence.backup import LocalBackup
 from agent_platform.infrastructure.persistence.markdown_export import LocalMarkdownExporter
 from agent_platform.infrastructure.persistence.catalog import Catalog
@@ -299,12 +300,15 @@ class Platform:
         runs = RunService(run_repo, experiments, jobs, events, session)
         collaboration = CollaborationService(CommentRepository(session), runs, events, session)
         workbench = WorkbenchStore(session)
-        bundles = LocalBundleStore(self.project_root, self.catalog.data_dir / "artifacts")
-        execution = RunExecutionService(run_repo, jobs, events, session, workbench, bundles, self.notebook_env)
+        proposal_inputs=LocalResearchProposalInputs(self.catalog.data_dir/"research",
+                                                   self.catalog.data_dir/"datasets")
         codex_runtime,authorized_profile=_codex_profile(self.settings)
         research = ResearchService(workspace_id, workbench, self.catalog.data_dir / "research",codex_runtime,
                                    authorized_profile=authorized_profile,max_minutes_cap=self.settings.codex_max_minutes,
-                                   max_repair_cap=self.settings.codex_max_repairs)
+                                   max_repair_cap=self.settings.codex_max_repairs,proposal_inputs=proposal_inputs)
+        bundles = LocalBundleStore(self.project_root, self.catalog.data_dir / "artifacts",proposal_inputs)
+        execution = RunExecutionService(run_repo, jobs, events, session, workbench, bundles, self.notebook_env,
+                                        proposal_validator=research)
         tracking = TrackingService(SQLiteTrackingCache(session), self.tracking_reader, self.tracking_readiness)
         notion = NotionMirrorService(workspace_id, SQLiteNotionMirrorStore(session, jobs), self.notion_transport, run_repo)
         return WorkspaceRuntime(session, experiments, runs, collaboration, events, jobs, run_repo, workbench, execution, research, tracking, notion)

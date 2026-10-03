@@ -50,6 +50,9 @@ class TrackingBindCreate(Payload):
 class ResumeCreate(Payload):
     additional_steps: int = Field(default=40, ge=1, le=10000)
 
+class ResearchProposalRunCreate(Payload):
+    confirm: Literal[True]
+
 class WorkspaceConfigUpdate(Payload):
     baseline: dict[str, Any] = Field(default_factory=dict)
     data: dict[str, Any] = Field(default_factory=dict)

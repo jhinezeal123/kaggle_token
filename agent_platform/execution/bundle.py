@@ -50,7 +50,8 @@ def _safe_project_file(project_root, relative, expected_prefix):
     if path==allowed or allowed not in path.parents or not path.is_file(): raise ValueError("Declared bundle file is missing or outside its allowed project area")
     return path
 
-def create_bundle(root:Path,run_id:str,spec:dict,*,project_root:Path|None=None):
+def create_bundle(root:Path,run_id:str,spec:dict,*,project_root:Path|None=None,
+                  proposal_source:bytes|None=None,proposal_dataset:bytes|None=None):
     if not _SAFE_ID.fullmatch(run_id): raise ValueError("Invalid run ID")
     recipe=spec.get("recipe","")
     if not isinstance(recipe,str) or not _RECIPE.fullmatch(recipe): raise ValueError("Recipe must be a short declared identifier")
@@ -66,11 +67,29 @@ def create_bundle(root:Path,run_id:str,spec:dict,*,project_root:Path|None=None):
     default_subtype="Training" if recipe.startswith("training.") else ("Processing" if recipe=="etc.processing_csv" else "Other")
     task_subtype=spec.get("task_subtype", default_subtype)
     notebook_type=default[1] if default else ("TRAINING" if task_subtype=="Training" else "ETC")
+    proposal=spec.get("research_proposal")
     declared_source=spec.get("source_path",default_source)
     if not isinstance(declared_source,str) or not declared_source.endswith(".py"):
         raise ValueError("Declared workload must be a Python module under agent_platform/workloads")
-    source_path=None if resume_root else _safe_project_file(project_root,declared_source,"agent_platform/workloads")
-    source=(resume_root/"workload.py").read_bytes() if resume_root else source_path.read_bytes()
+    if proposal is not None:
+        request_id=proposal.get("request_id") if isinstance(proposal,dict) else None
+        if (resume_root or proposal_source is None or not isinstance(request_id,str)
+                or not re.fullmatch(r"req_[a-f0-9]{32}",request_id)
+                or recipe!="etc.processing_csv"
+                or declared_source!=f"research-proposals/{request_id}/workload.py"):
+            raise ValueError("Research proposal bundle source is invalid or missing")
+        source_path=None
+        source=proposal_source
+        if (not isinstance(proposal.get("diff_sha256"),str)
+                or not re.fullmatch(r"[a-f0-9]{64}",proposal["diff_sha256"])
+                or proposal.get("source_sha256")!=sha256(source)
+                or spec.get("source_sha256")!=proposal.get("source_sha256")):
+            raise ValueError("Research proposal source/diff pin is inconsistent")
+    else:
+        if proposal_source is not None:
+            raise ValueError("Proposal source bytes require an explicit research proposal pin")
+        source_path=None if resume_root else _safe_project_file(project_root,declared_source,"agent_platform/workloads")
+        source=(resume_root/"workload.py").read_bytes() if resume_root else source_path.read_bytes()
     if resume_manifest:declared_source=resume_manifest["source"]["path"]
     if len(source)>5_000_000:raise ValueError("Workload module exceeds the 5 MB source limit")
     if recipe=="training.linear_synthetic" and spec.get("data_path"):raise ValueError("The built-in linear example only accepts its explicitly synthetic data")
@@ -101,12 +120,19 @@ def create_bundle(root:Path,run_id:str,spec:dict,*,project_root:Path|None=None):
     input_files=[]
     input_payloads={}
     data=None
-    if recipe=="etc.processing_csv":
+    if recipe=="etc.processing_csv" and proposal is None:
         data=b"value\n"+b"".join(f"{i}\n".encode() for i in range(1,101))
         input_files=[{"path":"input/samples.csv","sha256":sha256(data),"size_bytes":len(data)}]
         input_payloads["input/samples.csv"]=data
     if spec.get("data_path"):
-        if resume_root:
+        if proposal is not None:
+            if proposal_dataset is None:
+                raise ValueError("Research proposal bundle is missing its pinned dataset bytes")
+            name=Path(spec["data_path"]).name
+            if not name or name in {".",".."} or "\\" in name:
+                raise ValueError("Research proposal dataset reference is invalid")
+            data=proposal_dataset;input_path="input/"+name;source_path_ref=spec["data_path"]
+        elif resume_root:
             old=next((item for item in resume_manifest["inputs"]["files"] if item.get("source_path")==spec["data_path"]),None)
             if old is None:raise ValueError("Resume bundle is missing the declared pinned dataset")
             data=(resume_root/old["path"]).read_bytes();input_path=old["path"];source_path_ref=old["source_path"]
@@ -208,6 +234,9 @@ def create_bundle(root:Path,run_id:str,spec:dict,*,project_root:Path|None=None):
         "harness_files":[{"path":"harness/"+path,"sha256":sha256(content)} for path,content in sorted(harness_sources.items())],
         "resource_limits":{"device":"cpu","timeout_seconds":timeout,"max_output_bytes":max_output_bytes},
         "preflight":{"enabled":bool(spec.get("preflight",True)),"scope":"5 training steps or 3-row ETC check"}}
+    if proposal is not None:
+        manifest["research_proposal"]={key:proposal[key] for key in (
+            "request_id", "context_sha256", "diff_sha256", "source_sha256", "data_sha256")}
     compatibility_config={key:value for key,value in config.items() if key!="steps"}
     compatibility={"source_sha256":manifest["source"]["sha256"],"source_files":source_records,
         "inputs":[item for item in input_files if item.get("kind")!="checkpoint"],"data_sha256":data_sha,

@@ -12,6 +12,8 @@ from urllib.parse import parse_qsl, urlsplit
 from agent_platform.ports.agent_runtime import AgentRuntime, RuntimeCancelled, RuntimePermissionRequired, RuntimeProgress, RuntimeRequest
 from agent_platform.ports.research_outputs import (EDITABLE_WORKLOAD_RUNNER_REFERENCE, ResearchOutputValidationError,
     parse_research_output, research_role_instruction, validate_editable_workload_files)
+from agent_platform.ports.research_proposals import ResearchProposalInputs, canonical_proposal_diff
+from agent_platform.ports.errors import PermissionDeniedError
 
 _ID=re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$")
 _TASKS={"TRAINING","EDA","Processing","Testing","Other"}
@@ -43,7 +45,8 @@ def _has_sensitive_field(value):
 
 class ResearchService:
     def __init__(self, workspace_id: str, workbench, artifact_root: Path, runtime: AgentRuntime | None = None,
-                 *, authorized_profile: str | None = None, max_minutes_cap: int | None = None, max_repair_cap: int = 3):
+                 *, authorized_profile: str | None = None, max_minutes_cap: int | None = None, max_repair_cap: int = 3,
+                 proposal_inputs: ResearchProposalInputs | None = None):
         self.workspace_id=workspace_id
         self.workbench=workbench
         self.artifact_root=Path(artifact_root).resolve()
@@ -51,6 +54,137 @@ class ResearchService:
         self.authorized_profile=authorized_profile
         self.max_minutes_cap=max_minutes_cap
         self.max_repair_cap=max_repair_cap
+        self.proposal_inputs=proposal_inputs
+
+    def build_processing_execution_spec(self, request_id: str, actor_id: str, experiment) -> dict[str, Any]:
+        """Validate an explicit owner approval and return a pinned local ETC run spec."""
+        return self._processing_execution_spec(
+            request_id, actor_id, experiment.id, experiment.workspace_id, experiment.config,
+        )
+
+    def validate_processing_execution_spec(self, spec: dict[str, Any], *, actor_id: str,
+                                           experiment_id: str, workspace_id: str,
+                                           experiment_snapshot: dict[str, Any]) -> None:
+        """Revalidate persisted proposal, pins and source before queued bundle creation."""
+        proposal = spec.get("research_proposal") if isinstance(spec, dict) else None
+        if not isinstance(proposal, dict) or not isinstance(proposal.get("request_id"), str):
+            raise ValueError("Queued research proposal provenance is missing")
+        rebuilt = self._processing_execution_spec(
+            proposal["request_id"], actor_id, experiment_id, workspace_id,
+            experiment_snapshot.get("config"),
+        )
+        if rebuilt != spec:
+            raise ValueError("Queued proposal or pinned scope changed after owner approval")
+
+    def _processing_execution_spec(self, request_id: str, actor_id: str, experiment_id: str,
+                                   workspace_id: str, experiment_config: Any) -> dict[str, Any]:
+        if self.proposal_inputs is None:
+            raise ValueError("Research proposal execution is unavailable")
+        if workspace_id != self.workspace_id or not isinstance(experiment_config, dict):
+            raise ValueError("Research proposal workspace or baseline snapshot is invalid")
+        request = self.workbench.get_request(self.workspace_id, request_id)
+        if request.get("created_by") != actor_id:
+            raise PermissionDeniedError("Only the request owner may approve its saved proposal")
+        if (request.get("status") != "SUCCEEDED" or request.get("task_kind") != "Processing"
+                or request.get("autonomy") != "propose_only" or request.get("baseline_id") != experiment_id
+                or request.get("evaluation") is not None or request.get("metrics_allowed") is not False):
+            raise ValueError("Only a completed propose-only Processing request with no score contract can be launched")
+        data_spec = request.get("data_spec")
+        if (not isinstance(data_spec, dict) or data_spec.get("notebook_type") != "ETC"
+                or data_spec.get("official_score") is not False):
+            raise ValueError("Processing proposal is missing its ETC and no-official-score pins")
+        digest = data_spec.get("sha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise ValueError("Processing proposal is missing its pinned dataset hash")
+        dataset_id = data_spec.get("dataset_id")
+        if dataset_id not in {digest, "sha256:" + digest}:
+            raise ValueError("Processing proposal dataset identity does not match its hash pin")
+        expected_outputs = data_spec.get("expected_outputs")
+        if (not isinstance(expected_outputs, list)
+                or not {"output/processed.csv", "output/report.json"}.issubset(set(expected_outputs))):
+            raise ValueError("Processing proposal is missing its pinned output contract")
+        current = self.workbench.config()
+        current_data = current.get("data")
+        if not isinstance(current_data, dict) or not isinstance(current_data.get("path"), str):
+            raise ValueError("Workspace has no pinned local dataset path")
+        if current.get("evaluation") not in ({}, None):
+            raise ValueError("Processing proposal cannot run with an evaluation score contract")
+        data_bytes = self.proposal_inputs.read_dataset(current_data["path"])
+        if hashlib.sha256(data_bytes).hexdigest() != digest:
+            raise ValueError("Workspace dataset bytes differ from the approved Processing data pin")
+        current_version = current_data.get("version")
+        if current_version not in {digest, "sha256:" + digest, data_spec.get("version")}:
+            raise ValueError("Workspace dataset version differs from the approved Processing data pin")
+        if request.get("context_sha256") != self._processing_context_hash(request):
+            raise ValueError("Research request context pins are inconsistent")
+        report = request.get("report")
+        evidence = report.get("evidence") if isinstance(report, dict) else None
+        if (not isinstance(evidence, dict) or evidence.get("code_check") != "passed"
+                or evidence.get("source_validation") != "static_syntax_and_ast_only"
+                or evidence.get("source_executed") is not False
+                or evidence.get("runtime_verified") is not False
+                or evidence.get("measured_run_id") is not None
+                or evidence.get("metrics_available") is not False
+                or report.get("comparability") != "UNVERIFIED"):
+            raise ValueError("Saved proposal report is not an unexecuted Processing proposal")
+        if report.get("official_score") not in (None, False):
+            raise ValueError("Processing proposal report cannot claim an official score")
+        if request.get("files") != ["workload.py"]:
+            raise ValueError("Processing proposal must contain only its validated workload module")
+        files = self.proposal_inputs.read_proposal(request_id)
+        if hashlib.sha256(files.diff).hexdigest() != report.get("diff_sha256"):
+            raise ValueError("Saved proposal diff changed after validation")
+        if files.diff != canonical_proposal_diff({"workload.py": files.source}):
+            raise ValueError("Saved proposal diff is not the canonical source snapshot")
+        if (hashlib.sha256(files.diff).hexdigest() != report.get("diff_sha256")
+                or report.get("diff_sha256") != request.get("diff_sha256")):
+            raise ValueError("Saved proposal diff hash does not match the request record")
+        try:
+            validate_editable_workload_files({"workload.py": files.source})
+            compile(files.source, "workload.py", "exec")
+        except (ResearchOutputValidationError, SyntaxError, UnicodeDecodeError) as exc:
+            raise ValueError("Saved proposal source no longer passes the bounded static workload checks") from exc
+        source_digest = hashlib.sha256(files.source).hexdigest()
+        run_config = experiment_config.get("run_config", {})
+        if not isinstance(run_config, dict):
+            raise ValueError("Baseline run configuration is invalid")
+        config_bytes = json.dumps(run_config, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        result_schema = {
+            "kind": "etc-task-output", "task_subtype": "Processing",
+            "required_artifact_kinds": ["dataset", "summary", "report"],
+            "required_payload_fields": ["rows", "synthetic"],
+            "required_payload_types": {"rows": "integer", "synthetic": "boolean"},
+            "metrics_allowed": False,
+        }
+        return {
+            "recipe": "etc.processing_csv",
+            "source_path": f"research-proposals/{request_id}/workload.py",
+            "source_sha256": source_digest,
+            "source_files": [], "source_hashes": {}, "dependencies": [],
+            "workspace_id": self.workspace_id, "experiment_id": experiment_id,
+            "notebook_type": "ETC", "task_subtype": "Processing",
+            "config": run_config, "evaluation": {}, "baseline": current.get("baseline", {}),
+            "data_spec": data_spec, "data_path": current_data["path"], "data_path_sha256": digest,
+            "result_schema": result_schema, "preflight": True,
+            "timeout_seconds": 60, "max_output_bytes": 262_144,
+            "target_runtime": None,
+            "baseline_experiment_config_sha256": hashlib.sha256(
+                json.dumps(experiment_config, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+            ).hexdigest(),
+            "research_proposal": {
+                "request_id": request_id, "approved_by": actor_id,
+                "context_sha256": request["context_sha256"],
+                "diff_sha256": report["diff_sha256"], "source_sha256": source_digest,
+                "data_sha256": digest,
+            },
+        }
+
+    @staticmethod
+    def _processing_context_hash(request: dict[str, Any]) -> str:
+        pin = {"baseline_id": request.get("baseline_id"), "data": request.get("data_spec"),
+               "evaluation": None, "task_kind": "Processing", "mode": "processing_only",
+               "autonomy": request.get("autonomy"), "budget": request.get("budget") or {}}
+        return hashlib.sha256(json.dumps(pin, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
     def submit(self, actor_id: str, text: str, task_kind: str, agent_profile: str = "", *,
                runtime_kind: str = "", endpoint: str = "", credential_env: str = "",

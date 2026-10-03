@@ -23,7 +23,7 @@ from agent_platform.execution.bundle import RECIPES, load_verified, sha256
 from agent_platform.domain.enums import RunStatus
 from agent_platform.ports.errors import ApplicationError, ConflictError, NotFoundError, PermissionDeniedError
 from .auth import Actor, GitHubIdentity, actor, router as auth_router
-from .schemas import AskCreate, AccountRefreshCreate, CommentCreate, ExperimentCreate, MemberGrant, NotionConfigure, NotionInitialize, NotionSync, ResumeCreate, RunCreate, TrackingBindCreate, WorkspaceConfigUpdate, WorkspaceCreate
+from .schemas import AskCreate, AccountRefreshCreate, CommentCreate, ExperimentCreate, MemberGrant, NotionConfigure, NotionInitialize, NotionSync, ResearchProposalRunCreate, ResumeCreate, RunCreate, TrackingBindCreate, WorkspaceConfigUpdate, WorkspaceCreate
 
 logger = logging.getLogger(__name__)
 
@@ -272,6 +272,22 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     def get_request(workspace_id: str, request_id: str, request: Request, who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who)
         return jsonable_encoder(rt.workbench.get_request(workspace_id,request_id))
+
+    @app.post("/v1/workspaces/{workspace_id}/requests/{request_id}/run", status_code=202)
+    def approve_proposal_run(workspace_id: str, request_id: str, body: ResearchProposalRunCreate, request: Request,
+                             idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=160),
+                             who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who, write=True, owner=True)
+        if not idempotency_key or not re.fullmatch(r"[A-Za-z0-9._:-]{1,160}", idempotency_key):
+            raise HTTPException(status_code=422, detail="An explicit idempotency key is required for proposal approval")
+        proposal = rt.workbench.get_request(workspace_id, request_id)
+        experiment = rt.experiments.require(proposal.get("baseline_id", ""))
+        if experiment.workspace_id != workspace_id:
+            raise NotFoundError("Pinned baseline experiment not found in this workspace")
+        execution_spec = rt.research.build_processing_execution_spec(request_id, who.id, experiment)
+        run = rt.runs.launch(experiment.id, provider="local", actor_id=who.id,
+                             request_key=idempotency_key, execution_spec=execution_spec)
+        return jsonable_encoder(run)
 
     @app.get("/v1/workspaces/{workspace_id}/experiments/{experiment_id}")
     def get_experiment(workspace_id: str, experiment_id: str, request: Request, who: Actor = Depends(actor)):

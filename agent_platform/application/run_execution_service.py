@@ -17,9 +17,10 @@ from agent_platform.ports.workbench import BundleStore, LogCursor, RunEvidenceSt
 class RunExecutionService:
     def __init__(self, runs: RunRepository, jobs: JobQueue, events: EventPublisher,
                  unit_of_work: UnitOfWork, evidence: RunEvidenceStore, bundles: BundleStore,
-                 notebook_env: NotebookEnv) -> None:
+                 notebook_env: NotebookEnv, proposal_validator=None) -> None:
         self.runs,self.jobs,self.events,self.uow=runs,jobs,events,unit_of_work
         self.evidence,self.bundles,self.notebook_env=evidence,bundles,notebook_env
+        self.proposal_validator=proposal_validator
 
     def _monitor_policy(self,handle):
         policy=getattr(self.notebook_env,"monitor_policy",None)
@@ -95,6 +96,13 @@ class RunExecutionService:
             spec=job.payload.get("execution_spec")
             if not isinstance(spec,dict) or spec!=run.spec_snapshot.get("execution_spec"):
                 raise ValueError("Queued execution spec differs from immutable run snapshot")
+            if spec.get("research_proposal") is not None:
+                if self.proposal_validator is None:
+                    raise ValueError("Queued research proposal cannot be revalidated")
+                self.proposal_validator.validate_processing_execution_spec(
+                    spec, actor_id=run.requested_by, experiment_id=run.experiment_id,
+                    workspace_id=run.workspace_id, experiment_snapshot=run.spec_snapshot,
+                )
             bundle_spec={**spec,"provider":run.provider}
             prepared=self.bundles.create(run.id,bundle_spec)
             with self.uow.transaction():

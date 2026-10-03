@@ -49,6 +49,9 @@ def test_api_workspace_scope_identity_and_restart(platform):
         unsupported=client.post(supported_launch,json={"provider":"kaggle"})
         assert unsupported.status_code==422 and "exact account_ref" in unsupported.json()["detail"].lower()
         assert durable_counts()==before_unsupported
+        # Keep this event cursor assertion deterministic; run execution is covered below by
+        # the dedicated queue/runner integration checks, and this test only checks API paging.
+        platform.scheduler.stop()
         launch=supported_launch
         r = client.post(launch, json={"provider": "local"}, headers={"Idempotency-Key": "launch-1"})
         assert r.status_code == 202

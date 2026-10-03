@@ -72,6 +72,7 @@ def parser():
     cancel=run.add_parser("cancel"); cancel.add_argument("run_id")
     note=run.add_parser("note"); note.add_argument("run_id"); note.add_argument("text")
     comment=run.add_parser("comment"); comment.add_argument("run_id"); comment.add_argument("text")
+    approve=run.add_parser("accept-proposal");approve.add_argument("request_id");approve.add_argument("--idempotency-key",required=True)
     notion=sub.add_parser("notion").add_subparsers(dest="action",required=True)
     notion.add_parser("status")
     notion_configure=notion.add_parser("configure");notion_configure.add_argument("parent_page_id")
@@ -199,7 +200,13 @@ def main(argv=None):
                 time.sleep(args.interval)
         elif args.group == "run":
             if not workspace: raise RuntimeError("Select a workspace with 'workspace use <id>' or --workspace")
-            if args.action == "start":
+            if args.action == "accept-proposal":
+                if not args.idempotency_key or len(args.idempotency_key)>160:
+                    raise RuntimeError("Proposal approval requires an explicit idempotency key of at most 160 characters")
+                from urllib.parse import quote
+                result=client.call("POST",client.scope(workspace)+"/requests/"+quote(args.request_id,safe="")+"/run",
+                                   {"confirm":True},headers={"Idempotency-Key":args.idempotency_key})
+            elif args.action == "start":
                 if args.steps is not None and not 1<=args.steps<=10000:raise RuntimeError("Steps are outside supported bounds")
                 if args.seed is not None and not 0<=args.seed<=2147483647:raise RuntimeError("Seed is outside supported bounds")
                 payload={"provider":args.provider}

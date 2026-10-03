@@ -162,6 +162,10 @@ def execute_bundle(bundle:Path,expected_manifest_sha256:str,*,preflight=True,exe
         "source_ref":manifest["source"]["sha256"],"data_ref":manifest["inputs"],"data_sha256":manifest["data_sha256"],"config_ref":manifest["config_sha256"],"evaluation_ref":manifest["evaluation_sha256"],"evaluation":manifest["evaluation"],"result_schema":manifest["result_schema"],
         "terminal_outcome":"SUCCEEDED","duration_seconds":duration,"environment":ctx["environment"],"artifacts":[],"measurements":result_payload["measurements"],
         "error":None,"preflight":"PASSED" if pf_enabled else "OFF","payload":result_payload.get("payload",{})}
+    if manifest.get("research_proposal") is not None:
+        envelope["execution_evidence"]={"source_executed":True,"runtime_verified":False,
+            "measured_run_id":manifest["run_id"],"metrics_available":False,
+            "comparability":"UNVERIFIED","official_score":False}
     for item in result_payload["artifacts"]:
         rel=Path(item.get("path",""))
         if rel.is_absolute() or ".." in rel.parts: raise ValueError("Workload emitted an artifact path outside the bundle")
@@ -183,6 +187,15 @@ def execute_bundle(bundle:Path,expected_manifest_sha256:str,*,preflight=True,exe
     report=(f"# Local {task} result\n\n- Outcome: SUCCEEDED\n- Run: `{manifest['run_id']}`\n- Recipe: `{manifest['recipe']}`\n- Duration: {duration:.3f}s\n- Preflight: {envelope['preflight']}\n\n## Evaluation scope\n\n"+
             "\n".join(f"- {key}: {value}" for key,value in evaluation.items())+"\n\n## Measurements\n\n"+
             ("\n".join(f"- {k}: {v}" for k,v in envelope["measurements"].items()) if envelope["measurements"] else "No metric registered for this ETC task.")+"\n")
+    if envelope.get("execution_evidence"):
+        evidence=envelope["execution_evidence"]
+        report+=("\n## Proposal execution evidence\n\n"
+                 f"- Source executed: {evidence['source_executed']}\n"
+                 f"- Runtime and output contract verified: {evidence['runtime_verified']}\n"
+                 f"- Execution run: `{evidence['measured_run_id']}`\n"
+                 f"- Metrics available: {evidence['metrics_available']}\n"
+                 f"- Comparability: {evidence['comparability']}\n"
+                 f"- Official score: {evidence['official_score']}\n")
     (output/"report.md").write_text(report,encoding="utf-8")
     for rel,kind in (("notebook.ipynb","notebook"),("workload.py","source"),("config.json","config"),("manifest.json","manifest"),("report.md","report")):
         file=bundle/rel if rel!="report.md" else output/rel
@@ -193,13 +206,21 @@ def execute_bundle(bundle:Path,expected_manifest_sha256:str,*,preflight=True,exe
     required_artifacts=manifest["result_schema"].get("required_artifact_kinds",[])
     if not set(required_artifacts).issubset({item["kind"] for item in envelope["artifacts"]}):raise ValueError("Workload outputs do not satisfy the declared artifact result schema")
     _atomic_json(output/"result.json",envelope)
-    validate_result(output/"result.json",expected_manifest_sha256)
+    validate_result(output/"result.json",expected_manifest_sha256,allow_pending_proposal=True)
+    if envelope.get("execution_evidence"):
+        envelope["execution_evidence"]["runtime_verified"]=True
+        report=report.replace("- Runtime and output contract verified: False", "- Runtime and output contract verified: True")
+        (output/"report.md").write_text(report,encoding="utf-8")
+        report_artifact=next(item for item in envelope["artifacts"] if item.get("kind")=="report" and item.get("path")=="output/report.md")
+        report_artifact.update({"sha256":sha256((output/"report.md").read_bytes()),"size_bytes":(output/"report.md").stat().st_size})
+        _atomic_json(output/"result.json",envelope)
+        validate_result(output/"result.json",expected_manifest_sha256)
     print(f"bundle verified: {manifest['run_id']} / {manifest['recipe']}",flush=True)
     print(f"preflight {envelope['preflight']}; result {envelope['terminal_outcome']}",flush=True)
     if execution_id:_atomic_json(output/"completion.json",{"schema_version":1,"execution_id":execution_id,"manifest_sha256":expected_manifest_sha256,"run_id":manifest["run_id"],"outcome":"SUCCEEDED","result_sha256":sha256((output/"result.json").read_bytes()),"finished_epoch":time.time()})
     return envelope
 
-def validate_result(path:Path,expected_manifest_sha256:str):
+def validate_result(path:Path,expected_manifest_sha256:str,*,allow_pending_proposal=False):
     path=path.resolve(); output=path.parent.resolve(); bundle=output.parent
     # Collection can run on the coordinator after a remote Kaggle execution;
     # validate immutable bundle/output evidence without requiring the local
@@ -227,6 +248,16 @@ def validate_result(path:Path,expected_manifest_sha256:str):
     if result.get("notebook_type")!=manifest["notebook_type"] or result.get("task_kind")!=manifest["task_subtype"] or result.get("source_ref")!=manifest["source"]["sha256"] or result.get("config_ref")!=manifest["config_sha256"] or result.get("evaluation_ref")!=manifest["evaluation_sha256"] or result.get("data_ref")!=manifest["inputs"] or result.get("data_sha256")!=manifest["data_sha256"]:
         raise ValueError("Result source/config/input/evaluation contract does not match the pinned bundle")
     if result.get("evaluation")!=manifest["evaluation"] or result.get("result_schema")!=manifest["result_schema"]:raise ValueError("Result evaluation schema/scope does not match its pinned contract")
+    if manifest.get("research_proposal") is not None:
+        evidence=result.get("execution_evidence")
+        if (not isinstance(evidence,dict) or evidence.get("source_executed") is not True
+                or evidence.get("measured_run_id")!=manifest["run_id"]
+                or evidence.get("metrics_available") is not False
+                or evidence.get("comparability")!="UNVERIFIED"
+                or evidence.get("official_score") is not False
+                or evidence.get("runtime_verified") not in {True,False}
+                or (not allow_pending_proposal and evidence.get("runtime_verified") is not True)):
+            raise ValueError("Research proposal execution evidence is missing or inconsistent")
     if not isinstance(result.get("duration_seconds"),(int,float)) or not math.isfinite(result["duration_seconds"]) or result["duration_seconds"]<0: raise ValueError("Result duration is invalid")
     if not isinstance(result.get("measurements"),dict): raise ValueError("Result measurements are malformed")
     if manifest["notebook_type"]=="TRAINING":

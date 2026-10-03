@@ -855,6 +855,8 @@ def test_exact_remote_terminal_status_survives_log_transport_failure(platform,tm
 
 @pytest.mark.parametrize("expiry_stage",["preparation","environment_install","bundle_recording","before_launch"])
 def test_expired_submit_claim_never_crosses_local_launch_boundary(platform,expiry_stage):
+    from datetime import datetime, timedelta, timezone
+
     platform.scheduler.stop()
     ws=platform.workspaces.create(name=f"Lease {expiry_stage}",slug=f"lease-{expiry_stage}",actor_id=platform.settings.local_user)
     runtime=platform.workspace(ws.id)
@@ -864,7 +866,8 @@ def test_expired_submit_claim_never_crosses_local_launch_boundary(platform,expir
     spec=_spec(run_id,workspace_id=ws.id,experiment_id=exp.id)
     run=Run(workspace_id=ws.id,experiment_id=exp.id,provider="local",requested_by=platform.settings.local_user,spec_snapshot={"execution_spec":spec})
     run.transition(RunStatus.QUEUED);runtime.run_repository.save(run)
-    runtime.jobs.lease_seconds=.04 if expiry_stage in {"preparation","environment_install"} else .5
+    runtime.jobs.lease_seconds=(.04 if expiry_stage in {"preparation","environment_install"}
+                               else 30 if expiry_stage=="before_launch" else .5)
     runtime.jobs.enqueue("run.submit",{"run_id":run.id,"execution_spec":spec})
     claimed=runtime.jobs.dequeue(kind="run.submit",require_execution=True);assert claimed
     original_create=runtime.execution.bundles.create
@@ -884,20 +887,37 @@ def test_expired_submit_claim_never_crosses_local_launch_boundary(platform,expir
         runtime.workbench.add_artifact=slow_add
     else:
         original_publish=runtime.events.publish
+        starting_events=[]
         def slow_starting_event(event):
             value=original_publish(event)
-            if event.event_type=="run.starting":time.sleep(.65)
+            if event.event_type=="run.starting":
+                starting_events.append(event.event_type)
+                expired=(datetime.now(timezone.utc)-timedelta(seconds=1)).isoformat(timespec="microseconds")
+                with runtime.session.connection() as connection:
+                    updated=connection.execute(
+                        "UPDATE jobs SET leased_until=? WHERE id=? AND state='running' AND lease_token=? AND leased_until>?",
+                        (expired,claimed.id,claimed.lease_token,datetime.now(timezone.utc).isoformat(timespec="microseconds")),
+                    )
+                    assert updated.rowcount==1
             return value
         runtime.events.publish=slow_starting_event
     submitted=[]
-    runtime.execution.notebook_env.submit=lambda handle: submitted.append(handle)
+    def guarded_submit(handle,*,before_submit=None):
+        assert before_submit is not None
+        before_submit()
+        submitted.append(handle)
+    runtime.execution.notebook_env.submit=guarded_submit
     runtime.execution.execute_submission(claimed)
     assert not submitted
     current=runtime.runs.require(run.id)
     if expiry_stage in {"preparation","environment_install","bundle_recording"}:
         assert current.status==RunStatus.QUEUED
     else:
+        assert starting_events==["run.starting"]
         assert current.status==RunStatus.STARTING
+        with runtime.session.connection() as connection:
+            claim=connection.execute("SELECT attempts,lease_token FROM jobs WHERE id=?",(claimed.id,)).fetchone()
+        assert claim["attempts"]==claimed.attempts and claim["lease_token"]==claimed.lease_token
     assert runtime.jobs.expired_submission_run_ids()==[run.id]
 
 @pytest.mark.parametrize("during_prepare",["cancel","quarantine"])
