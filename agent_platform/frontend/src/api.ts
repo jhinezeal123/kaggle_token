@@ -79,6 +79,54 @@ export type NotionRunStatus = {
   last_sync_at:string|null;error_category:string|null;required_action:string|null;
 };
 
+/**
+ * Cached imported team notes for one run: exactly the fields the API allowlists. No digest,
+ * raw provider body, page URL or credential is addressable through this type.
+ *
+ * `observed_at` is the time of the **latest attempt** (complete or partial), never the time the
+ * accepted text was imported; `notes_author` is always "unknown" and `page_editor_id` is the
+ * page editor, not the notes author.
+ */
+export type NotionNotesStatus = {
+  run_id:string|null; state:"OFF"|"PENDING"|"RUNNING"|"IMPORTED"|"STALE"|"WAITING_USER"|"ERROR";
+  enabled:boolean; binding_version:number|null; remote_page_id:string|null;
+  current_revision:number|null; current_source:"text"|"empty"|"diagnostic"|null;
+  current_complete:boolean|null; current_truncated:boolean;
+  current_text:string|null; current_chars:number|null;
+  partial_revision:number|null; partial_reason:string|null; partial_text:string|null;
+  observed_at:string|null; page_last_edited_time:string|null; page_editor_id:string|null;
+  notes_author:string|null; platform_changed_since_observation:boolean|null;
+  conflict:Record<string,unknown>|null; error_category:string|null; required_action:string|null;
+  updated_at:string|null; job_id?:string|null;
+};
+export type NotionNotesRevision = {
+  revision:number; source:"text"|"empty"|"diagnostic"; complete:boolean; truncated:boolean;
+  text:string; text_chars:number; mentions:number; partial_reason:string|null;
+  observed_at:string; page_last_edited_time:string|null; page_editor_id:string|null;
+};
+export type NotionNotesHistory = {
+  run_id:string|null; after_revision:number; limit:number; revisions:NotionNotesRevision[];
+};
+
+/** Scope signal plus the shared request bound; an absent signal keeps the client's own timeout. */
+function notesInit(signal?:AbortSignal):RequestInit|undefined {
+  return signal?{signal:AbortSignal.any([signal,AbortSignal.timeout(30_000)])}:undefined;
+}
+export function notionNotesStatus(workspaceId:string, runId:string, signal?:AbortSignal) {
+  return request<NotionNotesStatus>(
+    `${workspacePath(workspaceId)}/runs/${encodeURIComponent(runId)}/notion/notes`, notesInit(signal));
+}
+export function notionNotesHistory(workspaceId:string, runId:string, afterRevision=0, limit=20, signal?:AbortSignal) {
+  return request<NotionNotesHistory>(
+    `${workspacePath(workspaceId)}/runs/${encodeURIComponent(runId)}/notion/notes/history`
+    +`?after_revision=${afterRevision}&limit=${limit}`, notesInit(signal));
+}
+export function refreshNotionNotes(workspaceId:string, runId:string, signal?:AbortSignal) {
+  return request<NotionNotesStatus>(
+    `${workspacePath(workspaceId)}/runs/${encodeURIComponent(runId)}/notion/notes/refresh`,
+    {method:"POST", ...notesInit(signal)});
+}
+
 export type KaggleAccount = {
   account_ref:string; provider:"kaggle"; alias:string; username:string|null; credential_present:boolean;
   identity_verified:boolean; state:string; observed_at?:string|null; required_action?:string;

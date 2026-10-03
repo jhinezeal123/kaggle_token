@@ -44,3 +44,32 @@
 .proposal-action .button{padding:5px 8px;font-size:10px}
 .proposal-action small{margin-top:0!important}
 .proposal-ok{color:var(--mint)!important}
+
+/* Imported Notion team notes: one collapsed section in the run inspector, existing tokens only. */
+.notion-notes{margin-top:15px;padding-top:12px;border-top:1px solid var(--line);min-width:0}
+.notion-notes summary{list-style:none;display:flex;gap:6px;align-items:baseline;flex-wrap:wrap;cursor:pointer;font-size:12px;font-weight:650}
+.notion-notes summary small{color:var(--soft);font-weight:400;min-width:0;overflow-wrap:anywhere}
+.notion-notes summary::-webkit-details-marker{display:none}
+.notion-notes summary::before{content:"\25B8";color:var(--soft);margin-right:5px;font-size:10px}
+.notion-notes[open]>summary::before{content:"\25BE"}
+.notion-notes-body{display:grid;gap:6px;margin-top:8px;min-width:0;overflow-wrap:anywhere}
+.notion-notes-heading{margin:8px 0 3px;font-size:11px;font-weight:650}
+.notion-notes-body code{font:10px var(--mono);color:var(--muted)}
+/* Imported human text is ordinary escaped text: it wraps on its own, never widens the layout. */
+.notion-notes-text{margin:4px 0;max-height:260px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--panel2);border:1px solid var(--line);border-left:2px solid var(--mint);border-radius:5px;padding:9px;font:11px/1.6 var(--mono);color:var(--text)}
+.notion-notes-partial{border-left-color:var(--amber)}
+.notion-notes-diagnostic{display:grid;gap:3px;padding-top:6px;border-top:1px solid var(--line);min-width:0}
+.notion-notes-history{margin-top:9px;padding-top:8px;border-top:1px solid var(--line);min-width:0}
+.notion-notes-history summary{list-style:none;display:flex;gap:6px;align-items:baseline;flex-wrap:wrap;cursor:pointer;font-size:12px;font-weight:650}
+.notion-notes-history summary small{color:var(--soft);font-weight:400}
+.notion-notes-history summary::-webkit-details-marker{display:none}
+.notion-notes-history summary::before{content:"\25B8";color:var(--soft);margin-right:5px;font-size:10px}
+.notion-notes-history[open]>summary::before{content:"\25BE"}
+.notion-notes-revisions{list-style:none;margin:6px 0 0;padding:0;display:grid;gap:8px;min-width:0}
+.notion-notes-revisions>li{min-width:0;padding:7px;border:1px solid var(--line);border-radius:5px;background:var(--panel2)}
+.notion-notes-revision-head{display:flex;gap:6px;align-items:baseline;flex-wrap:wrap;font-size:10px}
+.notion-notes-revision-head strong{font:11px var(--mono);color:var(--text)}
+.notion-notes .notion-status-grid{grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}
+.notion-notes .alert{flex-wrap:wrap;align-items:flex-start}
+.notion-notes .alert>strong{flex:1 1 100%}
+.notion-notes .alert>span{flex:1 1 100%;overflow-wrap:anywhere}
