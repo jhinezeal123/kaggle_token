@@ -5,6 +5,13 @@ comments, author mapping, automatic polling and any Notion write are **not**
 implemented and **not claimed**. No live Notion read or write was performed while
 building or verifying this slice.
 
+Review-fix note (same write set, no new surface): the durable dedup rule, the
+fail-closed captured-actor check, the per-job ownership fence, the explicit
+partial-shape and unknown-item-type handling, the cheap comment watermark and the
+provider-UUID handle validation described below were added in response to an
+independent review of this slice; each has its own regression test, and each was
+first shown to fail against the previously committed code.
+
 ## What this is
 
 One mapped run page has a team-owned rich-text property (`Notes`). This slice
@@ -55,13 +62,34 @@ creates no job row.
 * **Lossless observed history.** Every distinct observation is appended as a
   revision with its own source (`text`/`empty`/`diagnostic`), completeness,
   truncation flag, mention count, observation time and page editor/time. A repeat
-  read, a restart and a page-editor/time-only change deduplicate; a revert is a
-  new revision, not a rewrite.
+  read — a second click, a re-queued retry, a restart — appends nothing when the
+  observed value is identical to the **latest observed** revision, whether that
+  latest entry is the accepted text or a partial diagnostic; a page-editor or
+  page-time-only change deduplicates too. A revert to an earlier value, or a value
+  observed again after a diagnostic, is a real transition and is appended: no
+  global uniqueness rule can silently drop it.
 * **Complete empty vs absent vs partial.** A complete empty value clears the
   current text with a recorded `empty` revision. A missing property, a wrong
   property type or a partial/oversized read is a labelled refusal or a diagnostic
   revision and never replaces the last complete revision, so a provider-side
-  truncation can never look like a human deletion.
+  truncation can never look like a human deletion. An explicit partial declaration
+  is honoured wherever the response can carry one — a page-level or property-level
+  `request_status` of `incomplete`, a `has_more` flag on the value, the documented
+  25-mention limit — and a rich-text item whose type this reader cannot account for
+  is treated as unreadable rather than being flattened into an empty value.
+* **One owner per imported run.** An attempt may only begin and advance the state
+  of the exact durable kind whose stored payload names its own binding revision and
+  run, and only while the state row is unassigned or assigned to that same job. A
+  valid claim of another job — an older attempt that returns after a newer refresh
+  click, a different kind, a different run — neither reads the provider nor touches
+  the row, so a superseded import can never overwrite the newer intent.
+* **A cached read never touches comment bodies.** The local conflict baseline is
+  the run's own bounded note text plus a cheap watermark of the append-only comment
+  history (count, insertion order, latest timestamp) served from the existing
+  `comments(run_id, created_at)` index. Comment bodies are never read or parsed by
+  a status read, so polling the cached state stays cheap however long the
+  discussion grows. Comments are append-only — there is no edit or delete route —
+  and every supported append changes the marker.
 * **`page_editor_id` is the page editor, not the notes author.** No author is
   recorded or inferred, and no provider user is mapped to a team identity
   (`notes_author` is always `unknown`).
@@ -77,9 +105,16 @@ creates no job row.
   on both sides is reported once with both baselines and is never re-derived
   after the baseline moves; two-sided edits with no shared text are reported as
   divergence, not as a merge.
-* **Permission re-check.** The requesting owner is captured server-side and
-  re-checked in the lane before any provider I/O, so a role revoked while the
-  import waited in the queue is refused without spending the shared credential.
+* **Permission re-check.** The requesting owner is captured server-side (the API
+  always records the authenticated actor on the queued job) and re-checked in the
+  lane before any provider I/O. A role revoked while the import waited in the
+  queue, and a job that reaches the lane with no usable captured actor at all, are
+  both refused with an explicit category and zero provider calls, so neither can
+  spend the shared credential.
+* **Validated handles only.** A page handle is only ever used after it validates as
+  a provider UUID, both before any provider path is built and when the cached
+  handle is projected; an acknowledged run mirror whose page handle is not a
+  well-formed UUID refuses the refresh instead of reading or displaying it.
 * **Cache is free.** A status or history read performs no provider call, queues no
   job and writes no row; a cross-workspace run id and a workspace an actor cannot
   see are both indistinguishable from a missing one (404).
@@ -93,15 +128,42 @@ creates no job row.
   automatic polling exists. M5 overall remains open.
 * The Notion provider version pinned by the transport is `2026-03-11`; a page
   response that cannot return the `Notes` value in full (at the documented
-  25-mention limit, or an `incomplete` request status) is treated as *not
-  complete* rather than being silently truncated.
+  25-mention limit, an `incomplete` request status, or a `has_more` value) is
+  treated as *not complete* rather than being silently truncated.
+* The comment watermark covers the released append-only comment surface. If an
+  edit or delete route for comments is ever added, that marker must be revisited in
+  the same change.
 
 ## Reproducing the checks
 
 ```powershell
 python -m pytest agent_platform/tests/test_notion_notes.py -q -rf
-python -m pytest agent_platform/tests/test_workspace_backup_compat.py agent_platform/tests/test_notion_logs.py -q -rf
+python -m pytest agent_platform/tests/test_notion_mirror.py agent_platform/tests/test_notion_logs.py agent_platform/tests/test_notion_log_queue.py agent_platform/tests/test_notion_log_wiring.py agent_platform/tests/test_workspace_backup_compat.py agent_platform/tests/test_backup.py agent_platform/tests/test_sqlite.py agent_platform/tests/test_api.py agent_platform/tests/test_tailscale_access.py agent_platform/tests/test_launch_access.py -q -rf
+python -m pytest agent_platform/tests -q -rf
 ```
+
+Measured on this branch, on this host (Python 3.12, pytest 8.4.2), with no
+provider, token or live Notion call:
+
+* `test_notion_notes.py`: **63 passed** (37.9 s wall).
+* the ten related suites above: **270 passed, 1 skipped** (the skipped case is the
+  pre-existing Windows symlink-escape test), real OS exit code 0, 206.9 s.
+* the full suite `python -m pytest agent_platform/tests -q -rf`: **640 passed,
+  4 skipped**, real OS exit code 0, pytest 608.4 s, wall 611.6 s, PID 10536,
+  started `2026-10-04T03:39:21.2542938+07:00`, 900 s deadline honoured, and the
+  six changed-file SHA-256 pins identical before and after the run. The 4 skips
+  are the pre-existing environment limits (POSIX-only process-group containment,
+  a missing exact-pinned W&B SDK, and Windows symlink creation being unavailable
+  in two tests); they remain **unpassed**.
+* the review fixes below were first falsified against the previously committed
+  code: the same 20 new tests produce **18 failures and 2 passes** there (the two
+  that pass guard behaviour that already existed and had to be preserved), and all
+  20 pass here.
+
+The durable run receipts — including the pre-fix falsification log, the PID,
+process creation time, the 900 s deadline, UTF-8 stdout/stderr and the per-file
+SHA-256 pins before and after each run — live under `.receipts/logs/` in the
+development worktree.
 
 The v11 workspace step is additive: version 9 and 10 workspaces still open and
 migrate forward (`SUPPORTED_WORKSPACE_VERSIONS = (9, 10, 11)`), a v11 archive

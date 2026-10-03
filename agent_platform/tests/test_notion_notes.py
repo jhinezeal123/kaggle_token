@@ -686,6 +686,10 @@ def _page_body(**overrides):
             body["parent"] = value
         elif key == "notes_rich_text":
             body["properties"]["Notes"] = {"type": "rich_text", "rich_text": value}
+        elif key == "notes_has_more":
+            body["properties"]["Notes"]["has_more"] = value
+        elif key == "notes_request_status":
+            body["properties"]["Notes"]["request_status"] = value
         elif key == "notes_title":
             body["properties"]["Notes"] = {"type": "title", "title": value}
         elif key == "run_rich_text":
@@ -878,7 +882,7 @@ class ApiFixture:
     def import_once(self, text="imported team note"):
         """Drive one real import through the durable queue, without the lane."""
         self.transport.batch = [_read_remote(text=text)]
-        self.runtime.notion_notes.refresh(run_id=self.run_id)
+        self.runtime.notion_notes.refresh(run_id=self.run_id, actor_id=COORD_ID)
         job = self.runtime.jobs.dequeue(kind=notes_app.KIND)
         assert job is not None
         outcome = self.runtime.notion_notes.process_job(job)
@@ -1044,7 +1048,7 @@ def test_the_lane_serves_a_notes_job_and_a_failing_import_never_blocks_the_runne
     api.map_run(api.run_id)
     transport = api.transport
     transport.batch = [_read_remote(text="lane-imported note")]
-    api.runtime.notion_notes.refresh(run_id=api.run_id)
+    api.runtime.notion_notes.refresh(run_id=api.run_id, actor_id=COORD_ID)
     api.platform._dispatch_jobs()
     worker = api.platform._notion_worker
     if worker is not None:
@@ -1059,7 +1063,7 @@ def test_the_lane_serves_a_notes_job_and_a_failing_import_never_blocks_the_runne
     # A failing import (retryable outage) must not stop another job or the runner.
     execution = _execution_rows(api)
     transport.behavior = "overload"
-    api.runtime.notion_notes.refresh(run_id=api.run_id)
+    api.runtime.notion_notes.refresh(run_id=api.run_id, actor_id=COORD_ID)
     submitted = _launch_run(api.platform, api.workspace_id)
     api.platform._dispatch_jobs()
     worker = api.platform._notion_worker
@@ -1161,6 +1165,292 @@ def test_the_read_only_notes_layers_import_no_http_sql_or_vendor_client():
     assert "import httpx" in adapter, "the HTTP boundary stays in infrastructure"
 
 
+# --- Review corrections: observed dedup, actor, fences, shapes, cost, handles --
+
+
+def _partial_read(**overrides):
+    """One provider read the response itself declares as not complete."""
+    fields = dict(text="", mentions=MENTION_LIMIT, provider_complete=False,
+                  provider_incomplete_reason="NOTION_NOTES_MENTION_LIMIT")
+    fields.update(overrides)
+    return _read_remote(**fields)
+
+
+def test_a_repeated_partial_observation_appends_exactly_one_diagnostic(tmp_path):
+    """The same partial value observed again, before or after a restart, is one entry."""
+    fixture = _fixture(tmp_path)
+    fixture.transport.batch = [_partial_read()]
+    _refresh_once(fixture)
+    fixture.transport.batch = [_partial_read()]
+    _refresh_once(fixture)
+    fixture = _reopen(fixture)
+    fixture.transport.batch = [_partial_read()]
+    _refresh_once(fixture)
+
+    revisions = _revisions(fixture)
+    assert [item["source"] for item in revisions] == ["diagnostic"], \
+        "a repeat of the identical partial value is not a new observation"
+    assert revisions[0]["complete"] is False
+    assert revisions[0]["partial_reason"] == "NOTION_NOTES_MENTION_LIMIT"
+    state = fixture.service.status(fixture.run)
+    assert state["state"] == "WAITING_USER" and state["current_revision"] is None
+    assert state["current_text"] is None and state["partial_revision"] == 1
+    assert state["partial_text"] == ""
+
+
+def test_a_partial_after_an_accepted_value_appends_once_and_never_replaces_it(tmp_path):
+    fixture = _fixture(tmp_path, notes="accepted text")
+    _refresh_once(fixture)
+    fixture.transport.batch = [_partial_read(), _partial_read()]
+    _refresh_once(fixture)
+    _refresh_once(fixture)
+    fixture = _reopen(fixture)
+    fixture.transport.batch = [_partial_read()]
+    _refresh_once(fixture)
+
+    revisions = _revisions(fixture)
+    assert [item["source"] for item in revisions] == ["text", "diagnostic"], \
+        "the accepted revision and one labelled diagnostic, and nothing more"
+    state = fixture.service.status(fixture.run)
+    assert state["current_revision"] == 1 and state["current_text"] == "accepted text"
+    assert state["current_complete"] is True and state["state"] == "STALE"
+    assert state["partial_revision"] == 2
+    assert _row(fixture)["current_revision"] == 1, "the last good value stays accepted"
+
+
+def test_a_complete_revert_and_a_partial_transition_are_both_recorded(tmp_path):
+    """A revert is a genuine observation, and no global digest rule may block it."""
+    fixture = _fixture(tmp_path, notes="value A")
+    _refresh_once(fixture)
+    fixture.transport.batch = [_partial_read(text="value A",
+                                             provider_incomplete_reason="NOTION_NOTES_INCOMPLETE")]
+    _refresh_once(fixture)
+    fixture.transport.batch = [_read_remote(text="value A")]
+    _refresh_once(fixture)
+    fixture.transport.batch = [_read_remote(text="value A")]
+    _refresh_once(fixture)
+
+    revisions = _revisions(fixture)
+    assert [item["source"] for item in revisions] == ["text", "diagnostic", "text"]
+    assert revisions[1]["partial_reason"] == "NOTION_NOTES_INCOMPLETE"
+    assert revisions[1]["text"] == "value A", "the partial read keeps its labelled excerpt"
+    with closing(connect(fixture.path)) as db:
+        stored = db.execute(
+            "SELECT revision,source,digest FROM notion_run_note_revisions WHERE binding_version=1 "
+            "AND local_run_id=? ORDER BY revision", (fixture.run,)).fetchall()
+    assert stored[0]["digest"] == stored[2]["digest"], "the revert is stored, not deduplicated away"
+    assert len({row["digest"] for row in stored}) == 2
+    assert [row["revision"] for row in stored] == [1, 2, 3], "one entry per real transition"
+    state = fixture.service.status(fixture.run)
+    assert state["current_revision"] == 3 and state["current_text"] == "value A"
+    assert state["state"] == "IMPORTED" and state["partial_revision"] == 2
+
+
+def test_an_explicit_partial_declaration_is_never_accepted_as_complete(tmp_path):
+    """`has_more` and a property-level `incomplete` are honoured in the real reader."""
+    fixture = _fixture(tmp_path, notes="last good value")
+    _refresh_once(fixture)
+    fixture.transport.batch = [_read_remote(text="truncated tail", provider_complete=False,
+                                            provider_incomplete_reason="NOTION_NOTES_INCOMPLETE")]
+    _refresh_once(fixture)
+    state = fixture.service.status(fixture.run)
+    assert state["current_text"] == "last good value", "a partial read never clears the accepted value"
+    assert state["partial_reason"] == "NOTION_NOTES_INCOMPLETE"
+    assert [item["source"] for item in _revisions(fixture)] == ["text", "diagnostic"]
+
+
+def test_the_transport_honours_declared_partial_shapes_and_unknown_item_types():
+    def read(overrides):
+        transport = StubNotesTransport(_page_body(**overrides))
+        with transport.job_scope(5.0):
+            return transport.get_run_notes(PAGE, expected=_expected())
+
+    has_more = read({"notes_has_more": True})
+    assert has_more.provider_complete is False
+    assert has_more.provider_incomplete_reason == "NOTION_NOTES_INCOMPLETE"
+    assert has_more.text == "human note", "the labelled excerpt stays available"
+    property_status = read({"notes_request_status": {"type": "incomplete"}})
+    assert property_status.provider_complete is False
+    assert property_status.provider_incomplete_reason == "NOTION_NOTES_INCOMPLETE"
+    unknown_type = read({"notes_rich_text": [{"type": "some_future_shape", "plain_text": "looks readable"}]})
+    assert unknown_type.provider_complete is False, \
+        "an unaccounted item type is not complete merely because plain_text exists"
+    assert unknown_type.provider_incomplete_reason == "NOTION_NOTES_MALFORMED"
+    assert unknown_type.text == ""
+    equation = read({"notes_rich_text": [{"type": "equation", "plain_text": "E=mc^2"}]})
+    assert equation.provider_complete is True and equation.text == "E=mc^2"
+
+
+@pytest.mark.parametrize("actor", [None, "", 123, True, ["owner"], {"id": "owner"}])
+def test_an_import_without_a_usable_captured_actor_is_refused_before_any_call(api, actor):
+    """With a production probe configured, an uncaptured job never reaches the provider."""
+    api.bind()
+    api.map_run(api.run_id)
+    payload = {"binding_version": 1, "run_id": api.run_id}
+    if actor is not None:
+        payload["actor_id"] = actor
+    job = api.runtime.jobs.enqueue(notes_app.KIND, payload)
+    claimed = api.runtime.jobs.dequeue(kind=notes_app.KIND)
+    assert claimed is not None and claimed.id == job.id
+    outcome = api.runtime.notion_notes.process_job(claimed)
+    assert not outcome.retry and not outcome.category
+
+    assert api.transport.calls == [] and api.transport.read_calls == []
+    state = api.runtime.notion_notes.status(api.run_id)
+    assert (state["state"], state["error_category"], state["required_action"]) == (
+        "WAITING_USER", "NOTION_NOTES_ACTOR_MISSING", notes_app.ACTION_ACTOR_MISSING)
+    assert api.runtime.notion_notes.history(api.run_id)["revisions"] == []
+    assert state["current_text"] is None
+
+
+def test_a_claim_of_another_kind_or_run_cannot_begin_or_mutate_the_notes_row(api):
+    api.bind()
+    api.map_run(api.run_id)
+    api.import_once("owner imported value")
+    before = api.runtime.notion_notes.status(api.run_id)
+    revisions = api.runtime.notion_notes.history(api.run_id)["revisions"]
+    calls = len(api.transport.calls)
+
+    foreign_kind = api.runtime.jobs.enqueue("notion.logs.sync",
+                                            {"binding_version": 1, "run_id": api.run_id})
+    claimed = api.runtime.jobs.dequeue(kind="notion.logs.sync")
+    assert claimed is not None and claimed.id == foreign_kind.id
+    assert not api.runtime.notion_notes.process_job(claimed).category
+
+    other_run = api.runtime.jobs.enqueue(notes_app.KIND, {
+        "binding_version": 1, "run_id": "run_" + "9" * 32, "actor_id": COORD_ID})
+    claimed = api.runtime.jobs.dequeue(kind=notes_app.KIND)
+    assert claimed is not None and claimed.id == other_run.id
+    assert not api.runtime.notion_notes.process_job(claimed).category
+
+    assert len(api.transport.calls) == calls, "a foreign claim never reaches the provider"
+    assert api.runtime.notion_notes.status(api.run_id) == before
+    assert api.runtime.notion_notes.history(api.run_id)["revisions"] == revisions
+    assert api.runtime.notion_notes.status(api.run_id)["current_text"] == "owner imported value"
+
+
+def test_a_superseded_import_cannot_take_over_the_row(api):
+    """An older attempt that returns after a newer click must not read or write."""
+    api.bind()
+    api.map_run(api.run_id)
+    run_id, store = api.run_id, api.runtime.notion_notes.store
+    api.runtime.notion_notes.refresh(run_id=run_id, actor_id=COORD_ID)
+    first = api.runtime.jobs.dequeue(kind=notes_app.KIND)
+    assert first is not None
+    assert store.defer(first.id, 1, first.lease_token, run_id, category="NOTION_TIMEOUT") is True
+    api.runtime.jobs.fail(first, "NOTION_TIMEOUT", retry=True, retry_after_seconds=1)
+    # A newer click while the old attempt still exists in the queue.
+    api.runtime.notion_notes.refresh(run_id=run_id, actor_id=COORD_ID)
+    second_id = _row_of(api, "job_id")
+    assert second_id != first.id
+
+    with closing(connect(api.platform.catalog.workspace_path(api.workspace_id))) as db:
+        db.execute("UPDATE jobs SET available_at=? WHERE id=?", ("2020-01-01T00:00:00.000000+00:00", first.id))
+    stale = api.runtime.jobs.dequeue(kind=notes_app.KIND)
+    assert stale is not None and stale.id == first.id
+    calls = len(api.transport.calls)
+    assert not api.runtime.notion_notes.process_job(stale).category
+    assert len(api.transport.calls) == calls, "the superseded attempt never read the provider"
+    assert _row_of(api, "job_id") == second_id, "the newer intent still owns the row"
+    assert api.runtime.notion_notes.history(run_id)["revisions"] == []
+
+    api.runtime.jobs.ack(stale)
+    current = api.runtime.jobs.dequeue(kind=notes_app.KIND)
+    assert current is not None and current.id == second_id
+    api.transport.batch = [_read_remote(text="winner")]
+    assert not api.runtime.notion_notes.process_job(current).category
+    api.runtime.jobs.ack(current)
+    assert api.runtime.notion_notes.status(run_id)["current_text"] == "winner"
+
+
+def _row_of(api, column):
+    with closing(connect(api.platform.catalog.workspace_path(api.workspace_id))) as db:
+        row = db.execute(f"SELECT {column} AS value FROM notion_run_notes WHERE local_run_id=?",
+                         (api.run_id,)).fetchone()
+    return row["value"] if row is not None else None
+
+
+def test_a_cached_read_never_touches_comment_bodies(tmp_path):
+    """The cost of a polled status read is independent of the discussion size."""
+    fixture = _fixture(tmp_path, notes="accepted text")
+    _refresh_once(fixture)
+    with closing(connect(fixture.path)) as db:
+        for index in range(200):
+            comment_id = f"cmt_bulk{index:04d}"
+            db.execute("INSERT INTO comments(id,workspace_id,run_id,created_at,payload) VALUES(?,?,?,?,?)",
+                       (comment_id, fixture.ws, fixture.run, NOW,
+                        json.dumps({"id": comment_id, "body": "x" * 2000})))
+
+    reads = []
+    # A fresh session over the same file is a fresh process: none of its statements
+    # are prepared yet, so the authorizer sees exactly what this cached read
+    # prepares. `transaction()` pins one connection for the whole read.
+    session = SQLiteSession(fixture.path, fixture.ws)
+    service = NotionNotesService(fixture.ws, SQLiteNotionNotesStore(session, JobQueue(session)),
+                                 fixture.transport)
+    with session.transaction(), session.connection() as db:
+        db.set_authorizer(
+            lambda action, table, column, database, source: reads.append((table, column)) or 0)
+        try:
+            status = service.status(fixture.run)
+        finally:
+            db.set_authorizer(None)
+    assert status["current_text"] == "accepted text"
+    assert [table for table, _ in reads if table == "comments"], \
+        "the watermark still comes from the indexed comment columns"
+    assert ("comments", "payload") not in reads, "no comment body is read or marshalled"
+    assert ("runs", "payload") in reads, "the run's own bounded note field is still read"
+
+
+def test_the_comment_watermark_tracks_supported_appends_and_is_stable(tmp_path):
+    fixture = _fixture(tmp_path, notes="accepted text")
+    _refresh_once(fixture)
+    before = fixture.store.platform_revision(fixture.run)
+    assert fixture.store.platform_revision(fixture.run) == before, "repeat reads are stable"
+    fixture = _reopen(fixture)
+    assert fixture.store.platform_revision(fixture.run) == before, "a restart keeps the marker"
+
+    _platform_comment(fixture, "a second voice", run=fixture.run)
+    appended = fixture.store.platform_revision(fixture.run)
+    assert appended != before, "an append is detected, even at the same timestamp"
+    _platform_note(fixture, "accepted text plus a local edit")
+    assert fixture.store.platform_revision(fixture.run) != appended, \
+        "the platform's own note text stays part of the marker"
+
+
+@pytest.mark.parametrize("handle", ["not-a-uuid", "../../pages/x", "4ed281b5-5ea0-8196-b28e", "", " "])
+def test_an_unvalidated_page_handle_never_becomes_a_path_or_a_projection(tmp_path, handle):
+    fixture = _fixture(tmp_path)
+    with closing(connect(fixture.path)) as db:
+        db.execute("UPDATE notion_run_mirrors SET remote_page_id=?", (handle,))
+    assert fixture.store.run_identity(fixture.run, 1) is None
+    with pytest.raises(ConflictError):
+        fixture.service.refresh(fixture.run)
+    assert fixture.transport.calls == []
+    assert _jobs(fixture) == []
+    assert fixture.service.status(fixture.run)["remote_page_id"] is None
+
+    # A row written earlier with an unusable handle is never projected either.
+    with fixture.session.transaction(), fixture.session.connection() as db:
+        db.execute(
+            """INSERT INTO notion_run_notes(binding_version,local_run_id,remote_page_id,state,
+               current_revision,current_digest,current_complete,current_truncated,partial_revision,
+               baseline_revision,baseline_platform_revision,conflict,conflict_refs,observed_at,
+               page_last_edited_time,page_editor_id,job_id,error_category,required_action,updated_at)
+               VALUES(1,?,?,'IMPORTED',1,'digest',1,0,NULL,1,'platform',0,NULL,?,?,NULL,NULL,NULL,NULL,?)""",
+            (fixture.run, handle, NOW, NOW, NOW))
+    assert fixture.service.status(fixture.run)["remote_page_id"] is None
+
+    # And the transport refuses the same handle before building any request.
+    transport = StubNotesTransport(_page_body())
+    with transport.job_scope(5.0):
+        with pytest.raises(NotionTransportError) as error:
+            transport.get_run_notes(handle, expected=NotesIdentity(run_id=RUN, marker=MARKER,
+                                                                  data_source_id=handle))
+    assert error.value.category == "NOTION_NOTES_PAGE_IDENTITY"
+    assert transport.requests == []
+
+
 def test_the_cli_drives_the_same_paths_without_touching_the_provider(api, monkeypatch, capsys):
     api.bind()
     api.map_run(api.run_id)
@@ -1200,4 +1490,3 @@ def test_the_cli_drives_the_same_paths_without_touching_the_provider(api, monkey
                      "notion", "notes-history", api.run_id, "--limit", "0"]) != 0
     assert calls == []
     assert len(api.transport.calls) == provider_calls, "the CLI path adds no provider call"
-

@@ -11,12 +11,28 @@ Nothing here performs I/O, imports a vendor SDK, or touches SQLite. The provider
 """
 
 from dataclasses import dataclass
+import re
 from typing import Any, Protocol
+import uuid
 
 NOTES_PROPERTY = "Notes"
 # The same bound the platform's own note body uses, so an imported value is never
 # presented as if it were unbounded local content.
 MAX_NOTES_CHARS = 8_000
+# Provider page and data-source handles are UUIDs. The released run mirror already
+# gates every surfaced handle on this exact shape; the notes read reuses it so an
+# arbitrary opaque or injected value can never reach a provider path or a cached
+# projection.
+UUID_PATTERN = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def canonical_uuid(value):
+    """Canonical text of one well-formed UUID handle, or None when it is not one."""
+    if not isinstance(value, str) or not UUID_PATTERN.fullmatch(value):
+        return None
+    return str(uuid.UUID(value))
+
+
 # The provider documents that a page response can omit rich-text entries beyond
 # 25 populated inline page/person mentions. That is a mention limit, not a length
 # limit, and it is reached *at* 25, so 25 or more is never treated as complete.
@@ -178,7 +194,15 @@ class NotionNotesTransport(Protocol):
 
 
 class NotionNotesStore(Protocol):
-    """Persistence operations for one workspace's imported human-notes state."""
+    """Persistence operations for one workspace's imported human-notes state.
+
+    Every transition that takes a `(job_id, binding_version, lease_token, run_id)`
+    tuple is fenced on the same proof: the live lease belongs to a job of this
+    durable kind whose own stored payload names exactly this binding revision and
+    run, and the run's state row is unassigned or assigned to that same job. A
+    caller cannot substitute arguments for the intent that was actually queued, and
+    a claim of another job can neither begin nor advance this run's state.
+    """
 
     def binding(self) -> NotesBinding: ...
     def state(self, run_id: str) -> NotesState | None: ...
@@ -186,7 +210,16 @@ class NotionNotesStore(Protocol):
     def history(self, run_id: str, *, after_revision: int = 0, limit: int = HISTORY_DEFAULT_LIMIT) -> list[NotesRevision]: ...
     def queue_refresh(self, run_id: str, *, actor_id: str | None = None) -> tuple[NotesState | None, str | None]: ...
     def owns_active_claim(self, job_id: str, lease_token: str) -> bool: ...
-    def platform_revision(self, run_id: str) -> str: ...
+    def platform_revision(self, run_id: str) -> str:
+        """Digest of the run's own bounded note text plus a cheap comment watermark.
+
+        Comment *bodies* are deliberately out of scope so a polled cached read
+        stays cheap: the marker uses the append-only comment count, insertion order
+        and latest timestamp, which the released `comments(run_id, created_at)`
+        index already serves. Comments have no edit or delete route; if one is ever
+        added, this marker must be revisited in the same change.
+        """
+        ...
     def run_identity(self, run_id: str, binding_version: int) -> tuple[str, str] | None: ...
     def begin(self, job_id: str, binding_version: int, lease_token: str, run_id: str) -> NotesAttempt | None: ...
     def save_observation(self, job_id: str, binding_version: int, lease_token: str, run_id: str,

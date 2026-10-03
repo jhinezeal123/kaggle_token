@@ -12,11 +12,14 @@ the explicit conflict baseline and the cached control fields);
 fourth remote edit can never erase an earlier human revision.
 
 Deduplication is deliberate and narrow: a new revision is appended only when the
-observed digest differs from the *current* stored digest. A repeat of the same
+observed digest differs from the *latest observed* revision — which may be a
+partial diagnostic, not only the accepted complete value. A repeat of the same
 observation, a restart, a re-queued job or a page edit that does not change the
 normalized value therefore append nothing, while a genuine revert to an earlier
 value is still recorded as a new revision instead of being blocked by a global
-digest constraint.
+digest constraint. The latest observed revision is derived from the append-only
+history itself (`ORDER BY revision DESC LIMIT 1`), so it can never disagree with
+the history it describes.
 """
 
 from datetime import datetime, timezone
@@ -26,7 +29,7 @@ import json
 from agent_platform.ports.errors import ConflictError
 from agent_platform.ports.notion_notes import (
     HISTORY_DEFAULT_LIMIT, NotesAttempt, NotesBinding, NotesIdentity, NotesObservation,
-    NotesRevision, NotesState, SavedObservation, history_after, history_limit,
+    NotesRevision, NotesState, SavedObservation, canonical_uuid, history_after, history_limit,
 )
 
 
@@ -70,9 +73,11 @@ class SQLiteNotionNotesStore:
         if row is None:
             return None
         refs = row["conflict_refs"]
+        # A handle is only surfaced once it is a well-formed provider UUID, so no
+        # projection can ever carry an opaque or injected value.
         return NotesState(
             binding_version=row["binding_version"], run_id=row["local_run_id"],
-            remote_page_id=row["remote_page_id"], state=row["state"],
+            remote_page_id=canonical_uuid(row["remote_page_id"]), state=row["state"],
             current_revision=row["current_revision"], current_digest=row["current_digest"],
             current_complete=None if row["current_complete"] is None else bool(row["current_complete"]),
             current_truncated=bool(row["current_truncated"]),
@@ -114,12 +119,17 @@ class SQLiteNotionNotesStore:
 
     @staticmethod
     def _mirror(db, binding_version, run_id):
-        """The acknowledged page mapping this import is allowed to read."""
+        """The acknowledged page mapping this import is allowed to read.
+
+        `create_state='ACK'` alone is not enough: the mapped handle must be a
+        well-formed provider UUID, so an unvalidated value can never become a
+        provider path or a cached "current page".
+        """
         row = db.execute(
             "SELECT remote_page_id,create_marker,create_state FROM notion_run_mirrors "
             "WHERE binding_version=? AND local_run_id=?", (binding_version, run_id),
         ).fetchone()
-        if row is None or row["create_state"] != "ACK" or not row["remote_page_id"]:
+        if row is None or row["create_state"] != "ACK" or not canonical_uuid(row["remote_page_id"]):
             return None
         return row
 
@@ -142,6 +152,34 @@ class SQLiteNotionNotesStore:
             (job_id, lease_token, _now()),
         ).fetchone() is not None
 
+    @staticmethod
+    def _claim_matches(db, job_id, lease_token, binding_version, run_id):
+        """The whole ownership proof for one attempt, from the claim and its payload.
+
+        A live lease alone is not ownership: the claimed job must be exactly this
+        durable kind and its own stored payload must name this binding revision and
+        this run. The payload is read from the jobs row, so a caller cannot present
+        arguments that disagree with the intent that was actually queued, and a
+        valid claim of some other job can neither begin nor advance this run's
+        state.
+        """
+        if not SQLiteNotionNotesStore._claim_active(db, job_id, lease_token):
+            return False
+        row = db.execute("SELECT kind,payload FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if row is None or row["kind"] != JOB_KIND:
+            return False
+        try:
+            payload = json.loads(row["payload"]) if isinstance(row["payload"], str) else row["payload"]
+        except ValueError:
+            return False
+        if not isinstance(payload, dict):
+            return False
+        queued_version, queued_run = payload.get("binding_version"), payload.get("run_id")
+        if type(queued_version) is not int or not isinstance(queued_run, str) or not queued_run:
+            # An empty or malformed payload is not a notes intent at all.
+            return False
+        return queued_version == binding_version and queued_run == run_id
+
     def _new_job(self, binding_version, run_id, actor_id=None):
         payload = {"binding_version": binding_version, "run_id": run_id}
         if isinstance(actor_id, str) and actor_id:
@@ -153,25 +191,45 @@ class SQLiteNotionNotesStore:
 
     @staticmethod
     def _platform_revision(db, run_id):
-        """Digest of the platform-owned note and comment history for one run.
+        """Digest of the platform-owned note text and comment watermark for one run.
 
-        This is the local side of the conflict baseline: the run row's own note
-        text plus the identity and body digest of every recorded comment. It is
-        computed inside the fenced transaction that compares it, so a conflict can
-        never be decided from a value read outside the fence.
+        This is the local side of the conflict baseline. It reads the run's own
+        bounded note text — the field the platform owns — plus a cheap watermark of
+        the append-only comment history: the row count, the highest insertion
+        order and the latest timestamp, all served from the existing
+        `comments_run_created` index. Comment bodies are never read or marshalled
+        here, so a cached status read stays cheap however long the discussion
+        grows.
+
+        The scope is therefore exactly the released comment surface: comments are
+        append-only (there is no edit or delete route), and every supported append
+        changes the count, and therefore this digest. If an edit or delete path is
+        ever added, this marker must be revisited in the same change.
         """
         row = db.execute("SELECT payload FROM runs WHERE id=?", (run_id,)).fetchone()
         payload = json.loads(row["payload"]) if row is not None else {}
         notes = payload.get("notes") if isinstance(payload.get("notes"), str) else ""
-        comments = []
-        for comment in db.execute(
-            "SELECT id,created_at,payload FROM comments WHERE run_id=? ORDER BY created_at,id", (run_id,)
-        ).fetchall():
-            body = json.loads(comment["payload"])
-            text = body.get("body") if isinstance(body.get("body"), str) else ""
-            comments.append([comment["id"], comment["created_at"],
-                             hashlib.sha256(text.encode("utf-8")).hexdigest()])
+        watermark = db.execute(
+            "SELECT COUNT(*) AS total, MAX(rowid) AS inserted, MAX(created_at) AS latest "
+            "FROM comments WHERE run_id=?", (run_id,),
+        ).fetchone()
+        total = int(watermark["total"] or 0)
+        comments = None if not total else [total, watermark["inserted"], watermark["latest"]]
         return hashlib.sha256(_canonical({"notes": notes, "comments": comments}).encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _last_observed(db, binding_version, run_id):
+        """The latest observed revision of this run, accepted or diagnostic.
+
+        Deduplication compares against this row rather than against the accepted
+        revision pointer, so a repeated partial read dedups exactly like a repeated
+        complete read while a genuine revert still appends.
+        """
+        return db.execute(
+            "SELECT revision,digest,source,complete FROM notion_run_note_revisions "
+            "WHERE binding_version=? AND local_run_id=? ORDER BY revision DESC LIMIT 1",
+            (binding_version, run_id),
+        ).fetchone()
 
     @staticmethod
     def _append_revision(db, binding_version, run_id, observation, platform_revision):
@@ -284,9 +342,16 @@ class SQLiteNotionNotesStore:
             return self._platform_revision(db, run_id)
 
     def begin(self, job_id, binding_version, lease_token, run_id):
-        """Fence one attempt and hand back the identity it may read."""
+        """Fence one attempt and hand back the identity it may read.
+
+        The claim must be this durable kind with a payload naming exactly this
+        binding revision and run, and an existing state row must either be
+        unassigned (a retry returning after a defer) or already assigned to this
+        same job. A job that was superseded by a newer queued refresh is refused
+        before it can take over, and no state is written for it.
+        """
         with self.session.transaction(), self.session.connection() as db:
-            if not self._claim_active(db, job_id, lease_token):
+            if not self._claim_matches(db, job_id, lease_token, binding_version, run_id):
                 return None
             row = self._binding_row(db)
             binding = self._binding(row)
@@ -296,6 +361,9 @@ class SQLiteNotionNotesStore:
             if mirror is None:
                 return None
             existing = self._row(db, binding_version, run_id)
+            if existing is not None and existing["job_id"] not in (None, job_id):
+                # A newer refresh owns this row; this claim must not steal it.
+                return None
             if existing is not None and existing["remote_page_id"] not in (None, mirror["remote_page_id"]):
                 # The run was re-mapped under this revision; the cached page is stale.
                 return None
@@ -326,12 +394,14 @@ class SQLiteNotionNotesStore:
     def _fenced(self, db, job_id, binding_version, lease_token, run_id):
         """The fence every durable transition must pass.
 
-        It re-proves, on each transition: the live claim, that this row belongs to
-        this job, that the current binding is still enabled, READY and at the same
-        revision and data source, and that the run's page mapping still points at
-        this row's page. A stale mapping can therefore never advance a revision.
+        It re-proves, on each transition: the live claim *and* that the claim is
+        this durable kind naming this binding revision and run, that this row
+        belongs to this job, that the current binding is still enabled, READY and
+        at the same revision and data source, and that the run's page mapping still
+        points at this row's page. A stale mapping, a foreign job or a superseded
+        claim can therefore never advance a revision.
         """
-        if not self._claim_active(db, job_id, lease_token):
+        if not self._claim_matches(db, job_id, lease_token, binding_version, run_id):
             return None
         row = self._row(db, binding_version, run_id)
         if row is None or row["job_id"] != job_id:
@@ -352,14 +422,23 @@ class SQLiteNotionNotesStore:
                 return None
             now = _now()
             platform_revision = self._platform_revision(db, run_id)
-            current_revision, current_digest = row["current_revision"], row["current_digest"]
+            current_revision = row["current_revision"]
+            observed = self._last_observed(db, binding_version, run_id)
+            observed_digest = observed["digest"] if observed is not None else None
             baseline_platform = row["baseline_platform_revision"]
             conflict, refs = bool(row["conflict"]), row["conflict_refs"]
             outcome = "unchanged"
             if observation.complete:
+                # One uniform rule for both kinds of observation: append exactly
+                # when this observation differs from the latest *observed* one. A
+                # repeat of the same value — complete or partial, after a restart
+                # or a re-queued job — appends nothing, while a revert to a value
+                # that is no longer the latest observation is a real transition and
+                # is recorded, because the accepted pointer alone cannot see it.
                 revision = current_revision
-                if current_revision is None or observation.digest != current_digest:
-                    revision = self._append_revision(db, binding_version, run_id, observation, platform_revision)
+                if observation.digest != observed_digest:
+                    revision = self._append_revision(db, binding_version, run_id, observation,
+                                                     platform_revision)
                     outcome = "revision"
                     if current_revision is not None and baseline_platform is not None \
                             and platform_revision != baseline_platform:
@@ -383,7 +462,10 @@ class SQLiteNotionNotesStore:
                 )
             else:
                 partial = row["partial_revision"]
-                if observation.digest != current_digest:
+                if observation.digest != observed_digest:
+                    # A repeated diagnostic — the same partial value observed again
+                    # after a refresh or a restart — is the same observation and
+                    # appends nothing, exactly like a repeated complete value.
                     partial = self._append_revision(db, binding_version, run_id, observation, platform_revision)
                     outcome = "diagnostic"
                 db.execute(

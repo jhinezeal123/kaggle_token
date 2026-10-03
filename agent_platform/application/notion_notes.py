@@ -43,6 +43,7 @@ ACTION_OVERSIZED = (f"The Notes value is longer than the platform's {MAX_NOTES_C
                     "as a bounded excerpt; shorten it in Notion to import it as the accepted revision")
 ACTION_UNSAFE = "The Notes value could not be safely redacted; edit it in Notion, then refresh"
 ACTION_ACTOR_REVOKED = "The owner who requested this import no longer has permission; an owner can refresh again"
+ACTION_ACTOR_MISSING = "This import carries no captured requester; an owner must refresh it again"
 ACTION_RETRYABLE = "The provider read was interrupted; the coordinator retries this import automatically"
 ACTION_INTERNAL = "Inspect coordinator health, then refresh this run's team notes"
 
@@ -56,6 +57,7 @@ _REFUSALS = {
     "NOTION_NOTES_MALFORMED": ACTION_MALFORMED,
     "NOTION_NOTES_UNSAFE": ACTION_UNSAFE,
     "NOTION_NOTES_ACTOR_REVOKED": ACTION_ACTOR_REVOKED,
+    "NOTION_NOTES_ACTOR_MISSING": ACTION_ACTOR_MISSING,
 }
 _PARKED = ("NOTION_FORBIDDEN", "NOTION_UNAUTHORIZED", "NOTION_NOT_FOUND", "NOTION_NOTES_PAGE_UNREADABLE",
            "NOTION_NOTES_PAGE_IDENTITY")
@@ -245,13 +247,20 @@ class NotionNotesService:
             # The claim, binding revision or page mapping already moved: no call, no write.
             return JobDisposition()
         actor_id = payload.get("actor_id")
-        if isinstance(actor_id, str) and actor_id and self.owner_probe is not None \
-                and not self.owner_probe(actor_id):
-            # Permission was captured when the import was queued and is re-checked
-            # here: no provider call happens for a requester who lost access.
-            self.store.refuse(job.id, binding_version, lease_token, run_id,
-                              category="NOTION_NOTES_ACTOR_REVOKED", action=ACTION_ACTOR_REVOKED)
-            return JobDisposition()
+        if self.owner_probe is not None:
+            # A configured probe makes the captured requester mandatory: an import
+            # whose job carries no usable actor is refused exactly like a revoked
+            # one, before any transport call, so no uncaptured job can ever spend
+            # the shared credential. `owner_probe=None` remains an explicit
+            # pure-fixture contract with no production caller.
+            if not isinstance(actor_id, str) or not actor_id:
+                self.store.refuse(job.id, binding_version, lease_token, run_id,
+                                  category="NOTION_NOTES_ACTOR_MISSING", action=ACTION_ACTOR_MISSING)
+                return JobDisposition()
+            if not self.owner_probe(actor_id):
+                self.store.refuse(job.id, binding_version, lease_token, run_id,
+                                  category="NOTION_NOTES_ACTOR_REVOKED", action=ACTION_ACTOR_REVOKED)
+                return JobDisposition()
         try:
             self.transport.assert_job_active()
             remote = self.transport.get_run_notes(attempt.remote_page_id, expected=attempt.identity)

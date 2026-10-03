@@ -17,7 +17,7 @@ from agent_platform.ports.notion_logs import (
     notion_slices,
 )
 from agent_platform.ports.notion_notes import (
-    MENTION_LIMIT, NOTES_PROPERTY, NotesIdentity, RemoteNotes,
+    MENTION_LIMIT, NOTES_PROPERTY, NotesIdentity, RemoteNotes, canonical_uuid,
 )
 
 
@@ -120,15 +120,27 @@ def _page_values(page):
     return values
 
 
+# Rich-text item shapes this reader accounts for. Anything else is unusable even
+# when it happens to carry a `plain_text` string, because an unaccounted shape can
+# hide entries the provider omitted.
+_KNOWN_RICH_TEXT_TYPES = frozenset({"text", "mention", "equation"})
+
+
 def _notes_value(page):
     """Read one page's team-owned notes value without trusting its shape.
 
-    Returns `(present, property_type, text, mentions, incomplete_reason)`. A rich
-    text array is joined in order from `plain_text` (with `text.content` as the
-    documented fallback) and every mention item is counted: the provider can omit
-    rich-text entries at the documented inline-mention limit, and over-counting
-    only makes the caller more conservative. A structure this reader cannot
-    account for is reported as unusable rather than silently flattened.
+    Returns `(present, property_type, text, mentions, reason)`. A rich text array
+    is joined in order from `plain_text` (with `text.content` as the documented
+    fallback) and every mention item is counted: the provider can omit rich-text
+    entries at the documented inline-mention limit, and over-counting only makes
+    the caller more conservative.
+
+    An explicit partial declaration is honoured wherever the response can carry
+    one — a page-level or property-level `request_status.type == "incomplete"`, or
+    a `has_more` flag on the value — so a value the provider itself marks as
+    partial can never be accepted as the complete human text. A structure this
+    reader cannot account for, including an unknown rich-text item type, is
+    reported as unusable rather than silently flattened.
     """
     properties = page.get("properties") if isinstance(page, dict) else None
     prop = properties.get(NOTES_PROPERTY) if isinstance(properties, dict) else None
@@ -146,7 +158,10 @@ def _notes_value(page):
     for item in items:
         if not isinstance(item, dict):
             return True, "rich_text", "", mentions, "NOTION_NOTES_MALFORMED"
-        if item.get("type") == "mention":
+        declared_type = item.get("type")
+        if declared_type is not None and declared_type not in _KNOWN_RICH_TEXT_TYPES:
+            return True, "rich_text", "", mentions, "NOTION_NOTES_MALFORMED"
+        if declared_type == "mention":
             mentions += 1
         plain = item.get("plain_text")
         if isinstance(plain, str):
@@ -157,7 +172,17 @@ def _notes_value(page):
             texts.append(content["content"])
             continue
         return True, "rich_text", "", mentions, "NOTION_NOTES_MALFORMED"
-    return True, "rich_text", "".join(texts), mentions, None
+    value = "".join(texts)
+    if prop.get("has_more") is True or _marked_incomplete(prop):
+        return True, "rich_text", value, mentions, "NOTION_NOTES_INCOMPLETE"
+    return True, "rich_text", value, mentions, None
+
+
+def _marked_incomplete(container):
+    """True when this container itself declares an incomplete read."""
+    status = container.get("request_status") if isinstance(container, dict) else None
+    return isinstance(status, dict) and status.get("type") == "incomplete"
+
 
 
 class NotionHttpTransport:
@@ -523,17 +548,24 @@ class NotionHttpTransport:
         """Read only the team-owned notes of one already-mapped run page.
 
         This is the single read behind the imported human-notes history, and it is
-        deliberately strict about identity: the page must be the requested page,
-        must still sit under the bound data source, and must still carry this run's
-        own ID and create marker. A detached, archived, trashed, re-parented or
-        re-marked page is refused instead of being read, and the machine fields the
-        outbound mirror owns are never required to match a local hash here — an
-        outbound sync that is still pending must not block a human read.
+        deliberately strict about identity: the requested handle and the expected
+        data source must both be well-formed provider UUIDs before any request is
+        built, and the page must be the requested page, must still sit under the
+        bound data source, and must still carry this run's own ID and create
+        marker. A detached, archived, trashed, re-parented or re-marked page is
+        refused instead of being read, and the machine fields the outbound mirror
+        owns are never required to match a local hash here — an outbound sync that
+        is still pending must not block a human read.
         """
-        page = self._request("GET", f"/pages/{page_id}")
+        page_uuid = canonical_uuid(page_id)
+        source_uuid = canonical_uuid(getattr(expected, "data_source_id", None))
+        if page_uuid is None or source_uuid is None:
+            # An unvalidated handle never becomes a provider path.
+            raise NotionTransportError("NOTION_NOTES_PAGE_IDENTITY")
+        page = self._request("GET", f"/pages/{page_uuid}")
         if not isinstance(page, dict) or not page.get("id"):
             raise NotionTransportError("NOTION_NOTES_PAGE_UNVERIFIED")
-        if str(page["id"]).replace("-", "").lower() != str(page_id).replace("-", "").lower():
+        if str(page["id"]).replace("-", "").lower() != page_uuid.replace("-", "").lower():
             raise NotionTransportError("NOTION_NOTES_PAGE_IDENTITY")
         if page.get("object") not in (None, "page"):
             raise NotionTransportError("NOTION_NOTES_PAGE_IDENTITY")
@@ -545,16 +577,15 @@ class NotionHttpTransport:
             raise NotionTransportError("NOTION_NOTES_PAGE_UNVERIFIED")
         if parent_type != "data_source_id":
             raise NotionTransportError("NOTION_NOTES_PAGE_UNREADABLE")
-        if str(parent_id).replace("-", "").lower() != str(expected.data_source_id).replace("-", "").lower():
+        if canonical_uuid(parent_id) != source_uuid:
             raise NotionTransportError("NOTION_NOTES_PAGE_IDENTITY")
         values = _page_values(page)
         if values.get("AI Lab Run ID") != expected.run_id or \
                 values.get("AI Lab Create Marker") != expected.marker:
             raise NotionTransportError("NOTION_NOTES_PAGE_IDENTITY")
-        present, declared, text, mentions, malformed = _notes_value(page)
-        status = page.get("request_status")
-        incomplete = isinstance(status, dict) and status.get("type") == "incomplete"
-        reason = malformed or ("NOTION_NOTES_INCOMPLETE" if incomplete else None)
+        present, declared, text, mentions, reason = _notes_value(page)
+        if reason is None and _marked_incomplete(page):
+            reason = "NOTION_NOTES_INCOMPLETE"
         if reason is None and mentions >= MENTION_LIMIT:
             reason = "NOTION_NOTES_MENTION_LIMIT"
         editor = page.get("last_edited_by")
