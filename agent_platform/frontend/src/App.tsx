@@ -33,11 +33,14 @@ const approvalId=(workspaceId:string,requestId:string,actorId:string)=>`${worksp
 function stableDigest(value:string){let hash=0x811c9dc5;for(let i=0;i<value.length;i++){hash^=value.charCodeAt(i);hash=Math.imul(hash,0x01000193)>>>0;}return hash.toString(16).padStart(8,"0");}
 function proposalIdentityOf(req:RequestRecord){return `${req.task_kind}|${req.baseline_id||""}|${req.diff_sha256||req.report?.diff_sha256||""}|${String(req.metrics_allowed)}`;}
 const approvalBodyHash=()=>stableDigest(JSON.stringify(APPROVAL_BODY));
-// The server accepts an approval key matching [A-Za-z0-9._:-]{1,160} (main.py:478), so the key is
-// a UUID: unique, collision-free and inside that charset without truncation.
+// The server accepts an approval key matching [A-Za-z0-9._:-]{1,160} (main.py:478). A random UUID
+// needs no escaping inside that charset and carries 122 random bits, so two keys minted here are
+// not expected to collide in practice; that is a practical bound, not a promise about a store
+// this page could not read.
 const newApprovalKey=()=>`proposal:${crypto.randomUUID()}`;
-// A parsed record is only trusted when every field it will be used for is present and sane. An
-// unrecognised record is dropped rather than reused for the wrong intent.
+// A parsed record is only trusted when every field it will be used for is present and sane. A
+// record that fails this check makes the whole store unusable instead of being reused for a
+// different intent.
 function isApprovalRecord(value:unknown):value is ApprovalRecord{
   if(!value||typeof value!=="object")return false;
   const record=value as Partial<ApprovalRecord>;
@@ -61,9 +64,10 @@ function readApprovalStore():ApprovalStore|null{
     if(!parsed.records||typeof parsed.records!=="object"||Array.isArray(parsed.records))return null;
     const records:Record<string,ApprovalRecord>={};
     for(const [id,value] of Object.entries(parsed.records)){
-      // Fail the whole store closed on one unusable record or a mis-keyed entry. Dropping it and
-      // carrying on would let this page mint a second key for an approval the server may already
-      // have accepted under the key that was lost here.
+      // Fail the whole store closed on one unusable record or a mis-keyed entry. Nothing is
+      // dropped, repaired or rewritten: minting a second key for an approval the server may
+      // already have accepted under a key this page cannot read is the exact duplicate the store
+      // exists to prevent.
       if(!isApprovalRecord(value))return null;
       if(id!==approvalId(value.workspaceId,value.requestId,value.actorId))return null;
       records[id]=value;
@@ -80,18 +84,35 @@ function writeApprovalRecord(record:ApprovalRecord):boolean{
     return true;
   }catch{return false;}
 }
-// Reuse the persisted key only when it belongs to this exact proposal and approval body;
-// anything else is a different intent and gets a fresh key.
+// Reuse the persisted key only when it belongs to this exact proposal and approval body. Anything
+// else describes a different intent, so this fails closed and leaves the stored record untouched:
+// replacing it could launch the same proposal twice under two keys.
 function approvalIntentFor(workspaceId:string,requestId:string,actorId:string,proposalIdentity:string){
   const existing=readApprovalStore()?.records[approvalId(workspaceId,requestId,actorId)];
   if(existing){
     if(existing.proposalIdentity===proposalIdentity&&existing.bodyHash===approvalBodyHash())
       return {key:existing.key,existing,conflict:false};
-    // A different intent already holds this scope's key. Replacing it could launch the same
-    // proposal twice under two keys, so this fails closed instead of overwriting the record.
     return {key:"",existing:null,conflict:true};
   }
   return {key:newApprovalKey(),existing:null,conflict:false};
+}
+// A run proves this proposal was already accepted when the immutable execution spec it was launched
+// from names this exact request and actor, and when its pinned workspace, baseline experiment and
+// proposal diff still match. The launch key is deliberately not required: a local key can be
+// unreadable or lost, and the persisted spec is the server's own record of what was launched.
+// A manual run from the same experiment is never proof, because it carries no research_proposal pin.
+function authoritativeRunFor(req:RequestRecord,runs:Run[],actor:string,workspaceId:string){
+  if(!actor||!req.baseline_id)return undefined;
+  const diffPin=req.diff_sha256||req.report?.diff_sha256||"";
+  if(!diffPin)return undefined;
+  return runs.find(run=>{
+    if(run.workspace_id!==workspaceId||run.requested_by!==actor)return false;
+    const spec=(run.spec_snapshot?.execution_spec||{}) as Record<string,unknown>;
+    const proposal=(spec.research_proposal||{}) as Record<string,unknown>;
+    if(proposal.request_id!==req.id)return false;
+    if(spec.workspace_id!==workspaceId||spec.experiment_id!==req.baseline_id)return false;
+    return proposal.diff_sha256===diffPin;
+  });
 }
 type EventRecord = {sequence:number;aggregate_id:string;event_type:string;created_at:string;payload:Record<string,unknown>};
 const ACTIVE = new Set(["QUEUED","STARTING","RUNNING","CANCEL_REQUESTED","SUBMISSION_UNCERTAIN"]);
@@ -149,6 +170,9 @@ export default function App() {
   // Synchronous per-intent guards. A guard is set before the awaited call, so a double click or
   // a same-frame concurrent caller is refused before React re-renders and cannot open two intents.
   const askIntentRef=useRef(false);
+  // Which flow currently owns the shared busy flag. A late completion only clears the busy state it
+  // took: it can never release a state a newer flow is holding.
+  const busyOwnerRef=useRef(0);
   const approvalIntentRef=useRef(new Set<string>());
   const [approvals,setApprovals]=useState<Record<string,ApprovalRecord>>(()=>{
     // Hydrate from the persisted store before the first render, so a reload reconciles the run the
@@ -165,11 +189,20 @@ export default function App() {
   // Unreadable storage starts closed: no approval may be sent while the key that would make it
   // idempotent cannot be read or written.
   const [approvalStoreWritable,setApprovalStoreWritable]=useState(()=>readApprovalStore()!==null);
-  // A monotonic scope generation. It advances whenever the selected workspace or the signed-in
-  // actor changes, so a response held across A -> B (or A -> B -> A, or an identity change) can
-  // never be mistaken for the scope that is current when it finally lands.
+  // A monotonic scope generation. It advances *synchronously* at the moment the selected workspace
+  // or the signed-in actor changes, never from a later effect: the generation is captured before an
+  // await and compared when the response lands, so a bump that only happened after the next render
+  // would let a response held across A -> B (or A -> B -> A) still match the generation that is
+  // current when it arrives.
   const scopeGenRef=useRef(0);
-  useEffect(()=>{scopeGenRef.current+=1;},[workspaceId,identity?.id]);
+  // The latest signed-in actor, readable from an async continuation. Comparing the `identity`
+  // captured in a closure against another value captured in the same closure can never detect a
+  // change: both are frozen at call time.
+  const actorRef=useRef("");
+  actorRef.current=identity?.id||"";
+  // True only while the exact scope that dispatched a call is still the one on screen.
+  const scopeCurrent=(workspace:string,actor:string,gen:number)=>scopeGenRef.current===gen&&actorRef.current===actor&&workspaceRef.current===workspace;
+  const setScopeActor=(id:string)=>{if(actorRef.current!==id){actorRef.current=id;scopeGenRef.current+=1;}};
   const resourceDirtyRef=useRef(false);
   const active=runs.filter(run=>ACTIVE.has(run.status)),history=runs.filter(run=>!ACTIVE.has(run.status));
   const selected=useMemo(()=>runs.find(run=>run.id===selectedRun),[runs,selectedRun]);
@@ -189,6 +222,7 @@ export default function App() {
   const workspaceRef=useRef(workspaceId);workspaceRef.current=workspaceId;const logCursorRef=useRef(logCursor);logCursorRef.current=logCursor;const timelineCursorRef=useRef(0);
   const chosenWorkspace=workspaces.find(workspace=>workspace.id===workspaceId);
   const label=chosenWorkspace?.name || "Select workspace";
+  const actor=identity?.id||"";
   const base=workspacePath(workspaceId);
   const scopedCaps=scoped?.capabilities;
   const machineOwner=globalCaps.can_admin_accounts;
@@ -215,7 +249,7 @@ export default function App() {
   const globalRefreshInFlight=useRef<Promise<void>|null>(null);
   const [globalRefreshing,setGlobalRefreshing]=useState(false);
 
-  const refresh=useCallback(async(id=workspaceRef.current,gen?:number)=>{
+  const refresh=useCallback(async(id=workspaceRef.current,gen=scopeGenRef.current)=>{
     if(!id||refreshInFlight.current.has(id))return;
     refreshInFlight.current.add(id);
     try {
@@ -224,9 +258,11 @@ export default function App() {
       request<RequestRecord[]>(`${workspacePath(id)}/requests?limit=50`),request<Config>(`${workspacePath(id)}/config`),
     ]);
     if(id!==workspaceRef.current)return;
-    // A caller that pinned a scope generation only accepts a result for that same generation, so
-    // a refresh started by one flow cannot publish into a scope the user has since moved to.
-    if(gen!==undefined&&scopeGenRef.current!==gen)return;
+    // The generation is always pinned before the await (default: the one that is current now), so a
+    // read that began before a workspace or identity change can never publish into the scope that
+    // is on screen when it lands -- including A -> B -> A, where the workspace id matches again but
+    // the generation does not.
+    if(gen!==scopeGenRef.current)return;
     const next={...EMPTY_CONFIG,...c};setExperiments(e);setRuns(r);setRequests(q);setConfig(next);
     if(!resourceDirtyRef.current){setDraftConfig(next);setResourceText({baseline:objectText(next.baseline),data:objectText(next.data),evaluation:objectText(next.evaluation)});}
     setConnected(true);setLastUpdated(Date.now());
@@ -349,7 +385,7 @@ export default function App() {
     setGlobalRefreshing(true);setError("");
     const run=(async()=>{
       try{
-        const who=await request<Identity>("/v1/me");setCSRF(who.csrf_token);setIdentity(who);setGlobalCaps(who.capabilities??NO_GLOBAL_CAPS);
+        const who=await request<Identity>("/v1/me");setScopeActor(who.id||"");setCSRF(who.csrf_token);setIdentity(who);setGlobalCaps(who.capabilities??NO_GLOBAL_CAPS);
         const list=await request<Workspace[]>("/v1/workspaces");setWorkspaces(list);
         // Identity and the workspace list both answered, so this coordinator is reachable even when it
         // has no workspace yet: an empty list is healthy, never "Offline" or "API unavailable".
@@ -371,6 +407,10 @@ export default function App() {
     // so an unchanged value cannot re-run it: the capabilities that authorize a local launch
     // would be dropped and never restored. A real change still resets everything below.
     if(id===workspaceRef.current)return;
+    // The generation advances with the change itself, before the reset below and before any request
+    // can be dispatched for the new selection, so a response still in flight for the previous
+    // workspace is refused the moment it lands.
+    scopeGenRef.current+=1;
     workspaceRef.current=id;scopedGeneration.current++;setScoped(null);resourceDirtyRef.current=false;setResourceDirty(false);setWorkspaceId(id);setExperiments([]);setRuns([]);setRequests([]);setConfig(EMPTY_CONFIG);setDraftConfig(EMPTY_CONFIG);setResourceText({baseline:"{}",data:"{}",evaluation:"{}"});setSelectedRun("");setLogs([]);setLogGap(null);setArtifacts([]);setComments([]);setTimeline([]);setLogCursor(0);logCursorRef.current=0;timelineCursorRef.current=0;}
   useEffect(()=>{resourceDirtyRef.current=false;setResourceDirty(false);setSelectedRun("");setLaunchAccountRef("");setLogs([]);setLogGap(null);setArtifacts([]);setComments([]);setLogCursor(0);logCursorRef.current=0;timelineCursorRef.current=0;},[workspaceId]);
   useEffect(()=>{
@@ -398,7 +438,7 @@ export default function App() {
     return()=>{alive=false;};
   },[workspaceId,selected?.id,comparePeer?.id]);
 
-  async function action(work:()=>Promise<unknown>,success?:string){if(busy)return;setBusy(true);setError("");setNotice("");try{await work();if(success)setNotice(success);await refresh();}catch(e){setError((e as Error).message);}finally{setBusy(false);}}
+  async function action(work:()=>Promise<unknown>,success?:string){if(busy)return;const token=++busyOwnerRef.current;setBusy(true);setError("");setNotice("");try{await work();if(success)setNotice(success);await refresh();}catch(e){setError((e as Error).message);}finally{if(busyOwnerRef.current===token)setBusy(false);}}
   async function createWorkspace(e:FormEvent){e.preventDefault();if(!globalCaps.can_create_workspace){setError("Only the configured coordinator owner can create workspaces in this mode.");return;}await action(async()=>{const ws=await request<Workspace>("/v1/workspaces",{method:"POST",body:JSON.stringify({name:wsName,slug:wsSlug})});setWorkspaces(old=>[...old,ws]);selectWorkspace(ws.id);setWsName("");setWsSlug("");},"Workspace created");}
   async function createExperiment(e:FormEvent){e.preventDefault();if(!workspaceId)return;await action(async()=>{
     await request(`${base}/experiments`,{method:"POST",body:JSON.stringify({name:expName,objective:expObjective,change_summary:"Local CPU recipe",validation_scope:"Pinned bundle and local preflight",code_ref:`local:${recipe}`,config:{recipe,notebook_type:notebookType,task_subtype:taskSubtype,run_config:{steps,preflight,task_subtype:taskSubtype}}})});setExpName("");setExpObjective("");
@@ -412,6 +452,10 @@ export default function App() {
     if(!actor)return {eligible:false,reason:"The signed-in actor is not known yet."};
     if(req.created_by!==actor)return {eligible:false,reason:"Only the request owner may approve its saved proposal."};
     if(chosenWorkspace?.role!=="owner")return {eligible:false,reason:"Approving spends shared local compute, which stays with the workspace owner."};
+    // The server requires the configured coordinator owner as well as the workspace owner, because
+    // approval spends the machine's shared local compute. Members who own their own workspace are
+    // not that owner, so the control stays off instead of posting a request the server must refuse.
+    if(!machineOwner)return {eligible:false,reason:"Approving spends shared local compute, which only the configured coordinator owner may do."};
     if(!canRunLocal)return {eligible:false,reason:"Local execution is not enabled for this workspace."};
     if(req.status!=="SUCCEEDED")return {eligible:false,reason:req.status==="WAITING_USER"?(req.required_action||"This request is waiting on its owner."):"Only a completed proposal can be approved."};
     if(req.autonomy!=="propose_only")return {eligible:false,reason:"Only a propose-only request can be approved here."};
@@ -425,35 +469,43 @@ export default function App() {
 
   async function submitAsk(e:FormEvent){
     e.preventDefault();
-    const workspace=workspaceId,actor=identity?.id||"",gen=scopeGenRef.current;
-    const body={text:ask,task_kind:askType,agent_profile:"codex-local",runtime_kind:"cli",budget:{max_minutes:askMinutes,max_repair_attempts:0},autonomy:"propose_only"};
-    // The key covers the whole submitted body, so retrying an unchanged body replays one intent
+    const workspace=workspaceRef.current,actor=actorRef.current,gen=scopeGenRef.current,draft=ask;
+    const body={text:draft,task_kind:askType,agent_profile:"codex-local",runtime_kind:"cli",budget:{max_minutes:askMinutes,max_repair_attempts:0},autonomy:"propose_only"};
+    // The key covers the whole submitted body -- text, task kind, the exact budget numbers, the
+    // profile, the runtime kind and the autonomy -- so retrying an unchanged body replays one intent
     // while any change to it (including the constant repair budget) mints a new one.
     const scope=[workspace,actor,body.text,body.task_kind,String(body.budget.max_minutes),String(body.budget.max_repair_attempts),body.agent_profile,body.runtime_kind,body.autonomy].join("\u0000");
+    // A second caller never touches the state the first one owns.
     if(askIntentRef.current)return;
     askIntentRef.current=true;
+    const busyToken=++busyOwnerRef.current;
     if(!askKey.current||askKey.current.scope!==scope)askKey.current={scope,key:crypto.randomUUID()};
-    const key=askKey.current.key,draft=body.text;
+    const key=askKey.current.key;
     setBusy(true);setError("");setNotice("");
     try{
       const created=await request<RequestRecord>(`${workspacePath(workspace)}/requests`,{method:"POST",headers:{"Idempotency-Key":key},body:JSON.stringify(body)});
-      // Only the exact intent that was submitted may be cleared, and only while the same actor,
-      // workspace and generation are still current: a held response for A must never clear B's
-      // draft, insert A's request into B, or drop a key that a newer submit depends on.
-      if(askKey.current&&askKey.current.scope===scope)askKey.current=null;
-      if(scopeGenRef.current!==gen||(identity?.id||"")!==actor||selectionRef.current.workspaceId!==workspace)return;
+      // Only the intent this call minted may be cleared, and only while that exact dispatch is still
+      // the one on screen. A response that can no longer render keeps its key: that key is what makes
+      // the next retry the same intent instead of a second launch.
+      if(scopeCurrent(workspace,actor,gen)&&askKey.current?.scope===scope&&askKey.current.key===key)askKey.current=null;
+      if(!scopeCurrent(workspace,actor,gen))return;
       setRequests(old=>[created,...old.filter(item=>item.id!==created.id)]);
       setAsk(current=>current===draft?"":current);
       setNotice("Request saved; status reflects the configured Codex profile and pinned workspace inputs");
     }catch(err){
-      if(scopeGenRef.current===gen&&(identity?.id||"")===actor&&selectionRef.current.workspaceId===workspace)setError((err as Error).message);
-    }finally{askIntentRef.current=false;setBusy(false);}
+      if(scopeCurrent(workspace,actor,gen))setError((err as Error).message);
+    }finally{
+      // Release only what this call took. A scope the user has left never clears the busy state of
+      // whatever is running in the scope that is current now.
+      askIntentRef.current=false;
+      if(busyOwnerRef.current===busyToken)setBusy(false);
+    }
   }
 
   async function approveProposal(req:RequestRecord){
     const gate=proposalGate(req);
     if(!gate.eligible){setError(gate.reason);return;}
-    const workspace=workspaceId,actor=identity?.id||"",gen=scopeGenRef.current;
+    const workspace=workspaceRef.current,actor=actorRef.current,gen=scopeGenRef.current;
     const id=approvalId(workspace,req.id,actor);
     // A synchronous ref, set before any await: a double click or a same-frame concurrent call is
     // refused here, before React re-renders, so two launch intents can never be opened.
@@ -467,7 +519,7 @@ export default function App() {
       // would open a second intent under a second key, so this stops and asks for a resolution.
       approvalIntentRef.current.delete(id);
       setApproving(old=>{const next={...old};delete next[id];return next;});
-      setError("This proposal does not match the approval already stored for it in this browser, so the launch was not sent. Reload the page; if it persists, clear this site's stored data for this app and retry.");
+      setError("This proposal does not match the approval already stored for it in this browser, so the launch was not sent and the stored key was kept. Inspect this workspace's run history and reload; do not clear site data, which would discard a key the server may already have accepted.");
       return;
     }
     const draft:ApprovalRecord={workspaceId:workspace,requestId:req.id,actorId:actor,proposalIdentity,bodyHash:approvalBodyHash(),key,runId:existing?.runId};
@@ -495,15 +547,15 @@ export default function App() {
       setApprovals(old=>({...old,[id]:accepted}));
       setSettlements(old=>({...old,[id]:{kind:"ok",text:restorable?`One local run accepted · ${run.id.slice(0,12)} · ${run.status}`:`One local run accepted · ${run.id.slice(0,12)} · this page could not re-store the acceptance record, so it may not survive a reload`}}));
       setApprovalStoreWritable(restorable);
-      if(scopeGenRef.current!==gen||(identity?.id||"")!==actor||selectionRef.current.workspaceId!==workspace)return;
+      if(!scopeCurrent(workspace,actor,gen))return;
       setNotice("Proposal approved; one local run was queued from the pinned baseline.");
       await refresh(workspace,gen);
-      if(scopeGenRef.current!==gen||(identity?.id||"")!==actor||selectionRef.current.workspaceId!==workspace)return;
+      if(!scopeCurrent(workspace,actor,gen))return;
       setSelectedRun(run.id);setSection("Experiments");
     }catch(err){
       const message=(err as Error).message;
       setSettlements(old=>({...old,[id]:{kind:"error",text:message}}));
-      if(scopeGenRef.current===gen&&(identity?.id||"")===actor&&selectionRef.current.workspaceId===workspace)setError(message);
+      if(scopeCurrent(workspace,actor,gen))setError(message);
     }finally{approvalIntentRef.current.delete(id);setApproving(old=>{const next={...old};delete next[id];return next;});}
   }
   async function cancel(run:Run){await action(()=>request(`${base}/runs/${run.id}/cancel`,{method:"POST"}),"Cancellation requested; waiting for process confirmation");}
@@ -573,10 +625,12 @@ export default function App() {
             const approval=approvals[scopeId];
             const settlement=settlements[scopeId];
             const pending=Boolean(approving[scopeId]);
-            // Reconcile an already-accepted intent from the runs the API returned: the run that
-            // carries this approval's own request_key is authoritative, so a reload can offer
+            // Reconcile an already-accepted intent. The run carrying this approval's own request_key
+            // is authoritative; when that key is gone, the server's frozen execution spec still names
+            // the request, actor, baseline and diff this run was launched from, so a reload can offer
             // "View run" without ever launching again.
-            const acceptedRun=runs.find(item=>Boolean(approval?.key)&&item.request_key===approval?.key&&(!identity?.id||!item.requested_by||item.requested_by===identity.id));
+            const keyedRun=approval?.key?runs.find(item=>item.request_key===approval.key&&(!actor||!item.requested_by||item.requested_by===actor)):undefined;
+            const acceptedRun=keyedRun||authoritativeRunFor(req,runs,actor,workspaceId);
             // A launch is accepted only when this workspace's own run list proves it. A cached
             // runId whose run is not visible here stays unconfirmed instead of being trusted out of
             // scope, and a persisted key with no run yet offers a retry under that same key rather
@@ -594,13 +648,13 @@ export default function App() {
               <small>{mode} · actor {req.created_by||"unknown"} · proposal {req.id.slice(0,12)}</small>
               {req.baseline_id&&<small>Pinned baseline {req.baseline_id.slice(0,12)}{pinnedDiff?` · proposal diff SHA ${pinnedDiff.slice(0,12)}`:""}{req.files?.length?` · validated files ${req.files.join(", ")}`:""}</small>}
               {evidence&&<small>Static validation only: {String(evidence.source_validation||"unreported")}, executed {String(evidence.source_executed)}, runtime verified {String(evidence.runtime_verified)}, comparability {String(req.report?.comparability||"UNVERIFIED")}</small>}
-              {req.status==="SUCCEEDED"&&<small className="muted">{accepted?"Proposal prepared, then approved once.":"Proposal prepared only; nothing has run from it yet."}</small>}
+              {req.status==="SUCCEEDED"&&<small className="muted">{accepted?"Proposal prepared, then approved once.":awaiting?"Proposal prepared; an approval is stored here but its execution is unconfirmed.":"Proposal prepared only; nothing has run from it yet."}</small>}
               <div className="proposal-action">
                 {accepted
                   ? <button className="button mini subtle" onClick={()=>{setSelectedRun(accepted);setSection("Experiments");}}>View run {accepted.slice(0,12)}</button>
                   : <button className="button mini primary" disabled={!gateNow.eligible||pending} aria-busy={pending} title={gateNow.eligible?undefined:gateNow.reason} onClick={()=>void approveProposal(req)}>{pending?"Approving…":"Approve & run locally"}</button>}
                 {!gateNow.eligible&&!accepted&&<small className="muted">{gateNow.reason}</small>}
-                {awaiting&&<small className="muted">An approval for this proposal is already stored in this browser but no run for it is visible here yet, so it is not confirmed. Retrying reuses the same approval key instead of starting a second one.</small>}
+                {awaiting&&<small className="muted">An approval for this proposal is already stored in this browser, but no run for it is visible in this workspace yet, so its execution is unconfirmed. Retrying reuses that same approval key instead of starting a second intent.</small>}
                 {!approvalStoreWritable&&<small className="warning-text">This browser could not store the approval key, so a launch from here is refused rather than risked as a duplicate.</small>}
               </div>
               {settlement&&<small className={settlement.kind==="ok"?"proposal-ok":"warning-text"}>{settlement.text}</small>}
