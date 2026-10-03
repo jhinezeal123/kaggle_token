@@ -347,6 +347,9 @@ def test_exact_kaggle_cancel_ack_collects_stopped_checkpoint_through_sqlite_api_
         snapshot.update(script_version_id=script_version_id)
         exact_observation = adapter.inspect(exact_handle)
         assert exact_observation.state == "CANCELLED", exact_observation.detail
+        snapshot["status"] = "CANCELED"
+        alias_observation = adapter.inspect(exact_handle)
+        assert alias_observation.state == "CANCELLED", alias_observation.detail
 
         runtime.execution.monitor(
             run.id, exact_handle, None, prepared.manifest_sha256, prepared.ref,

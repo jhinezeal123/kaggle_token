@@ -258,9 +258,81 @@ The one-run allowance remains a separate policy fact and no unrelated sessions w
   run above succeeded and yielded 17 actual session log records. No new SAVE or cancellation was
   issued for this GUI/account update.
 - Remaining unchecked M3 acceptance includes provider cancellation terminal proof and checkpoint
-  collection (`KaggleNotebookEnv.collect_checkpoint` remains unsupported), full live log parity,
-  measured upstream latency and terminal output collection acceptance. Provider ACK or absence from
-  an active list is not terminal evidence. M3 is not complete.
+  collection (the earlier statement that `KaggleNotebookEnv.collect_checkpoint` remains unsupported is
+  **superseded**: the adapter now implements exact stopped-session checkpoint download with session/script
+  pin validation and artifact hashing, and fixture coverage exists, while live stopped-checkpoint acceptance
+  is still OPEN), full live log parity, measured upstream latency and terminal output collection acceptance.
+  Provider ACK or absence from an active list is not terminal evidence. M3 is not complete.
+
+**M3 account-root wiring and SDK boundary defect, 2026-10-03 — offline fix evidence:**
+
+- **Account root configuration.** `AGENT_KAGGLE_ACCOUNT_ROOT` separates the owner account root (its
+  `accounts.json` registry and credential files) from the source/bundle project root. Unset, it defaults to
+  the project root, which preserves the previous single-root resolution exactly; a relative value resolves
+  against the project root. `Platform` resolves it once and passes the same resolved root to both the launch
+  gate and the local account inventory, so owner account actions and gate policy always agree, while the
+  catalog and gate policy stay under the separate `AGENT_CATALOG_PATH` data directory. `setup_local.py` is
+  intentionally unchanged, so a generated `.env.platform` leaves the variable unset and the legacy default
+  applies. A configured account root that is not an existing directory fails closed in the credential and
+  account-metadata lookup — the path that gate readiness (`credential_ready`), identity verification and every
+  owner account action go through — so gate readiness reports `credential_ready: false` and owner
+  configure/verify refuse with an error; the bare policy read stays fail-soft (`configured: false`).
+  `agent_platform/apps/api/main.py` needed no change: it already routes through `platform.kaggle_gate` and
+  `platform.accounts`, which share that one root. Changed: `kaggle_gate.py`, `apps/settings.py`,
+  `apps/bootstrap.py`, `apps/cli/__main__.py` and `tests/test_accounts.py`; the account-root composition diff
+  (the four composition files, excluding later test additions) hashes to
+  `70080f9fc851dc9f335c7eb56593b71f94c72d1af610bf24bcdeacca930c9cfd`, and the later SDK-boundary fix diff
+  hashes to `68b09f9125af1f79d31a1e95972c757a994125f7bc0e5dd816940cec5fec1431`.
+- **Defect the live diagnostic exposed (evidence, not acceptance).** The single authorized isolated attempt
+  (`run_f13357ad531b41348e057be24d3b1fb0`, idempotency key `m3-cancel-iyppxm-20261003-01`, run intent hash
+  `db635f04bca00965c2a561d618dd7b8d49b9e1e3412a666be01561d3a0949c7b`) ended `SUBMISSION_UNCERTAIN` with
+  `Provider launch outcome is ambiguous: deadlock detected by
+  _ModuleLock('kagglesdk.kernels.services.kernels_api_service')`. This is a local software defect, not a
+  provider outcome: the ordinary `KaggleSdkAccountClient.__init__` imported and initialized the vendor SDK in
+  the coordinator parent even though every operation is routed to a spawned child, so concurrent coordinator
+  threads raced the vendor package's first import, which CPython aborts as an import deadlock. Code-path
+  evidence that no provider mutation was sent: `save_kernel` (the only mutating request) is
+  `kaggle_notebook_env.py:376`, strictly after `launch_gate.authorize` at `:357`, which is the only writer of
+  the one-use reservation; no reservation was written, and the submission job is quarantined
+  (`state=failed`, `retry=False`, `queue.py:115-123`). The failure therefore occurred inside `submit()`
+  before its vendor client construction returned — upstream of `identity()`, `authorize()` and `save_kernel`
+  — so this frozen intent performed **zero upstream mutations** and could not have uploaded a notebook or
+  started a session. That is a code-path argument, not a network capture: separately and outside this run's
+  path, bounded read-only provider calls were made for identity verification and for the kernel lookup above.
+  It produced no terminal `CANCELLED`, no stopped checkpoint and no remote logs/telemetry. A read-only kernel
+  lookup returned HTTP 403, which is inconclusive and is not treated as proof of absence. The frozen run stays
+  `SUBMISSION_UNCERTAIN` and was not forced terminal.
+- **Software fix.** An ordinary (non-direct) client is now a pure request router: it validates its arguments,
+  keeps `_http`/`_api`/`_raw_send` as `None` and imports no vendor module. Vendor client and session creation
+  happens only on the direct path — the spawned request child, or the injected offline test seam. Credential
+  isolation (explicit arguments, no ambient/environment authentication), the whole-operation deadline,
+  response-size bound, owner guards, idempotent close and scrubbed child exceptions are unchanged. A focused
+  probe showed a vendor-side limitation that this design avoids: several threads constructing *direct* clients
+  in one process corrupt the vendor import graph, so the vendor SDK must stay single-threaded per process,
+  which the child boundary already guarantees.
+- **Regression evidence.** New tests assert that constructing and closing ordinary clients from concurrent
+  threads in a cold interpreter makes no vendor import attempt (recorded through a `sys.addaudithook` import
+  audit), loads no vendor module and opens no socket; that an operation routes exactly once to the bounded
+  child with exact arguments and timeouts; and that a closed client cannot route again. The transport test now
+  asserts the owning `trust_env=False` session on the direct path, which is where that session exists. The
+  audit instrument was verified sensitive: on the direct path it does record vendor imports. Focused runs:
+  `test_accounts.py` **52 passed, 1 skipped**; `test_m3_acceptance.py` + `test_architecture.py` **4 passed**;
+  the final full platform suite `python -m pytest agent_platform/tests -q` **231 passed, 4 skipped, 1 warning
+  in 272.58 seconds** (exit 0). The four skips are unchanged pre-existing environment skips, enumerated
+  explicitly: optional W&B SDK contract test (`test_tracking.py:483`, W&B not installed), POSIX attempt
+  process-group containment (`test_workbench.py:1336`, covered on Windows by Job Objects), and two Windows
+  symlink-privilege fixtures (`test_backup.py:391`, `test_accounts.py:1089`, `WinError 1314`/`OSError`).
+  `test_sessions.py` **OK (0 fail)** and `test_proxy_pool.py` **PASS** were both re-run after the lifecycle
+  change.
+- **Still OPEN.** M3 live cancellation terminal proof, stopped-checkpoint collection, remote log/output parity
+  and measured upstream cancel + checkpoint + remote delta latency were not obtained, so those checklist items
+  stay unchecked; nothing here is promoted from fixtures. Three separate counter facts must not be conflated:
+  the historical isolated Kaggle smoke policy keeps `max_runs=1`, `used_runs=1`, `remaining_runs=0` and was
+  only ever read; the new cancel policy in this diagnostic's isolated state has `max_runs=1`, `used_runs=0`,
+  `remaining_runs=1` — no reservation was written — yet the frozen diagnostic intent may not be re-POSTed by
+  instruction; and the product's own native CLI cumulative launch count is **11 actual launches with 0
+  remaining allowance**, and no new native call was made. The historical isolated counter is *not* the
+  product's native launch history.
 
 **Latest account GUI checkpoint — 2026-10-02:**
 

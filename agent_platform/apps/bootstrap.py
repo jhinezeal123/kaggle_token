@@ -127,18 +127,23 @@ def _codex_profile(settings, which=shutil.which, *, windows=os.name == "nt", mac
     return CodexCliRuntime(executable, settings.codex_model, settings.codex_reasoning_effort), "codex-local"
 
 
-def build_kaggle_gate(project_root: Path, catalog_path: Path | None = None) -> KaggleLaunchGate:
-    """Compose the local G1 policy/credential boundary without starting the app."""
+def build_kaggle_gate(project_root: Path, catalog_path: Path | None = None,
+                      account_root: Path | None = None) -> KaggleLaunchGate:
+    """Compose the local G1 policy/credential boundary without starting the app.
+
+    ``project_root`` stays the source/bundle root. ``account_root`` optionally
+    points the registry and credential files at a separate owner directory.
+    """
     root=Path(project_root).resolve()
     data_dir=(Path(catalog_path).expanduser().resolve().parent if catalog_path else root/".runtime"/"platform")
-    return KaggleLaunchGate(data_dir,root)
+    return KaggleLaunchGate(data_dir,root,account_root)
 
 
-def kaggle_gate_status(project_root: Path, catalog_path: Path) -> dict:
+def kaggle_gate_status(project_root: Path, catalog_path: Path, account_root: Path | None = None) -> dict:
     from agent_platform.infrastructure.kaggle_account_inventory import LocalKaggleAccountInventory
-    gate=build_kaggle_gate(project_root,catalog_path);result=gate.status()
+    gate=build_kaggle_gate(project_root,catalog_path,account_root);result=gate.status()
     try:
-        row=next((item for item in LocalKaggleAccountInventory(project_root).discover()
+        row=next((item for item in LocalKaggleAccountInventory(account_root or project_root).discover()
                   if item.get("account_ref")==result.get("account_ref")),{})
         gate.credential(result.get("account_ref"),row.get("username","") if isinstance(row,dict) else "")
         result["credential_ready"]=True
@@ -148,10 +153,11 @@ def kaggle_gate_status(project_root: Path, catalog_path: Path) -> dict:
 
 def configure_kaggle_gate(project_root: Path,catalog_path: Path,account_ref: str,*,max_runs: int=2,
                           max_runtime_seconds: int=900,max_package_bytes: int=1_000_000,
-                          target_python: str|None=None,enable:bool=False,launch_authorized:bool=False) -> dict:
+                          target_python: str|None=None,enable:bool=False,launch_authorized:bool=False,
+                          account_root: Path | None = None) -> dict:
     from agent_platform.infrastructure.kaggle_account_inventory import LocalKaggleAccountInventory
-    gate=build_kaggle_gate(project_root,catalog_path)
-    row=next((item for item in LocalKaggleAccountInventory(project_root).discover()
+    gate=build_kaggle_gate(project_root,catalog_path,account_root)
+    row=next((item for item in LocalKaggleAccountInventory(account_root or project_root).discover()
               if item.get("account_ref")==account_ref),None)
     if not isinstance(row,dict) or not isinstance(row.get("username"),str):
         raise RuntimeError("The account must have a registered username in ignored accounts.json")
@@ -164,11 +170,12 @@ def configure_kaggle_gate(project_root: Path,catalog_path: Path,account_ref: str
     return result
 
 
-def verify_kaggle_account(project_root: Path,catalog_path: Path,account_ref: str) -> dict:
+def verify_kaggle_account(project_root: Path,catalog_path: Path,account_ref: str,
+                          account_root: Path | None = None) -> dict:
     from agent_platform.infrastructure.kaggle_account_inventory import LocalKaggleAccountInventory
     from agent_platform.infrastructure.kaggle_sdk_client import KaggleSdkAccountClient
-    gate=build_kaggle_gate(project_root,catalog_path)
-    row=next((item for item in LocalKaggleAccountInventory(project_root).discover()
+    gate=build_kaggle_gate(project_root,catalog_path,account_root)
+    row=next((item for item in LocalKaggleAccountInventory(account_root or project_root).discover()
               if item.get("account_ref")==account_ref),None)
     username=row.get("username") if isinstance(row,dict) else None
     if not username:raise RuntimeError("Register the intended username in ignored accounts.json before verification")
@@ -217,8 +224,12 @@ class Platform:
         self._initialized = False
         project_root = Path(__file__).resolve().parents[2]
         self.project_root = project_root
+        # Owner-configured registry/credential root; the gate and the inventory
+        # must always resolve the same one. Source and bundles stay in the
+        # project root and the isolated catalog/policy stay under data_dir.
+        self.kaggle_account_root = Path(settings.kaggle_account_root or project_root).resolve()
         local_env = LocalNotebookEnv(project_root, self.catalog.data_dir / "artifacts")
-        self.kaggle_gate = build_kaggle_gate(project_root,self.catalog.path)
+        self.kaggle_gate = build_kaggle_gate(project_root,self.catalog.path,self.kaggle_account_root)
         self.kaggle_env = KaggleNotebookEnv(
             self.catalog.data_dir / "kaggle-packages",
             lambda account_ref: next((row for row in self.catalog.account_snapshots()
@@ -239,7 +250,7 @@ class Platform:
             sessions=refresh_active_sessions(cookie_file,username)
             return {"quota":quota,"sessions":sessions,"sessions_observed_at":datetime.now(timezone.utc).isoformat()}
         self.accounts = AccountService(self.catalog, LocalKaggleAccountInventory(
-            project_root,identity_proof=self.kaggle_gate.identity_verified,
+            self.kaggle_account_root,identity_proof=self.kaggle_gate.identity_verified,
             quota_refresh=refresh_account_quota,
             launch_readiness=lambda account_ref: self.kaggle_gate.status(account_ref).get("ready") is True))
         # Construction is inert. The SDK is only launched by an explicit

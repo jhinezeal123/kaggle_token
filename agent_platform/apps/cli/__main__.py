@@ -127,11 +127,12 @@ def main(argv=None):
             from agent_platform.apps.settings import Settings
             settings=Settings.from_env(project_root=project)
             if args.action=="gate-status":
-                result=kaggle_gate_status(project,settings.catalog_path)
+                result=kaggle_gate_status(project,settings.catalog_path,settings.kaggle_account_root)
             elif args.action=="verify":
-                result=verify_kaggle_account(project,settings.catalog_path,args.account_ref)
+                result=verify_kaggle_account(project,settings.catalog_path,args.account_ref,settings.kaggle_account_root)
             else:
                 result=configure_kaggle_gate(project,settings.catalog_path,args.account_ref,
+                    account_root=settings.kaggle_account_root,
                     max_runs=args.max_runs,max_runtime_seconds=args.max_runtime_seconds,
                     max_package_bytes=args.max_package_bytes,target_python=args.target_python,
                     enable=args.enable,launch_authorized=args.authorize_launch)

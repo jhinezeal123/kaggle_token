@@ -424,7 +424,9 @@ def test_kaggle_sdk_failure_keeps_only_safe_http_provenance(monkeypatch):
 
 def test_kaggle_sdk_transport_is_account_bound_and_deadline_bounded():
     from agent_platform.infrastructure.kaggle_sdk_client import KaggleSdkAccountClient
-    client=KaggleSdkAccountClient("verified-user","secret-token",connect_timeout=2,read_timeout=5)
+    # The owning vendor session exists only on the direct path (the request
+    # child or an explicit probe); an ordinary client owns no session at all.
+    client=KaggleSdkAccountClient("verified-user","secret-token",connect_timeout=2,read_timeout=5,_direct=True)
     try:
         session=client._http._session
         assert session.trust_env is False
@@ -447,6 +449,86 @@ def test_kaggle_sdk_transport_is_account_bound_and_deadline_bounded():
         assert "secret-token" not in repr(client._api)
     finally:
         client.close()
+
+
+def test_ordinary_client_keeps_vendor_objects_out_of_the_parent_and_routes_exactly_once(monkeypatch):
+    import agent_platform.infrastructure.kaggle_sdk_client as sdk
+
+    calls=[]
+    def fake_child(target,args,timeout):
+        calls.append((target,args,timeout))
+        return (True,{"ref":"verified-user/attempt"})
+    monkeypatch.setattr(sdk,"_bounded_child_call",fake_child)
+    import os
+    client=sdk.KaggleSdkAccountClient("verified-user","secret-token",connect_timeout=2,read_timeout=5)
+    assert client._http is None and client._api is None and client._raw_send is None
+    # Credentials stay explicit call arguments: never ambient process state.
+    assert "secret-token" not in os.environ.values()
+    assert client.save_kernel({"slug":"attempt"})=={"ref":"verified-user/attempt"}
+    assert len(calls)==1
+    target,args,timeout=calls[0]
+    assert target=="agent_platform.infrastructure.kaggle_sdk_client:_sdk_child_call"
+    assert args[0]=="verified-user" and args[1]=="secret-token"
+    assert args[2]=="save_kernel" and args[3]==({"slug":"attempt"},)
+    assert args[4]==(2,5) and timeout==20.0
+    client.close();client.close()
+    try:client.save_kernel({"slug":"attempt"})
+    except RuntimeError as exc:assert "closed" in str(exc)
+    else:raise AssertionError("a closed ordinary client cannot route another request")
+    assert len(calls)==1
+
+
+def test_ordinary_parent_client_stays_inert_in_a_cold_process_under_concurrent_construction():
+    """Concurrent coordinator threads must not race the vendor package import.
+
+    The vendor import graph is process-global state, so this runs in a cold
+    child interpreter: an audit hook records every vendor import attempt and
+    sockets fail hard before any thread starts. A non-direct parent must import
+    no vendor module, open no socket and raise nothing while constructing and
+    closing clients from several threads.
+    """
+    import os
+    import subprocess
+    import sys
+    import textwrap
+
+    root=Path(__file__).resolve().parents[2]
+    script=textwrap.dedent("""
+        import json,socket,sys,threading
+        attempts=[]
+        def audit(event,args):
+            if event=="import" and isinstance(args[0],str) and args[0].split(".")[0]=="kagglesdk":
+                attempts.append(args[0])
+        sys.addaudithook(audit)
+        def refuse(*args,**kwargs):
+            raise AssertionError("an ordinary parent client must not open a socket")
+        socket.socket=refuse
+        socket.create_connection=refuse
+        from agent_platform.infrastructure.kaggle_sdk_client import KaggleSdkAccountClient
+        built=[];errors=[]
+        def build():
+            try:
+                for _ in range(3):
+                    client=KaggleSdkAccountClient("verified-user","secret-token")
+                    client.close()
+                    built.append(1)
+            except BaseException as exc:
+                errors.append(type(exc).__name__+": "+str(exc)[:200])
+        threads=[threading.Thread(target=build) for _ in range(6)]
+        for thread in threads:thread.start()
+        for thread in threads:thread.join()
+        print(json.dumps({"vendor_import_attempts":attempts,
+                          "vendor_modules_loaded":sorted(m for m in sys.modules if m.split(".")[0]=="kagglesdk"),
+                          "clients":len(built),"errors":errors}))
+    """)
+    completed=subprocess.run([sys.executable,"-c",script],cwd=root,capture_output=True,text=True,
+                             timeout=180,env={**os.environ,"PYTHONPATH":str(root)})
+    assert completed.returncode==0,completed.stderr
+    payload=json.loads(completed.stdout.strip().splitlines()[-1])
+    assert payload["errors"]==[]
+    assert payload["clients"]==18
+    assert payload["vendor_import_attempts"]==[]
+    assert payload["vendor_modules_loaded"]==[]
 
 
 def test_kaggle_sdk_http_response_byte_limit_is_enforced_before_json_parse():
@@ -1250,3 +1332,176 @@ def test_inventory_exposes_launch_capability_only_for_verified_account_with_read
     unverified=LocalKaggleAccountInventory(tmp_path,identity_proof=lambda ref,user:False,
         launch_readiness=lambda ref:True).discover()[0]
     assert unverified["capabilities"]["remote_execution"]=="DISABLED_UNTIL_G1"
+
+
+def test_default_account_root_keeps_legacy_project_resolution_and_rejects_escapes(tmp_path):
+    import pytest
+    from agent_platform.apps.bootstrap import build_kaggle_gate
+
+    project=tmp_path/"project";project.mkdir()
+    token="KGAT_"+"f"*32
+    (project/"accounts.json").write_text(json.dumps({"accounts":{
+        "owner.txt":{"username":"owner","cookie_file":"../outside.json"},
+        "other.txt":{"username":"someone-else"}}}),encoding="utf-8")
+    (project/"owner.txt").write_text(token,encoding="utf-8")
+    (tmp_path/"outside.json").write_text('{"cookies":[]}',encoding="utf-8")
+
+    gate=build_kaggle_gate(project,project/"state"/"catalog.sqlite3")
+    # No configured root: the registry and credential root stay the project root.
+    assert gate.project_root==project.resolve()
+    assert gate.account_root==project.resolve()
+    assert gate.runtime_dir==(project/"state").resolve()
+    assert gate.credential("owner.txt","owner")["api_token"]==token
+    with pytest.raises(RuntimeError,match="does not match"):
+        gate.credential("other.txt","owner")
+    # A cookie reference that resolves outside the account root is dropped, never returned.
+    assert "cookie_file" not in gate.credential("owner.txt","owner")
+    with pytest.raises(RuntimeError) as mismatch:
+        gate.credential("owner.txt","intruder")
+    assert token not in str(mismatch.value) and "KGAT_" not in str(mismatch.value)
+
+
+def test_platform_resolves_configured_account_root_for_gate_inventory_and_cached_api(tmp_path, monkeypatch):
+    import pytest
+    from fastapi.testclient import TestClient
+    from agent_platform.apps.api.main import create_app
+    from agent_platform.apps.bootstrap import Platform
+    from agent_platform.apps.settings import Settings
+
+    project=Path(__file__).resolve().parents[2]
+    accounts=tmp_path/"owner-accounts";(accounts/"cookies").mkdir(parents=True)
+    token="KGAT_"+"e"*32
+    (accounts/"accounts.json").write_text(json.dumps({"accounts":{"iyppxm.txt":{
+        "alias":"iyppxm","username":"iyppmx","cookie_file":"cookies/iyppmx.json"}}}),encoding="utf-8")
+    (accounts/"iyppxm.txt").write_text(token,encoding="utf-8")
+    (accounts/"cookies"/"iyppmx.json").write_text('{"cookies":[]}',encoding="utf-8")
+
+    settings=Settings(catalog_path=tmp_path/"owner-state"/"catalog.sqlite3",kaggle_account_root=accounts)
+    platform=Platform(settings)
+    try:
+        # Source bundles keep the project root; only the account root moved.
+        assert platform.project_root==project.resolve()
+        assert platform.kaggle_account_root==accounts.resolve()
+        assert platform.kaggle_gate.project_root==project.resolve()
+        assert platform.kaggle_gate.account_root==accounts.resolve()
+        assert platform.accounts.inventory.root==accounts.resolve()
+        # Both consumers resolve the same configured owner root. Nothing here may
+        # assume what a developer's own project tree contains: a legitimate
+        # ignored legacy registry at the project root must not fail this test,
+        # and this test never reads or writes someone's real registry.
+        assert platform.kaggle_gate.account_root==platform.accounts.inventory.root
+        platform.kaggle_gate.record_verified_identity("iyppxm.txt","iyppmx",token,"iyppmx",True)
+        platform.initialize()
+        credential=platform.kaggle_gate.credential("iyppxm.txt","iyppmx")
+        assert credential["api_token"]==token
+        assert credential["cookie_file"]==str((accounts/"cookies"/"iyppmx.json").resolve())
+        granted=platform.accounts.list()
+        assert [(row["account_ref"],row["username"],row["alias"],row["state"]) for row in granted]==[
+            ("iyppxm.txt","iyppmx","iyppxm","IDENTITY_VERIFIED")]
+        assert granted[0]["capabilities"]["remote_execution"]=="DISABLED_UNTIL_G1"
+        assert granted[0]["required_action"]=="Smoke launch remains disabled until separately authorized"
+
+        def unexpected_call(*_args,**_kwargs):
+            raise AssertionError("a cached account GET must not read credentials or contact the provider")
+        monkeypatch.setattr(platform.kaggle_gate,"credential",unexpected_call)
+        monkeypatch.setattr(platform.accounts.inventory,"discover",unexpected_call)
+        with TestClient(create_app(platform=platform),base_url="http://127.0.0.1",
+                        client=("127.0.0.1",54321)) as http:
+            response=http.get("/v1/accounts")
+        assert response.status_code==200,response.text
+        assert [(row["account_ref"],row["username"]) for row in response.json()]==[("iyppxm.txt","iyppmx")]
+        assert token not in response.text and "KGAT_" not in response.text
+        assert str(accounts) not in response.text and "iyppmx.json" not in response.text
+    finally:
+        if platform._initialized:platform.close()
+
+
+def test_owner_gate_configure_status_and_verify_share_the_configured_account_root(tmp_path, monkeypatch):
+    import pytest
+    import agent_platform.infrastructure.kaggle_sdk_client as sdk
+    from agent_platform.apps.bootstrap import configure_kaggle_gate,kaggle_gate_status,verify_kaggle_account
+
+    project=Path(__file__).resolve().parents[2]
+    accounts=tmp_path/"owner-accounts";accounts.mkdir()
+    token="KGAT_"+"d"*32
+    (accounts/"accounts.json").write_text(json.dumps({"accounts":{"iyppxm.txt":{
+        "alias":"iyppxm","username":"iyppmx"}}}),encoding="utf-8")
+    (accounts/"iyppxm.txt").write_text(token,encoding="utf-8")
+    catalog=tmp_path/"owner-state"/"catalog.sqlite3"
+    calls=[]
+    class FakeClient:
+        def __init__(self,username,api_token):calls.append((username,api_token))
+        def identity(self):return {"username":"iyppmx","active":True}
+        def close(self):calls.append("closed")
+    monkeypatch.setattr(sdk,"KaggleSdkAccountClient",FakeClient)
+
+    # With no policy yet the status read is fail-closed and resolves no credential.
+    assert kaggle_gate_status(project,catalog,accounts)["credential_ready"] is False
+    verified=verify_kaggle_account(project,catalog,"iyppxm.txt",accounts)
+    assert (verified["verified"],verified["account_ref"],verified["username"])==(True,"iyppxm.txt","iyppmx")
+    assert token not in json.dumps(verified)
+    assert calls==[("iyppmx",token),"closed"]
+    policy=configure_kaggle_gate(project,catalog,"iyppxm.txt",account_root=accounts,enable=False)
+    assert policy["configured"] is True and policy["enabled"] is False
+    assert policy["account_ref"]=="iyppxm.txt" and policy["credential_ready"] is True
+    status=kaggle_gate_status(project,catalog,accounts)
+    assert status["credential_ready"] is True and status["identity_verified"] is True
+    assert status["account_ref"]=="iyppxm.txt" and status["max_runs"]==2 and status["used_runs"]==0
+    # Policy/runtime state stays under the configured data_dir, never in the account root.
+    assert (tmp_path/"owner-state"/"kaggle-smoke-policy.json").is_file()
+    assert not (accounts/"kaggle-smoke-policy.json").exists()
+    assert not (accounts/"kaggle-verified-identity.json").exists()
+    # The same owner action without the configured root fails closed instead of
+    # silently falling back to a different registry.
+    with pytest.raises(RuntimeError,match="registered username"):
+        configure_kaggle_gate(project,tmp_path/"other-state"/"catalog.sqlite3","iyppxm.txt")
+
+
+def test_gate_authorizes_source_from_the_project_root_not_the_account_root(tmp_path):
+    import hashlib
+    import pytest
+    from agent_platform.infrastructure.kaggle_gate import KaggleLaunchGate
+
+    project=tmp_path/"project";project.mkdir()
+    workload=project/"agent_platform"/"workloads";workload.mkdir(parents=True)
+    source=Path(__file__).resolve().parents[1]/"workloads"/"training_linear.py"
+    (workload/"training_linear.py").write_bytes(source.read_bytes())
+    digest=hashlib.sha256(source.read_bytes()).hexdigest()
+    accounts=tmp_path/"owner-accounts";accounts.mkdir()
+    token="KGAT_"+"c"*32
+    (accounts/"accounts.json").write_text(json.dumps({"accounts":{"owner.txt":{"username":"owner"}}}),encoding="utf-8")
+    (accounts/"owner.txt").write_text(token,encoding="utf-8")
+    runtime=tmp_path/"runtime"
+    gate=KaggleLaunchGate(runtime,project,accounts)
+    gate.record_verified_identity("owner.txt","owner",token,"owner",True)
+    gate.configure("owner.txt","owner",enable=True,launch_authorized=True,max_runs=1,
+                   max_runtime_seconds=600,max_package_bytes=900_000,target_python="3.12")
+    policy=json.loads(gate.path.read_text(encoding="utf-8"))
+    policy.update(runtime_probe_run_id="run_"+"0"*32,runtime_probe_manifest_sha256="b"*64)
+    gate._atomic_json(gate.path,policy)
+    gate._atomic_json(runtime/"kaggle-runtime-profile.json",{"account_ref":"owner.txt","username":"owner",
+        "python":"3.12","version":1,"requested_slug":"owner/ailab-"+"0"*32,"kernel_slug":"owner/ailab-"+"0"*32,
+        "actual_ref":"owner/ailab-"+"0"*32,"kernel_id":"91","script_version_id":91,"session_id":92,
+        "source_sha256":"a"*64,"run_id":policy["runtime_probe_run_id"],"manifest_sha256":"b"*64,
+        "result_sha256":"c"*64})
+    assert gate.status()["ready"] is True,gate.status()
+    assert gate.status()["target_python"]=="3.12"
+    manifest={"recipe":"training.linear_synthetic","notebook_type":"TRAINING","task_subtype":"Training",
+        "target_runtime":{"provider":"kaggle","python":"3.12"},
+        "source":{"path":"agent_platform/workloads/training_linear.py","sha256":digest},
+        "inputs":{"kind":"synthetic","files":[]},
+        "resource_limits":{"device":"cpu","timeout_seconds":600,"max_output_bytes":1_000_000},
+        "preflight":{"enabled":True},"dependencies":{"packages":[]},"source_files":[],"parent_run_id":None,
+        "evaluation":{"schema":"synthetic_mse","version":"1","metric":"mse","direction":"minimize",
+            "dataset":"synthetic","split":"held-out","scope":"one point","seed":17,
+            "synthetic_data_policy":"synthetic only"},
+        "config":{"steps":100,"seed":17,"step_delay_seconds":0.5}}
+    # The account root holds no workload source; the digest still resolves from the project root.
+    assert not (accounts/"agent_platform").exists()
+    gate.authorize("owner.txt","owner","run_"+"1"*32,1000,manifest,"b"*64)
+    assert gate.status()["remaining_runs"]==0
+    # Removing the workload source from the source root fails closed, proving which root was read.
+    empty=tmp_path/"empty-project";(empty/"agent_platform"/"workloads").mkdir(parents=True)
+    with pytest.raises(RuntimeError,match="synthetic training"):
+        KaggleLaunchGate(runtime,empty,accounts).authorize(
+            "owner.txt","owner","run_"+"2"*32,1000,manifest,"b"*64)

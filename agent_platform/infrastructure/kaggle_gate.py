@@ -15,9 +15,14 @@ from typing import Any
 
 
 class KaggleLaunchGate:
-    def __init__(self, runtime_dir: Path, project_root: Path) -> None:
+    def __init__(self, runtime_dir: Path, project_root: Path, account_root: Path | None = None) -> None:
         self.runtime_dir = runtime_dir.resolve()
         self.project_root = project_root.resolve()
+        # Source bundles stay under the project root. The registry and the
+        # account credential files may be configured to a separate owner
+        # directory; resolving here also canonicalizes any reparse point so the
+        # containment checks below compare against the real target.
+        self.account_root = Path(account_root).resolve() if account_root else self.project_root
         self.path = self.runtime_dir / "kaggle-smoke-policy.json"
         self.reservations = self.runtime_dir / "kaggle-smoke-reservations"
 
@@ -334,7 +339,9 @@ class KaggleLaunchGate:
     def credential(self, account_ref: str, username: str) -> dict[str, str]:
         if not self._safe_identity(account_ref):
             raise RuntimeError("Registered Kaggle account reference is invalid")
-        registry_path = self.project_root / "accounts.json"
+        if not self.account_root.is_dir():
+            raise RuntimeError("The configured Kaggle account root is not an existing directory")
+        registry_path = self.account_root / "accounts.json"
         try:
             registry = json.loads(registry_path.read_text(encoding="utf-8"))
             row = registry["accounts"][account_ref]
@@ -342,9 +349,9 @@ class KaggleLaunchGate:
             raise RuntimeError("Register the exact Kaggle account in the ignored local accounts.json file") from None
         if not isinstance(row, dict) or row.get("username") != username:
             raise RuntimeError("Local account metadata does not match this attempt's pinned Kaggle username")
-        token_path = (self.project_root / account_ref).resolve()
-        if token_path.parent != self.project_root or not token_path.is_file():
-            raise RuntimeError("The registered account token file is missing or outside the project")
+        token_path = (self.account_root / account_ref).resolve()
+        if token_path.parent != self.account_root or not token_path.is_file():
+            raise RuntimeError("The registered account token file is missing or outside the configured account root")
         try:
             raw = token_path.read_text(encoding="utf-8").strip()
         except (OSError, UnicodeError):
@@ -361,8 +368,8 @@ class KaggleLaunchGate:
         result={"api_token": token, "account_ref": account_ref, "username": username}
         cookie_ref=row.get("cookie_file")
         if isinstance(cookie_ref,str) and cookie_ref:
-            cookie_path=(self.project_root/cookie_ref).resolve()
-            if cookie_path.is_relative_to(self.project_root) and cookie_path.is_file():
+            cookie_path=(self.account_root/cookie_ref).resolve()
+            if cookie_path.is_relative_to(self.account_root) and cookie_path.is_file():
                 result["cookie_file"]=str(cookie_path)
         return result
 

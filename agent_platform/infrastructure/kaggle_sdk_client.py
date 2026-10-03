@@ -34,7 +34,20 @@ class KaggleSdkAccountClient:
         self._direct = _direct or client is not None
         self._username = username
         self._api_token = api_token
-        if client is None:
+        # An ordinary (non-direct) client is a pure request router: every
+        # operation below hands off to the spawned child, and the child owns the
+        # real vendor client and session. It therefore must not import the
+        # vendor package or build a session here, because several coordinator
+        # threads constructing clients concurrently would race the vendor
+        # package's first import, which CPython aborts as an import deadlock
+        # before any request is sent. Vendor objects exist only in the direct
+        # path: the child process, or an explicitly injected offline seam.
+        self._http = None
+        self._raw_send = None
+        if client is not None:
+            # Test seam for offline request-contract tests.
+            self._api = client
+        elif _direct:
             from kagglesdk.kaggle_env import KaggleEnv
             from kagglesdk.kaggle_http_client import KaggleHttpClient
             from kagglesdk.kernels.services.kernels_api_service import KernelsApiClient
@@ -52,10 +65,7 @@ class KaggleSdkAccountClient:
             self._raw_send=raw_send
             self._api = KernelsApiClient(http)
         else:
-            # Test seam for offline request-contract tests.
-            self._http = None
-            self._raw_send=None
-            self._api = client
+            self._api = None
 
     def save_kernel(self, request: dict[str, Any]) -> dict[str, Any]:
         self._ensure_open()

@@ -16,6 +16,9 @@ def environment(path: str = ".env.platform") -> dict[str, str]:
 @dataclass(frozen=True)
 class Settings:
     catalog_path: Path = field(default=Path(".runtime/platform/catalog.sqlite3"), repr=False)
+    # Optional separate owner directory holding accounts.json and the account
+    # credential files. None keeps the legacy project-root behaviour.
+    kaggle_account_root: Path | None = field(default=None, repr=False)
     busy_timeout_ms: int = 5000
     auth_mode: str = "local"
     local_user: str = "local-user"
@@ -54,8 +57,13 @@ class Settings:
         env = environment(str(root/".env.platform") if root else ".env.platform")
         catalog_path=Path(env.get("AGENT_CATALOG_PATH", ".runtime/platform/catalog.sqlite3"))
         if root and not catalog_path.is_absolute():catalog_path=root/catalog_path
+        account_root=env.get("AGENT_KAGGLE_ACCOUNT_ROOT", "").strip()
+        kaggle_account_root=Path(account_root) if account_root else None
+        if root and kaggle_account_root is not None and not kaggle_account_root.is_absolute():
+            kaggle_account_root=root/kaggle_account_root
         return cls(
             catalog_path=catalog_path,
+            kaggle_account_root=kaggle_account_root,
             busy_timeout_ms=int(env.get("AGENT_SQLITE_BUSY_TIMEOUT_MS", "5000")),
             auth_mode=env.get("AGENT_AUTH_MODE", "local"),
             local_user=env.get("AGENT_LOCAL_USER", "local-user"),
