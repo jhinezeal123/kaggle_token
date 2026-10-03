@@ -1,7 +1,7 @@
 """Small, app-managed SQLite migrations using only Python's sqlite3 module."""
 
 CATALOG_VERSION = 3
-WORKSPACE_VERSION = 8
+WORKSPACE_VERSION = 9
 
 
 def _migrate(connection, steps, target_version: int) -> None:
@@ -227,6 +227,52 @@ WORKSPACE_MIGRATIONS = [
         "CREATE INDEX tracking_metrics_by_run ON tracking_metrics(local_run_id,source,step,metric_key)",
         "CREATE INDEX tracking_artifacts_by_run ON tracking_artifacts(local_run_id,created_at)",
         "CREATE UNIQUE INDEX tracking_refresh_active ON jobs(json_extract(payload,'$.local_run_id')) WHERE kind='tracking.refresh' AND state IN ('pending','running')",
+    ],
+    [
+        """CREATE TABLE notion_mirror (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1)),
+            binding_version INTEGER NOT NULL DEFAULT 0 CHECK(binding_version>=0),
+            parent_page_id TEXT,
+            collection_marker TEXT,
+            collection_state TEXT NOT NULL DEFAULT 'DISABLED'
+                CHECK(collection_state IN ('DISABLED','CONFIGURED','QUEUED','CREATE_INTENT','READY','WAITING_USER','ERROR')),
+            database_id TEXT,
+            data_source_id TEXT,
+            database_url TEXT,
+            collection_job_id TEXT,
+            collection_create_attempted INTEGER NOT NULL DEFAULT 0 CHECK(collection_create_attempted IN (0,1)),
+            sync_state TEXT NOT NULL DEFAULT 'IDLE'
+                CHECK(sync_state IN ('IDLE','QUEUED','RUNNING','READY','ERROR')),
+            sync_requested_version INTEGER NOT NULL DEFAULT 0 CHECK(sync_requested_version>=0),
+            sync_processing_version INTEGER,
+            sync_acknowledged_version INTEGER NOT NULL DEFAULT 0 CHECK(sync_acknowledged_version>=0),
+            sync_job_id TEXT,
+            sync_cursor_created_at TEXT,
+            sync_cursor_run_id TEXT,
+            last_sync_at TEXT,
+            error_category TEXT,
+            required_action TEXT
+        )""",
+        """CREATE TABLE notion_run_mirrors (
+            binding_version INTEGER NOT NULL CHECK(binding_version>=1),
+            local_run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+            remote_page_id TEXT,
+            create_marker TEXT NOT NULL,
+            create_state TEXT NOT NULL CHECK(create_state IN ('PREPARED','CREATE_INTENT','UNCERTAIN','ACK')),
+            desired_version INTEGER NOT NULL CHECK(desired_version>=1),
+            desired_hash TEXT NOT NULL,
+            desired_snapshot TEXT NOT NULL CHECK(json_valid(desired_snapshot)),
+            acknowledged_version INTEGER,
+            acknowledged_hash TEXT,
+            state TEXT NOT NULL CHECK(state IN ('PENDING','RUNNING','SYNCED','WAITING_USER','ERROR')),
+            error_category TEXT,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(binding_version,local_run_id),
+            UNIQUE(binding_version,create_marker),
+            UNIQUE(binding_version,remote_page_id)
+        )""",
+        "CREATE INDEX notion_run_mirrors_state ON notion_run_mirrors(binding_version,state,updated_at)",
     ],
 ]
 

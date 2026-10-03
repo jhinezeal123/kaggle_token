@@ -21,6 +21,7 @@ class Settings:
     local_user: str = "local-user"
     github_client_id: str = ""
     github_client_secret: str = field(default="", repr=False)
+    notion_api_token: str = field(default="", repr=False)
     github_allowed_logins: tuple[str, ...] = ()
     public_url: str = "http://127.0.0.1:8780"
     codex_cli_enabled: bool = False
@@ -60,6 +61,7 @@ class Settings:
             local_user=env.get("AGENT_LOCAL_USER", "local-user"),
             github_client_id=env.get("AGENT_GITHUB_CLIENT_ID", ""),
             github_client_secret=env.get("AGENT_GITHUB_CLIENT_SECRET", ""),
+            notion_api_token=env.get("AGENT_NOTION_TOKEN", ""),
             github_allowed_logins=tuple(x.strip().lower() for x in env.get("AGENT_GITHUB_ALLOWED_LOGINS", "").split(",") if x.strip()),
             public_url=env.get("AGENT_PUBLIC_URL", "http://127.0.0.1:8780").rstrip("/"),
             codex_cli_enabled=env.get("AGENT_CODEX_CLI_ENABLED", "false").lower() == "true",

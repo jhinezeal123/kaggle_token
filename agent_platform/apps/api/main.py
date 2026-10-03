@@ -23,7 +23,7 @@ from agent_platform.execution.bundle import RECIPES, load_verified, sha256
 from agent_platform.domain.enums import RunStatus
 from agent_platform.ports.errors import ApplicationError, ConflictError, NotFoundError, PermissionDeniedError
 from .auth import Actor, GitHubIdentity, actor, router as auth_router
-from .schemas import AskCreate, AccountRefreshCreate, CommentCreate, ExperimentCreate, MemberGrant, ResumeCreate, RunCreate, TrackingBindCreate, WorkspaceConfigUpdate, WorkspaceCreate
+from .schemas import AskCreate, AccountRefreshCreate, CommentCreate, ExperimentCreate, MemberGrant, NotionConfigure, NotionInitialize, NotionSync, ResumeCreate, RunCreate, TrackingBindCreate, WorkspaceConfigUpdate, WorkspaceCreate
 
 logger = logging.getLogger(__name__)
 
@@ -224,6 +224,29 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     def put_workspace_config(workspace_id: str, body: WorkspaceConfigUpdate, request: Request, who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who, write=True)
         return rt.workbench.save_config(body.model_dump())
+
+    @app.get("/v1/workspaces/{workspace_id}/notion")
+    def get_notion_mirror(workspace_id: str, request: Request, who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who)
+        return jsonable_encoder(rt.notion.status())
+
+    @app.put("/v1/workspaces/{workspace_id}/notion")
+    def configure_notion_mirror(workspace_id: str, body: NotionConfigure, request: Request,
+                                who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who, owner=True)
+        return jsonable_encoder(rt.notion.configure(body.parent_page_id))
+
+    @app.post("/v1/workspaces/{workspace_id}/notion/initialize", status_code=202)
+    def initialize_notion_mirror(workspace_id: str, body: NotionInitialize, request: Request,
+                                 who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who, owner=True)
+        return jsonable_encoder(rt.notion.initialize(confirm_absent=body.confirm_absent))
+
+    @app.post("/v1/workspaces/{workspace_id}/notion/sync", status_code=202)
+    def sync_notion_mirror(workspace_id: str, body: NotionSync, request: Request,
+                           who: Actor = Depends(actor)):
+        rt, _ = scoped(request, workspace_id, who, owner=True)
+        return jsonable_encoder(rt.notion.request_sync(confirm_absent_run_id=body.confirm_absent_run_id))
 
     @app.post("/v1/workspaces/{workspace_id}/requests", status_code=202)
     def create_request(workspace_id: str, body: AskCreate, request: Request, background: BackgroundTasks,

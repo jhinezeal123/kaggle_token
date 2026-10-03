@@ -328,7 +328,7 @@ def test_workspace_v6_database_migrates_request_idempotency_on_temporary_file(tm
                            (old_payload["id"],old_payload["workspace_id"],old_payload["created_at"],old_payload["updated_at"],json.dumps(old_payload,sort_keys=True)))
         connection.commit()
         schema.migrate_workspace(connection)
-        assert connection.execute("PRAGMA user_version").fetchone()[0]==8
+        assert connection.execute("PRAGMA user_version").fetchone()[0]==schema.WORKSPACE_VERSION
         columns={row[1] for row in connection.execute("PRAGMA table_info(requests)")}
         assert "idempotency_key" in columns
         indexes={row[1] for row in connection.execute("PRAGMA index_list(requests)")}
@@ -339,6 +339,43 @@ def test_workspace_v6_database_migrates_request_idempotency_on_temporary_file(tm
         with pytest.raises(sqlite3.IntegrityError):
             connection.execute("INSERT INTO requests(id,workspace_id,created_at,updated_at,payload,idempotency_key) VALUES(?,?,?,?,?,?)",
                                ("req_duplicate","ws_migration","2026-10-02T00:00:00+00:00","2026-10-02T00:00:00+00:00",json.dumps({"id":"req_duplicate"}),"same-key"))
+
+
+def test_workspace_v8_database_migrates_notion_mirror_without_losing_runs_jobs_or_events(tmp_path):
+    import json
+    path = tmp_path / "workspace-v8.sqlite3"
+    run_payload = {"id": "run_before_v9", "status": "SUCCEEDED", "version": 4}
+    event_payload = {"event": "run.completed", "run_id": "run_before_v9"}
+    job_payload = {"run_id": "run_before_v9", "kind": "inspect"}
+    created_at = "2026-10-01T00:00:00+00:00"
+    with closing(sqlite3.connect(path)) as connection:
+        schema.migrate_workspace(connection, target_version=8)
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
+        connection.execute(
+            "INSERT INTO experiments(id,workspace_id,status,created_at,version,payload) VALUES(?,?,?,?,?,?)",
+            ("exp_before_v9", "ws_migration", "READY", created_at, 1, json.dumps({"id": "exp_before_v9"})),
+        )
+        connection.execute(
+            "INSERT INTO runs(id,workspace_id,experiment_id,status,created_at,version,request_key,payload) VALUES(?,?,?,?,?,?,?,?)",
+            ("run_before_v9", "ws_migration", "exp_before_v9", "SUCCEEDED", created_at, 4, None, json.dumps(run_payload)),
+        )
+        connection.execute(
+            "INSERT INTO events(id,workspace_id,event_type,aggregate_type,aggregate_id,actor_id,created_at,payload) VALUES(?,?,?,?,?,?,?,?)",
+            ("evt_before_v9", "ws_migration", "run.completed", "run", "run_before_v9", "owner", created_at, json.dumps(event_payload)),
+        )
+        connection.execute(
+            "INSERT INTO jobs(id,kind,payload,state,attempts,available_at,last_error) VALUES(?,?,?,?,?,?,?)",
+            ("job_before_v9", "inspect", json.dumps(job_payload), "pending", 1, created_at, "preserve"),
+        )
+        connection.commit()
+        schema.migrate_workspace(connection)
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert json.loads(connection.execute("SELECT payload FROM runs WHERE id='run_before_v9'").fetchone()[0]) == run_payload
+        assert json.loads(connection.execute("SELECT payload FROM events WHERE id='evt_before_v9'").fetchone()[0]) == event_payload
+        job = connection.execute("SELECT kind,payload,state,attempts,last_error FROM jobs WHERE id='job_before_v9'").fetchone()
+        assert tuple(job) == ("inspect", json.dumps(job_payload), "pending", 1, "preserve")
+        notion_tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert {"notion_mirror", "notion_run_mirrors"} <= notion_tables
 
 
 def test_missing_ready_workspace_is_not_recreated_empty(platform, tmp_path):

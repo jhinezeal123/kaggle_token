@@ -55,6 +55,18 @@ class WorkspaceConfigUpdate(Payload):
     data: dict[str, Any] = Field(default_factory=dict)
     evaluation: dict[str, Any] = Field(default_factory=dict)
 
+
+class NotionConfigure(Payload):
+    parent_page_id: str = Field(min_length=36, max_length=36)
+
+
+class NotionInitialize(Payload):
+    confirm_absent: bool = False
+
+
+class NotionSync(Payload):
+    confirm_absent_run_id: str | None = Field(default=None, min_length=1, max_length=100)
+
 class AskCreate(Payload):
     text: str = Field(min_length=1, max_length=16000)
     task_kind: Literal["TRAINING", "EDA", "Processing", "Testing", "Other"] = "TRAINING"

@@ -119,6 +119,21 @@ class RunRepository(_VersionedRepository):
             rows = connection.execute(sql, values).fetchall()
         return [decode(Run, row["payload"]) for row in rows]
 
+    def list_page(self, *, after=None, limit=25):
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("Run page size must be between 1 and 100")
+        sql = "SELECT payload FROM runs WHERE workspace_id=?"
+        values: tuple = (self.session.workspace_id,)
+        if after is not None:
+            created_at, run_id = after
+            sql += " AND (created_at>? OR (created_at=? AND id>?))"
+            values += (created_at, created_at, run_id)
+        sql += " ORDER BY created_at,id LIMIT ?"
+        values += (limit,)
+        with self.session.connection() as connection:
+            rows = connection.execute(sql, values).fetchall()
+        return [decode(Run, row["payload"]) for row in rows]
+
 
 class CommentRepository:
     def __init__(self, session):

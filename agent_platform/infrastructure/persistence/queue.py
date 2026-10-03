@@ -18,6 +18,7 @@ def _job(row):
         id=row["id"], kind=row["kind"], payload=json.loads(row["payload"]),
         attempts=row["attempts"], available_at=datetime.fromisoformat(row["available_at"]),
         last_error=row["last_error"], lease_token=row["lease_token"],
+        leased_until=datetime.fromisoformat(row["leased_until"]) if row["leased_until"] else None,
     )
 
 
@@ -175,11 +176,17 @@ class JobQueue:
     def renew(self, job):
         self._complete(job, state="running", renew_until=utcnow() + timedelta(seconds=self.lease_seconds))
 
-    def fail(self, job, error, *, retry=True):
+    def fail(self, job, error, *, retry=True, retry_after_seconds=None):
         # A submit may have reached an external provider before the worker
         # failed or lost its lease. Retrying here could create a duplicate run.
         if job.kind in {"run.submit", "tracking.refresh"}:
             retry = False
         retry = retry and job.attempts < self.max_attempts
-        available = utcnow() + timedelta(seconds=min(2 ** job.attempts, 60)) if retry else None
+        if retry_after_seconds is not None:
+            if type(retry_after_seconds) is not int:
+                raise ValueError("Retry delay must be an integer number of seconds")
+            delay = min(max(1, retry_after_seconds), 3600)
+        else:
+            delay = min(2 ** job.attempts, 60)
+        available = utcnow() + timedelta(seconds=delay) if retry else None
         self._complete(job, state="pending" if retry else "failed", error=error, available_at=available)

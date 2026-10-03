@@ -72,6 +72,11 @@ def parser():
     cancel=run.add_parser("cancel"); cancel.add_argument("run_id")
     note=run.add_parser("note"); note.add_argument("run_id"); note.add_argument("text")
     comment=run.add_parser("comment"); comment.add_argument("run_id"); comment.add_argument("text")
+    notion=sub.add_parser("notion").add_subparsers(dest="action",required=True)
+    notion.add_parser("status")
+    notion_configure=notion.add_parser("configure");notion_configure.add_argument("parent_page_id")
+    notion_initialize=notion.add_parser("initialize");notion_initialize.add_argument("--confirm-absent",action="store_true")
+    notion_sync=notion.add_parser("sync");notion_sync.add_argument("--confirm-absent-run")
     serve=sub.add_parser("serve"); serve.add_argument("--host", default="127.0.0.1"); serve.add_argument("--port", type=int, default=8780)
     return p
 
@@ -155,6 +160,13 @@ def main(argv=None):
             if args.action == "list": result=client.call("GET", "/v1/accounts")
             elif args.action == "refresh": result=client.call("POST", "/v1/accounts/refresh", {"account_ref":args.account_ref})
             else: result=client.call("GET", "/v1/accounts/refresh/"+quote(args.job_id,safe=""))
+        elif args.group == "notion":
+            if not workspace: raise RuntimeError("Select a workspace with 'workspace use <id>' or --workspace")
+            path=client.scope(workspace)+"/notion"
+            if args.action == "status": result=client.call("GET",path)
+            elif args.action == "configure": result=client.call("PUT",path,{"parent_page_id":args.parent_page_id})
+            elif args.action == "initialize": result=client.call("POST",path+"/initialize",{"confirm_absent":args.confirm_absent})
+            else: result=client.call("POST",path+"/sync",{"confirm_absent_run_id":args.confirm_absent_run})
         elif args.group == "workspace":
             if args.action == "list": result=client.call("GET", "/v1/workspaces")
             elif args.action == "create": result=client.call("POST", "/v1/workspaces", {"name":args.name,"slug":args.slug,"description":args.description})

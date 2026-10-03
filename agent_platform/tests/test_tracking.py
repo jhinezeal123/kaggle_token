@@ -70,7 +70,7 @@ def test_workspace_v7_migration_preserves_rows_and_adds_tracking_tables(tmp_path
         connection.commit()
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
         schema.migrate_workspace(connection)
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == schema.WORKSPACE_VERSION
         assert connection.execute("SELECT id,status FROM runs WHERE id='run_saved'").fetchone()[:] == ("run_saved", "QUEUED")
         assert connection.execute("SELECT last_error FROM jobs WHERE id='old-job'").fetchone()[0] == "preserve"
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}

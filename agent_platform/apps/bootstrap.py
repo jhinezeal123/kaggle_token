@@ -1,6 +1,7 @@
 """Production composition root: selects concrete stdlib SQLite adapters."""
 
 from dataclasses import dataclass
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import json
 import logging
@@ -21,6 +22,7 @@ from agent_platform.application.workspace_service import WorkspaceService
 from agent_platform.application.research_service import ResearchService
 from agent_platform.application.markdown_report import MarkdownReportExporter
 from agent_platform.application.tracking_service import TrackingService
+from agent_platform.application.notion_mirror import NotionMirrorService
 from agent_platform.infrastructure.agent_runtime import CodexCliRuntime
 from agent_platform.domain.events import DomainEvent
 from agent_platform.domain.enums import RunStatus
@@ -43,9 +45,13 @@ from agent_platform.infrastructure.persistence.repositories import (
 from agent_platform.infrastructure.persistence.session import SQLiteSession
 from agent_platform.infrastructure.persistence.workbench import WorkbenchStore
 from agent_platform.infrastructure.persistence.tracking_cache import SQLiteTrackingCache
+from agent_platform.infrastructure.persistence.notion_mirror import SQLiteNotionMirrorStore
+from agent_platform.infrastructure.notion_transport import NotionHttpTransport
 from agent_platform.infrastructure.wandb_reader import WandbSdkProcessReader
 
 logger = logging.getLogger(__name__)
+_NOTION_JOB_MAX_SECONDS = 50.0
+_NOTION_JOB_FINALIZATION_MARGIN_SECONDS = 10.0
 
 
 def build_backup_adapter() -> LocalBackup:
@@ -188,6 +194,7 @@ class WorkspaceRuntime:
     execution: RunExecutionService
     research: ResearchService
     tracking: TrackingService
+    notion: NotionMirrorService
 
 
 class _WorkspaceEvents:
@@ -238,6 +245,11 @@ class Platform:
         # owner-created tracking.refresh job when this default-off flag is on.
         self.tracking_reader = WandbSdkProcessReader(enabled=settings.wandb_reader_enabled)
         self.tracking_readiness = self.tracking_reader.readiness()
+        # The adapter holds only the process-memory token. It creates no HTTP
+        # client until a durable Notion job enters its isolated worker lane.
+        self.notion_transport = NotionHttpTransport(settings.notion_api_token)
+        self._notion_worker: Thread | None = None
+        self._notion_worker_lock = Lock()
         self._tracking_worker: Thread | None = None
         self._tracking_worker_lock = Lock()
         self._account_workers: dict[str, Thread] = {}
@@ -294,7 +306,8 @@ class Platform:
                                    authorized_profile=authorized_profile,max_minutes_cap=self.settings.codex_max_minutes,
                                    max_repair_cap=self.settings.codex_max_repairs)
         tracking = TrackingService(SQLiteTrackingCache(session), self.tracking_reader, self.tracking_readiness)
-        return WorkspaceRuntime(session, experiments, runs, collaboration, events, jobs, run_repo, workbench, execution, research, tracking)
+        notion = NotionMirrorService(workspace_id, SQLiteNotionMirrorStore(session, jobs), self.notion_transport, run_repo)
+        return WorkspaceRuntime(session, experiments, runs, collaboration, events, jobs, run_repo, workbench, execution, research, tracking, notion)
 
     def close(self):
         self._stopping = True
@@ -307,6 +320,8 @@ class Platform:
             workers.extend(self._account_workers.values())
         with self._remote_monitor_lock:
             workers.extend(self._remote_monitor_workers.values())
+        if self._notion_worker is not None:
+            workers.append(self._notion_worker)
         if self._tracking_worker is not None:
             workers.append(self._tracking_worker)
         for worker in workers:
@@ -463,6 +478,36 @@ class Platform:
                         except Exception:
                             pass
                     break
+        # Notion calls use a separate single-worker lane so API status reads,
+        # local notebook submissions and cancellation never wait on HTTP.
+        with self._notion_worker_lock:
+            if self._notion_worker is not None and not self._notion_worker.is_alive():
+                self._notion_worker = None
+            if self._notion_worker is None:
+                for workspace_id in self.catalog.ready_workspace_ids():
+                    try:
+                        notion_runtime = self.workspace(workspace_id)
+                        notion_job = notion_runtime.jobs.dequeue(kind="notion.collection.initialize")
+                        if notion_job is None:
+                            notion_job = notion_runtime.jobs.dequeue(kind="notion.runs.sync")
+                    except Exception:
+                        continue
+                    if notion_job is None:
+                        continue
+                    worker = Thread(
+                        target=self._process_notion_job, args=(notion_runtime, notion_job),
+                        name=f"ailab-notion-{notion_job.kind.rsplit('.', 1)[-1]}", daemon=False,
+                    )
+                    self._notion_worker = worker
+                    try:
+                        worker.start()
+                    except BaseException:
+                        self._notion_worker = None
+                        try:
+                            notion_runtime.jobs.fail(notion_job, "NOTION_WORKER_START_FAILED", retry=False)
+                        except Exception:
+                            pass
+                    break
         with self._account_workers_lock:
             self._account_workers={key:value for key,value in self._account_workers.items() if value.is_alive()}
             account_slots=max(0,2-len(self._account_workers))
@@ -505,6 +550,30 @@ class Platform:
                 runtime.jobs.fail(job, "Bounded tracking refresh failed; inspect cached sync category", retry=False)
         except Exception:
             logger.warning("Tracking refresh settlement failed; restart recovery will quarantine its cache state")
+
+    @staticmethod
+    def _process_notion_job(runtime, job):
+        remaining_lease = 0.0
+        if job.leased_until is not None:
+            remaining_lease = (job.leased_until - datetime.now(timezone.utc)).total_seconds()
+        budget = min(_NOTION_JOB_MAX_SECONDS,
+                     max(0.0, remaining_lease - _NOTION_JOB_FINALIZATION_MARGIN_SECONDS))
+        scope_factory = getattr(runtime.notion_transport, "job_scope", None)
+        scope = scope_factory(budget) if scope_factory else nullcontext()
+        with scope:
+            outcome = runtime.notion.process_job(job)
+        try:
+            if outcome.retry:
+                runtime.jobs.fail(
+                    job, outcome.category or "NOTION_RETRYABLE", retry=True,
+                    retry_after_seconds=outcome.retry_after_seconds,
+                )
+            elif outcome.category:
+                runtime.jobs.fail(job, outcome.category, retry=False)
+            else:
+                runtime.jobs.ack(job)
+        except Exception:
+            logger.warning("Notion job settlement failed; durable mirror state remains available for recovery")
 
     def _spawn_monitor(self,runtime,run_id,handle,job,manifest_sha256,bundle_ref):
         key="resume:"+run_id

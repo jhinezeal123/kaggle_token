@@ -94,6 +94,8 @@ def test_scheduler_health_distinguishes_unknown_failure_recovery_stale_and_stopp
 
 
 def test_workspace_health_is_scoped_redacted_and_reads_only_cached_account_state(platform):
+    # Seed deterministic account-job state before the live scheduler can claim it.
+    platform.scheduler.stop()
     first = platform.workspaces.create(name="Health A", slug="health-a", actor_id="local-user")
     second = platform.workspaces.create(name="Health B", slug="health-b", actor_id="local-user")
     first_runtime = platform.workspace(first.id)
@@ -175,6 +177,8 @@ def test_workspace_health_requires_workspace_owner_and_marks_missing_database_un
 
     missing_workspace = platform.workspaces.create(name="Missing Health DB", slug="missing-health-db", actor_id="local-user")
     database = platform.catalog.workspace_path(missing_workspace.id)
+    # Keep the coordinator from opening the file during this deliberate missing-file probe.
+    platform.scheduler.stop()
     database.unlink()
     with _client(platform, base_url="https://team.example") as client:
         client.cookies.set(SESSION_COOKIE, owner_session, domain="team.example", path="/")
