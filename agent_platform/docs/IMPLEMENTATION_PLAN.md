@@ -1085,3 +1085,75 @@ native run budget stands at max_runs=1, used=1, remaining=0. No historical state
 Desktop QA is browser automation against a fixture app, not a production deployment. Macro milestones
 M3, M4 and M5 remain unchecked. No credentials were read or printed, no vendor API was called, no
 native agent CLI ran and no Kaggle session operation was used for this evidence.
+
+N2 bounded Notion log-delta checkpoint, 2026-10-03 (temporary SQLite, real local app, fixture provider transport; based on published `0bca07156edee64f06ad3d8946f83773b65b1c94`):
+
+- **Scope delivered.** A bounded automatic log-delta producer now runs on the single existing fair
+  Notion lane (no new lane, service, table, column, index or migration — workspace schema stays at
+  version 10, and catalog, backup/export and the frozen N1 core files are untouched). The scoped
+  `logs-status` / `logs-sync` / `logs-confirm-absent` surface is exposed through the real API and the
+  scoped CLI, status is served from cached state only, and the desktop panel is one collapsed
+  `<details>` nested inside the existing run-mirror panel, reading the scoped GET with guarded polling
+  (3 s active, 10 s idle, paused while hidden, one GET in flight per scope, every response fenced by a
+  WS+RUN scope and a generation) and giving immediate action feedback on the owner write.
+- **Preserved N1 behaviour.** Redaction of mirrored deltas, durable pending pins, readback of the
+  acknowledged cursor and the explicit uncertainty-recovery path are unchanged; the recovery action
+  still requires an explicitly checked box plus a bounded reason and still says that confirming queues
+  one new durable attempt on the same pinned batch.
+- **Source.** `96dce51` (N2 core), `f06db08` (app lane, scoped API/CLI, desktop panel), `ff3dd78`
+  (full-app integration QA), `fa805c1` (QA gap fix), `a41e54c` (doc evidence), `50d9f36` (whitespace
+  trim) on top of `0bca0715`; every file the N2 commits own is byte-identical to its pre-rebase
+  revision (15/15 by git blob id), `App.tsx`, `test_tracking.py`, `desktop_qa_connection_state.py` and
+  the three CP2 docs are byte-identical to the published base, and the protected production diff is
+  empty. `git diff --check` passes.
+- **Combined backend suite, once on the frozen source:**
+  `python -m pytest agent_platform/tests -q -rf -p no:cacheprovider` →
+  **516 passed, 4 skipped, 1 warning in 382.13 s**, real OS **exit 0**. The four skips remain unpassed:
+  accounts symlink (`OSError`), backup symlink (`WinError 1314`), the optional exact-pinned W&B SDK
+  contract (SDK absent) and the POSIX-only workbench process-group containment
+  (`skipif os.name == "nt"`). Two neighbouring tests that could look like skips actually passed here
+  (Windows-junction rejection and the Job-Object exact-child-tree exit).
+- **Legacy self-checks:** `python test_sessions.py` → `OK (0 fail)` and `python test_proxy_pool.py` →
+  `PASS: lan thu lai dung ket noi MOI, ca chong chet da bi don`, both real OS exit 0, both mock/internal
+  only — the `--live` path is unreachable without an explicit flag and was not used.
+- **Combined React build:** `npm run build` in `agent_platform/frontend` → exit 0,
+  `dist/assets/index-BIjFOm34.js` sha256 `24703b06b4bc3b8de983ebb399ffb6a3c88aa4388a6ec001fa5e84fbfee0cca3`
+  (240.14 kB), `dist/assets/index-PeKKBnG4.css` `9ac0c8546ce9174d5fe9a5c0f13aabf6b833dfba230e86e7fdd772523e0de8f4`
+  (unchanged from the pre-rebase build) and `dist/index.html`
+  `41e2b58477436c06a913cce83e64f6ed7131bf625ddcb422d22d5d542b215a1d`.
+- **Full-app headless smoke, once on that build:**
+  `python -m agent_platform.tests.desktop_qa_notion_logs_integration --shots <dir>` →
+  **94 checks, 0 failed** (owner 30 / roles 45 / switch 19), OS exit 0, 52.51 s, runner PID 19064, source
+  HEAD `ff3dd78`. It serves the built frontend from the real app on loopback over a real temporary
+  SQLite catalog plus real per-workspace SQLite files with the vendor adapter offline (0 calls) and the
+  coordinator loop never started, and it proves from the live DOM that the log section is nested inside
+  the run-mirror panel and nowhere else (`mirror_panels 1, log_panels 1, document_log_panels 1,
+  inside_mirror true, open false`), that the owner write reaches the real route with 202 and leaves
+  exactly one durable `notion.logs.sync` job for that run, that a member, a viewer and a workspace owner
+  without the integration capability each see cached state with no write control and are refused 403 by
+  a direct POST **with and without the configured Origin** (job table and both cached rows unchanged),
+  and that switching run/workspace moves the panel with the selection. The 32 isolated component/race
+  checks from the earlier panel run were **not** repeated because the panel blob is unchanged
+  (`1cf2524c2c92e386ca605480eb9888798903b0e9`).
+- **Correction recorded.** An earlier composition claim said the member/viewer/capability-less-owner
+  refusals were proven "with the configured origin too"; in fact only the `sync` POST carried an
+  `Origin` variant, so a `confirm-absent` 403 could have come from the origin guard rather than the
+  authorization check. Three checks now send the same bounded `confirm-absent` write with the
+  configured Origin per identity (91 → 94 checks). The product code was not changed for this.
+- **Receipt limitations, stated plainly.** Real OS exit codes were recovered with kernel handles
+  (`OpenProcess`/`GetExitCodeProcess`) opened while the suite was live, because Windows PowerShell 5.1
+  `Start-Process -PassThru` returns an empty `.ExitCode`; the legacy self-checks were invoked twice for
+  that same reason (attempt 1 stdout, attempt 2 exit code, both agreeing). The final smoke overwrote the
+  pre-rebase report JSON and screenshots at the same paths, so the pre-rebase totals (91 checks, 39.8 s,
+  exit 0) survive only in `_n2_receipts/integration_all.txt`. The whitespace trim that closed the two
+  `git diff --check` findings is proven identical modulo whitespace (non-whitespace byte delta 0), so
+  the accepted suite and smoke were deliberately not re-run for formatting.
+- **Open gates (unchanged, not claimed).** No live Notion log-delta round trip was performed or is
+  claimed: the provider adapter is an offline fixture and no Notion or Kaggle traffic occurred. No
+  inbound team comments or Notion Notes handling and no general training-proposal completion is claimed.
+  No real Tailscale Serve run and no two-device proof — identity is exercised through the injected
+  header in fixture-based tests only, and the second-device gate remains deferred by the owner. Macro
+  milestones M3, M4 and M5 remain unchecked, the frozen live-Kaggle cancellation/checkpoint statements
+  above stand unchanged, and the native run budget remains max_runs=1, used=1, remaining=0. The local
+  preview at 8781 and the frozen services were not touched, no credentials were read or printed, and no
+  vendor API was called for this checkpoint.
