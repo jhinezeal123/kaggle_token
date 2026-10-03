@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 
 from agent_platform.apps.bootstrap import Platform
 from agent_platform.apps.settings import Settings, tailscale_actor_id
+from agent_platform.application.research_execution_reports import ResearchExecutionReports, parse_execution_cursor
 from agent_platform.execution.bundle import RECIPES, load_verified, sha256
 from agent_platform.domain.enums import RunStatus
 from agent_platform.ports.errors import ApplicationError, ConflictError, NotFoundError, PermissionDeniedError
@@ -500,6 +501,29 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     def get_request(workspace_id: str, request_id: str, request: Request, who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who)
         return jsonable_encoder(rt.workbench.get_request(workspace_id,request_id))
+
+    @app.get("/v1/workspaces/{workspace_id}/requests/{request_id}/executions")
+    def request_executions(workspace_id: str, request_id: str, request: Request,
+                           reference_run_id: str | None = Query(None, max_length=120),
+                           after: str | None = Query(None, max_length=200),
+                           limit: int = Query(25, ge=1, le=100),
+                           who: Actor = Depends(actor)):
+        """Measured structured facts about the runs approved from one request.
+
+        Strictly read-only: it is derived from the persisted run rows whose
+        frozen provenance pins this request plus their collected evidence. The
+        request's own proposal report and stages are returned unchanged, and no
+        provider, agent, job, event or database write can happen here. An
+        unknown or cross-workspace reference run is a 404 before any detail.
+        """
+        rt, _ = scoped(request, workspace_id, who)
+        try:
+            cursor = parse_execution_cursor(after)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        report = ResearchExecutionReports(workspace_id, rt.workbench, rt.run_repository, rt.workbench).build(
+            request_id, reference_run_id=reference_run_id, after=cursor, limit=limit)
+        return jsonable_encoder(report)
 
     @app.post("/v1/workspaces/{workspace_id}/requests/{request_id}/run", status_code=202)
     def approve_proposal_run(workspace_id: str, request_id: str, body: ResearchProposalRunCreate, request: Request,
