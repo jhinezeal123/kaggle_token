@@ -120,4 +120,56 @@ Processing runner reference serializes to the same bytes
 `ports/research_outputs.py`, plus the new `tests/test_proposal_training_runs.py`. The source-review
 follow-up adds the opt-in checkpoint requirement in `execution/bundle.py` + `execution/runner.py` and
 the contract-field validation in `application/research_service.py`, with its cases in the same test
-module.
+module. The multi-checkpoint follow-up changes only `execution/runner.py` (every declared record is
+validated) plus its two cases in that module and this document.
+
+## Local integration onto `89d41ed` (final combined evidence)
+
+The three Training commits were rebased onto the verified next base
+`89d41ed1a2ab74b496cade461ceebb5de3b55ccd` (tree `b97b7e4641c673c5bfdd46cf5a9b37aa7becaea0`, N2's
+published checkpoint; `origin/main` already pointed there, so no fetch was needed). The replay was
+clean — no conflict, no guessed resolution — and the branch tip after the replay is
+`e3f541a30223ffb47c6140675b5680acd01f204e` (tree `34b0eb3207042a9d40b3f513ccc58fdce4935f62`) before
+this evidence commit.
+
+Outside-delta preservation was checked byte-for-byte, not by inspection:
+
+- The eight files N2 did not touch are identical to the reviewed pre-rebase blobs (git blob ids equal:
+  `bbc45b2f…` research_service, `535655c0…` run_execution_service, `b9744b32…` bundle,
+  `6dfec281…` runner, `5bf1bd1e…` bundle_store, `e475b2dd…` research_outputs, `60418e9f…` tests,
+  `99528482…` this document).
+- `apps/api/main.py` is the only intersecting file (N2 changed lines 24 and 628, this slice changed
+  407 and 576). The changed-line set of the rebased `main.py` delta is identical to the pre-rebase one
+  (0 differences) and N2's Notion log-command symbols are still present, so neither side was dropped.
+- `git diff --name-status <base> HEAD` lists exactly this slice's nine files, and
+  `git diff --check <base> HEAD` exits 0. The ETC runner reference is byte-identical
+  (`sha256 4F6EA8D387ABFEB9D5F1C7E2BFED72C25912D23A9220A962D7F5BB3964BADEDF`, 1864 bytes).
+
+Full platform suite, run once on the frozen rebased source through a guarded runner
+(`python -m pytest agent_platform/tests`, Python 3.12.3, pytest 8.4.2, direct child process with
+recorded pid 16344 and creation time `1791046759.24`, 900 s deadline, actual OS exit code, single
+explicit UTF-8 receipt): **555 passed, 4 skipped, 1 warning in 414.97 s, exit code 0** — no
+regression, no duplicate run (`full-platform-suite.txt`), recorded against HEAD
+`e3f541a30223ffb47c6140675b5680acd01f204e` / tree `34b0eb3207042a9d40b3f513ccc58fdce4935f62` with a
+clean working tree. The single warning is the pre-existing Starlette/httpx deprecation notice
+from `fastapi.testclient`.
+
+The four skips are environment-gated and unpassed, identified with their real reasons by a targeted
+five-test run (`skip-identification.txt`, exit code 0) rather than by repeating the suite:
+`test_posix_cancel_contains_runner_and_redirected_descendant` (POSIX-only; Windows uses the Job Object
+path), `test_pinned_wandb_0300_private_scan_and_artifact_page_contract_without_network` (optional
+exact-pinned W&B SDK), `test_kaggle_collector_output_path_rejects_symlink_escape` and
+`test_backup_and_restore_reject_symlinked_managed_artifact_paths` (this Windows host cannot create
+symlinks: `OSError` / `WinError 1314` privilege not held). The junction case that shares that area,
+`test_proposal_adapter_rejects_same_root_windows_junction`, does run here and passed.
+
+Two legacy root-level scripts, `test_proxy_pool.py` and `test_sessions.py`, are unchanged since the
+initial snapshot and are not part of the platform suite; plain `pytest` at the repository root cannot
+collect `test_proxy_pool.py` because `proxy.py:13` parses `sys.argv[1]` at import time, a pre-existing
+script-style entry point. They were deliberately not re-run here.
+
+Scope boundary of this evidence: the receipt distinctions above are historical and were left as they
+were — `baseline-*.txt` still describe the pre-fix sources they were captured against, and the new
+`final-multi-checkpoint-*.txt` / `full-platform-suite.txt` / `skip-identification.txt` receipts add the
+post-fix and post-integration state. No proposal-sourced resume, remote or generated-dependency
+execution, or real agent/CLI training is claimed; proposal resume remains explicitly deferred.
