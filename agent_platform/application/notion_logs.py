@@ -27,8 +27,8 @@ from agent_platform.application.research_service import (
 from agent_platform.ports.errors import ConflictError
 from agent_platform.ports.notion import NotionTransportError
 from agent_platform.ports.notion_logs import (
-    PENDING_PHASES, NotionLogStore, NotionLogTransport, RemoteLogPart, RunLogReader, log_part_caption,
-    log_toggle_marker, notion_len, notion_slices,
+    MAX_DELTA_CANDIDATES, PENDING_PHASES, DeltaQueueResult, NotionLogStore, NotionLogTransport,
+    RemoteLogPart, RunLogReader, log_part_caption, log_toggle_marker, notion_len, notion_slices,
 )
 
 
@@ -318,6 +318,19 @@ class NotionLogService:
         """Queue one durable log-sync job for a run that is already page-mapped."""
         _, job_id = self.store.queue_sync(run_id=run_id)
         return {**self.status(run_id), "job_id": job_id}
+
+    def queue_changed_logs(self, *, limit=MAX_DELTA_CANDIDATES) -> DeltaQueueResult:
+        """Queue the delta of every bounded run whose logs moved and are not acknowledged.
+
+        This is the automatic producer a lane tick calls later. It only reads and
+        queues: it never opens a job scope, never touches the transport, and never
+        raises for a workspace whose Notion binding is missing, disabled, not
+        READY or not page-mapped. Callers must therefore invoke it only for a
+        workspace with a configured transport, and must rate-gate the tick.
+        """
+        if type(limit) is not int or not 1 <= limit <= MAX_DELTA_CANDIDATES:
+            raise ValueError(f"Delta queue limit must be an integer between 1 and {MAX_DELTA_CANDIDATES}")
+        return self.store.queue_changed_logs(limit=limit)
 
     def confirm_absent(self, run_id, *, reason):
         """Explicit owner recovery for one ambiguous phase; never a blind retry.

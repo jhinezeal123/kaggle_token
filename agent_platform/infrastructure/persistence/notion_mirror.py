@@ -91,10 +91,14 @@ class SQLiteNotionMirrorStore:
         return job.id
 
     def _cancel_pending_jobs(self, db):
+        # Every Notion job kind of the superseded revision is retired together.
+        # The durable log rows keep their pins, acknowledged cursor and
+        # ambiguity evidence: a rebind never rewrites or deletes proof.
         db.execute(
             """UPDATE jobs SET state='failed',last_error='Notion binding revision changed',
                  lease_token=NULL,leased_until=NULL
-               WHERE kind IN ('notion.collection.initialize','notion.runs.sync') AND state='pending'"""
+               WHERE kind IN ('notion.collection.initialize','notion.runs.sync','notion.logs.sync')
+                 AND state='pending'"""
         )
 
     def configure(self, parent_page_id):
@@ -106,7 +110,12 @@ class SQLiteNotionMirrorStore:
             if current.collection_create_attempted and current.collection_state in {"CREATE_INTENT", "WAITING_USER"}:
                 raise ConflictError("Resolve the pending Notion collection create before changing its parent page")
             running = db.execute(
-                "SELECT 1 FROM jobs WHERE kind IN ('notion.collection.initialize','notion.runs.sync') AND state='running' LIMIT 1"
+                # Any live Notion job of any kind — including a run-log delta job,
+                # and including one whose lease already looks expired but which no
+                # worker has settled — refuses a binding change: a dispatched
+                # remote write must never race a rebind.
+                "SELECT 1 FROM jobs WHERE kind IN ('notion.collection.initialize','notion.runs.sync',"
+                "'notion.logs.sync') AND state='running' LIMIT 1"
             ).fetchone()
             if running:
                 raise ConflictError("A Notion job is running; retry the binding change after it settles")

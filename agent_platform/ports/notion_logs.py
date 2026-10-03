@@ -16,6 +16,13 @@ from agent_platform.ports.workbench import LogCursor
 
 PENDING_PHASES = ("PREPARED", "SEND_INTENT", "UNCERTAIN")
 
+# One automatic delta-queue pass returns at most this many candidates and creates
+# at most this many idempotent job intents. The bound is part of the contract; it
+# is not a claim about rows examined, which is an indexed read over the current
+# revision's mapped runs (see docs/NOTION_LOG_QUEUE.md). It is never a scan of a
+# workspace's log history: each run's delta is one indexed MAX(sequence).
+MAX_DELTA_CANDIDATES = 10
+
 
 def notion_len(text: str) -> int:
     """Length in UTF-16 code units, which is what one Notion rich-text item counts."""
@@ -45,6 +52,29 @@ def log_toggle_marker(workspace_id: str, run_id: str, binding_version: int) -> s
 def log_part_caption(marker: str, part_index: int, part_count: int) -> str:
     """Batch marker plus this part's index and count; the only part identity used."""
     return f"{marker} | part {part_index + 1}/{part_count}"
+
+
+@dataclass(frozen=True, slots=True)
+class DeltaQueueResult:
+    """Typed outcome of one bounded automatic delta-queue pass.
+
+    `candidates` are the runs the bounded query selected, `queued` are the ones
+    this pass created a durable job for, and `coalesced` are the ones whose
+    pending or running job was reused instead of duplicated. Every tuple holds
+    at most `MAX_DELTA_CANDIDATES` run ids in query order.
+    """
+
+    candidates: tuple[str, ...] = ()
+    queued: tuple[str, ...] = ()
+    coalesced: tuple[str, ...] = ()
+
+    @property
+    def queued_count(self) -> int:
+        return len(self.queued)
+
+    @property
+    def coalesced_count(self) -> int:
+        return len(self.coalesced)
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +164,8 @@ class NotionLogStore(Protocol):
     def binding(self) -> NotionLogBinding: ...
     def get(self, run_id: str) -> NotionLogSync | None: ...
     def local_log_bounds(self, run_id: str) -> tuple[int, int]: ...
+    def ready_delta_run_ids(self, *, limit: int = MAX_DELTA_CANDIDATES) -> tuple[str, ...]: ...
+    def queue_changed_logs(self, *, limit: int = MAX_DELTA_CANDIDATES) -> DeltaQueueResult: ...
     def queue_sync(self, *, run_id: str) -> tuple[NotionLogSync, str | None]: ...
     def owns_active_claim(self, job_id: str, lease_token: str) -> bool: ...
     def renew_claim(self, job_id: str, lease_token: str, kind: str) -> bool: ...

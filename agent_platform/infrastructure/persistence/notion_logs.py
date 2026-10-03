@@ -12,7 +12,8 @@ import json
 from agent_platform.ports.errors import ConflictError
 from agent_platform.ports.jobs import Job
 from agent_platform.ports.notion_logs import (
-    PENDING_PHASES, NotionLogBinding, NotionLogSync, log_toggle_marker,
+    MAX_DELTA_CANDIDATES, PENDING_PHASES, DeltaQueueResult, NotionLogBinding, NotionLogSync,
+    log_toggle_marker,
 )
 
 
@@ -25,6 +26,56 @@ _SELECT = """
       LEFT JOIN notion_run_mirrors AS m
         ON m.binding_version = s.binding_version AND m.local_run_id = s.local_run_id
 """
+# Fixed SQL fragment (never user input). "Unsettled" means the queue still has
+# this run's intent on its books: a `pending` job, or a `running` job the queue
+# may still settle or re-claim — including one whose lease has already expired,
+# because `dequeue` re-claims exactly that row. The predicate deliberately does
+# not inspect the lease; the lease is fenced where it matters, at dispatch time,
+# by this store's `begin`. An absent, `failed` or `done` job row is settled.
+_UNSETTLED_JOB_SQL = """EXISTS (SELECT 1 FROM jobs AS j WHERE j.id = s.job_id
+                                AND j.state IN ('pending','running'))"""
+# The bounded automatic candidate read. It is deliberately narrow: current
+# binding revision only, an ACKed page mapping, an unacknowledged retained delta
+# measured from the raw `run_logs` primary-key index, and only rows that are new,
+# cleanly synced, or still owned by an unsettled queue intent. Parked, ambiguous,
+# dispatched-but-unconfirmed and settled-claim rows are excluded so nothing is
+# ever re-sent or reset by this path. Runs without an unsettled intent are
+# ordered first.
+_CANDIDATE_SQL = f"""
+    SELECT m.local_run_id AS local_run_id,
+           CASE WHEN s.local_run_id IS NULL THEN 0
+                WHEN {_UNSETTLED_JOB_SQL} THEN 1
+                ELSE 0 END AS has_unsettled_job
+      FROM notion_run_mirrors AS m
+      LEFT JOIN notion_log_syncs AS s
+             ON s.binding_version = m.binding_version AND s.local_run_id = m.local_run_id
+     WHERE m.binding_version = ?
+       AND m.create_state = 'ACK'
+       AND m.remote_page_id IS NOT NULL
+       AND COALESCE((SELECT MAX(sequence) FROM run_logs WHERE run_id = m.local_run_id), 0)
+           > COALESCE(s.acknowledged_through, 0)
+       AND (
+            s.local_run_id IS NULL
+            OR (
+                 s.state IN ('PENDING','RUNNING','SYNCED')
+                 AND s.pending_phase IS NULL
+                 AND s.toggle_phase IN ('PREPARED','READY')
+                 AND (s.state = 'SYNCED' OR {_UNSETTLED_JOB_SQL})
+               )
+           )
+     ORDER BY has_unsettled_job, m.updated_at, m.local_run_id
+     LIMIT ?
+"""
+
+
+def _bounded_limit(limit):
+    if type(limit) is not int or not 1 <= limit <= MAX_DELTA_CANDIDATES:
+        raise ValueError(f"Delta queue limit must be an integer between 1 and {MAX_DELTA_CANDIDATES}")
+    return limit
+
+
+def _ready(binding):
+    return binding.enabled and binding.collection_state == "READY" and bool(binding.data_source_id)
 
 
 def _now():
@@ -109,6 +160,49 @@ class SQLiteNotionLogStore:
                 "SELECT MIN(sequence) AS first,MAX(sequence) AS last FROM run_logs WHERE run_id=?", (run_id,)
             ).fetchone()
         return int(row["first"] or 0), int(row["last"] or 0)
+
+    def ready_delta_run_ids(self, *, limit=MAX_DELTA_CANDIDATES):
+        """Read-only bounded list of runs whose retained delta is not acknowledged.
+
+        Runs without an unsettled queue intent come first, so a pass that finds
+        only runs that are already queued reports them without creating anything.
+        """
+        bound = _bounded_limit(limit)
+        with self.session.connection() as db:
+            binding = self._binding(self._binding_row(db))
+            if not _ready(binding):
+                return ()
+            rows = db.execute(_CANDIDATE_SQL, (binding.version, bound)).fetchall()
+        return tuple(row["local_run_id"] for row in rows)
+
+    def queue_changed_logs(self, *, limit=MAX_DELTA_CANDIDATES):
+        """Queue or coalesce at most `limit` runs with an unacknowledged delta.
+
+        The candidate read and every job intent it produces share one short
+        workspace transaction; this store performs no network I/O, so no provider
+        call can ever happen inside it. A missing, disabled or non-READY binding,
+        a run without a current ACKed page mapping, a parked or ambiguous row and
+        a settled or absent job behind a queued-looking row all produce no job
+        and no error.
+        """
+        bound = _bounded_limit(limit)
+        candidates, queued, coalesced = [], [], []
+        with self.session.transaction(), self.session.connection() as db:
+            binding = self._binding(self._binding_row(db))
+            if not _ready(binding):
+                return DeltaQueueResult()
+            for row in db.execute(_CANDIDATE_SQL, (binding.version, bound)).fetchall():
+                run_id = row["local_run_id"]
+                candidates.append(run_id)
+                if row["has_unsettled_job"]:
+                    # The queue already holds this run's intent (pending, or
+                    # running even with an expired lease): coalesce it, whatever
+                    # its lease says, and leave the row and the claim untouched.
+                    coalesced.append(run_id)
+                    continue
+                self.queue_sync(run_id=run_id)
+                queued.append(run_id)
+        return DeltaQueueResult(tuple(candidates), tuple(queued), tuple(coalesced))
 
     def queue_sync(self, *, run_id):
         with self.session.transaction(), self.session.connection() as db:
