@@ -102,6 +102,11 @@ export default function App() {
   const chosenLaunch=launchCandidates.find(candidate=>candidate.ref===launchAccountRef)||null;
   const grantCandidates=machineOwner?accounts.filter(a=>a.identity_verified&&!scoped?.accounts.some(row=>row.account_ref===a.account_ref)).map(a=>({account_ref:a.account_ref,label:`${a.alias}${a.username?` · ${a.username}`:""}`})):[];
   const refreshInFlight=useRef(new Set<string>());
+  // One dedicated single flight for the global bootstrap read, separate from the mutation busy state:
+  // a duplicate caller awaits the request already in flight instead of opening a second /v1/me or
+  // /v1/workspaces. Nothing here is a timer or a background loop.
+  const globalRefreshInFlight=useRef<Promise<void>|null>(null);
+  const [globalRefreshing,setGlobalRefreshing]=useState(false);
 
   const refresh=useCallback(async(id=workspaceRef.current)=>{
     if(!id||refreshInFlight.current.has(id))return;
@@ -229,12 +234,26 @@ export default function App() {
     finally{setAccountBusy(current=>({...current,[accountRef]:false}));}
   }
 
-  const refreshAll=useCallback(async()=>{
-    setBusy(true);setError("");
-    try {const who=await request<Identity>("/v1/me");setCSRF(who.csrf_token);setIdentity(who);setGlobalCaps(who.capabilities??NO_GLOBAL_CAPS);const list=await request<Workspace[]>("/v1/workspaces");setWorkspaces(list);const next=list.some(w=>w.id===workspaceId)?workspaceId:(list[0]?.id||"");if(next!==workspaceRef.current)selectWorkspace(next);if(next)await refresh(next);}
-    catch(e){setConnected(false);setGlobalCaps(NO_GLOBAL_CAPS);setError((e as Error).message);}
-    finally{setBusy(false);}
-  },[workspaceId,refresh]);
+  const refreshAll=useCallback(()=>{
+    if(globalRefreshInFlight.current)return globalRefreshInFlight.current;
+    setGlobalRefreshing(true);setError("");
+    const run=(async()=>{
+      try{
+        const who=await request<Identity>("/v1/me");setCSRF(who.csrf_token);setIdentity(who);setGlobalCaps(who.capabilities??NO_GLOBAL_CAPS);
+        const list=await request<Workspace[]>("/v1/workspaces");setWorkspaces(list);
+        // Identity and the workspace list both answered, so this coordinator is reachable even when it
+        // has no workspace yet: an empty list is healthy, never "Offline" or "API unavailable".
+        setConnected(true);setLastUpdated(Date.now());
+        // The selection is read *after* the await: a workspace the user picked while the list was in
+        // flight stays selected, and the first entry is only the fallback when nothing valid is left.
+        const current=workspaceRef.current,next=list.some(w=>w.id===current)?current:(list[0]?.id||"");
+        if(next!==workspaceRef.current)selectWorkspace(next);
+        if(next)await refresh(next);     // a scoped read failure still fails this shell closed below
+      }catch(e){setConnected(false);setGlobalCaps(NO_GLOBAL_CAPS);setError((e as Error).message);}
+    })().finally(()=>{globalRefreshInFlight.current=null;setGlobalRefreshing(false);});
+    globalRefreshInFlight.current=run;
+    return run;
+  },[refresh]);
   useEffect(()=>{void refreshAll();},[]);
   function selectWorkspace(id:string){workspaceRef.current=id;scopedGeneration.current++;setScoped(null);resourceDirtyRef.current=false;setResourceDirty(false);setWorkspaceId(id);setExperiments([]);setRuns([]);setRequests([]);setConfig(EMPTY_CONFIG);setDraftConfig(EMPTY_CONFIG);setResourceText({baseline:"{}",data:"{}",evaluation:"{}"});setSelectedRun("");setLogs([]);setLogGap(null);setArtifacts([]);setComments([]);setTimeline([]);setLogCursor(0);logCursorRef.current=0;timelineCursorRef.current=0;}
   useEffect(()=>{resourceDirtyRef.current=false;setResourceDirty(false);setSelectedRun("");setLaunchAccountRef("");setLogs([]);setLogGap(null);setArtifacts([]);setComments([]);setLogCursor(0);logCursorRef.current=0;timelineCursorRef.current=0;},[workspaceId]);
@@ -314,11 +333,11 @@ export default function App() {
       <div className="brand"><span className="brand-mark" aria-hidden="true">◈</span><span>AILAB<small>LOCAL WORKBENCH</small></span></div>
       <div className="workspace-picker"><label htmlFor="workspace">WORKSPACE</label><select id="workspace" value={workspaceId} onChange={e=>selectWorkspace(e.target.value)}><option value="">Select workspace</option>{workspaces.map(ws=><option key={ws.id} value={ws.id}>{ws.name}</option>)}</select></div>
       <nav className="nav-group">{(["Experiments","Resources","Settings"] as Section[]).map((item,index)=><button key={item} className={`nav-item ${section===item?"active":""}`} aria-current={section===item?"page":undefined} onClick={()=>setSection(item)}><span className="nav-icon" aria-hidden="true">{["◫","▤","⚙"][index]}</span>{item}</button>)}</nav>
-      <div className="rail-spacer"/><div className="coordinator"><i className={`live-dot ${connected?"":"offline"}`}/><div><strong>Local coordinator</strong><small>{connected?(identity?.mode==="local"?"Connected · SQLite":"Connected"):"Offline · retrying"}</small></div></div>
+      <div className="rail-spacer"/><div className="coordinator"><i className={`live-dot ${connected?"":"offline"}`}/><div><strong>Local coordinator</strong><small>{globalRefreshing?"Checking connection…":(connected?(identity?.mode==="local"?"Connected · SQLite":"Connected"):"Offline · retrying")}</small></div></div>
       <div className="rail-footer"><button className="icon-button" onClick={()=>setTheme(theme==="dark"?"light":"dark")} aria-label={`Switch to ${theme==="dark"?"light":"dark"} theme`}>{theme==="dark"?"☼":"◐"}</button><span>{identity?.id||"Local user"}</span><a href={`${API}/docs`} target="_blank" rel="noreferrer">API ↗</a></div>
     </aside>
     <main className="main">
-      <header className="topbar"><div><div className="eyebrow">{label} <span aria-hidden="true">/</span> {section.toUpperCase()}</div><h1>{section}</h1></div><div className="top-actions"><span className="refresh-time">{connected?`Synced ${lastUpdated?new Date(lastUpdated).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit",second:"2-digit"}):""}`:"API unavailable"}</span><button className="button subtle" onClick={()=>void refreshAll()} disabled={busy}>↻ Refresh</button></div></header>
+      <header className="topbar"><div><div className="eyebrow">{label} <span aria-hidden="true">/</span> {section.toUpperCase()}</div><h1>{section}</h1></div><div className="top-actions"><span className="refresh-time">{globalRefreshing?"Checking connection…":(connected?`Synced ${lastUpdated?new Date(lastUpdated).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit",second:"2-digit"}):""}`:"API unavailable")}</span><button className="button subtle" onClick={()=>void refreshAll()} disabled={busy||globalRefreshing} aria-busy={globalRefreshing}>{globalRefreshing?"Refreshing…":"↻ Refresh"}</button></div></header>
       {error&&<div className="alert error" role="alert"><strong>Could not complete request</strong><span>{error}</span><button onClick={()=>setError("")} aria-label="Dismiss">×</button></div>}{notice&&<div className="alert success" role="status">{notice}<button onClick={()=>setNotice("")} aria-label="Dismiss">×</button></div>}
       {!workspaceId ? <section className="welcome"><div className="eyebrow">GET STARTED</div><h2>Create a local workspace</h2><p>Workspace history, run intent and evidence are stored in a separate SQLite file on this coordinator.</p>{globalCaps.can_create_workspace?<form onSubmit={createWorkspace} className="inline-form"><input aria-label="Workspace name" required placeholder="Competition or project name" value={wsName} onChange={e=>setWsName(e.target.value)}/><input aria-label="Workspace slug" required pattern="[a-z0-9]+(-[a-z0-9]+)*" placeholder="project-name" value={wsSlug} onChange={e=>setWsSlug(e.target.value)}/><button className="button primary" disabled={busy}>{busy?"Creating workspace…":"Create workspace"}</button></form>:<p className="muted" role="status">You have no workspace yet, and only the configured coordinator owner can create one in this mode. Ask the coordinator to add you to a workspace; everything you are granted appears here.</p>}</section> : <>
       {section==="Experiments"&&<>
