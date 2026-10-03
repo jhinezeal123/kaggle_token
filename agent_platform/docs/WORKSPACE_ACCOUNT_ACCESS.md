@@ -150,7 +150,9 @@ No global PATH install, daemon or service is added.
 ## Boundaries respected in this slice
 
 No change to catalog schema, workspace schema, backup, export, grant storage, MCP tools (still
-seven), Plan or issues. Catalog is consumed only through the existing injected read callables
+seven). That statement scopes to the implementation and its validation only: the later publication
+step did append a CP2 acceptance section to `IMPLEMENTATION_PLAN.md` and a CP2 block to the tracking
+issue, as recorded in the CP2 section dated 2026-10-03. Catalog is consumed only through the existing injected read callables
 `role` and `account_snapshots`. No **actual live** credentials, provider calls, launches,
 cancellation, reconciliation, budget reset or Serve/ACL/Funnel change were performed while
 validating this slice. This is a validation boundary, not a product limit: in production the

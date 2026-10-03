@@ -1011,8 +1011,11 @@ confirmed cause of any earlier full-suite failure, and production queue, schedul
 not modified.
 
 Open gates (not claimed complete): no real Tailscale Serve run and no two-device proof; identity is
-exercised through the injected tailscale-user-login header in fixture-based tests only. The live
-Kaggle checkpoint remains cancelled/not re-run. No historical state migration is claimed. Desktop QA
+exercised through the injected tailscale-user-login header in fixture-based tests only. Live Kaggle
+cancellation and checkpoint acceptance remain OPEN: both frozen run attempts stay SUBMISSION_UNCERTAIN,
+no provider operation, cancellation, status query or reconciliation was performed and none is
+permitted, there is no terminal checkpoint proof, and the native run budget stands at max_runs=1,
+used=1, remaining=0. No historical state migration is claimed. Desktop QA
 is browser automation against a fixture app, not a production deployment. Macro milestones M3, M4 and
 M5 remain unchecked. No credentials were read or printed, no vendor API was called, no native agent
 CLI ran and no Kaggle session operation was used for this evidence.
