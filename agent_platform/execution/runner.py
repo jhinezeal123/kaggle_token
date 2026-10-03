@@ -162,6 +162,16 @@ def validate_checkpoint_record(manifest,raw):
         raise ValueError("Training checkpoint progress step must be a bounded integer")
     return state
 
+def validate_checkpoint_records(manifest,records):
+    """Require at least one declared checkpoint record and validate every one.
+
+    A workload may keep a checkpoint history, so every checkpoint-labelled
+    artifact is accepted or refused structurally: no single "last" record may
+    stand in for an earlier one that was never structurally accepted.
+    """
+    if not records:raise ValueError("Required checkpoint artifact is missing from the workload outputs")
+    for raw in records:validate_checkpoint_record(manifest,raw)
+
 def _atomic_json(path:Path,value):
     path.parent.mkdir(parents=True,exist_ok=True);fd,tmp=tempfile.mkstemp(prefix=path.name,suffix=".tmp",dir=path.parent)
     try:
@@ -201,7 +211,7 @@ def execute_bundle(bundle:Path,expected_manifest_sha256:str,*,preflight=True,exe
         envelope["execution_evidence"]={"source_executed":True,"runtime_verified":False,
             "measured_run_id":manifest["run_id"],"metrics_available":task=="TRAINING",
             "comparability":"UNVERIFIED","official_score":False}
-    checkpoint_bytes=None
+    checkpoint_records=[]
     for item in result_payload["artifacts"]:
         rel=Path(item.get("path",""))
         if rel.is_absolute() or ".." in rel.parts: raise ValueError("Workload emitted an artifact path outside the bundle")
@@ -209,7 +219,7 @@ def execute_bundle(bundle:Path,expected_manifest_sha256:str,*,preflight=True,exe
         if output not in file.parents or not file.is_file(): raise ValueError("Required workload output is missing")
         raw=file.read_bytes()
         envelope["artifacts"].append({**item,"path":"output/"+rel.as_posix(),"sha256":sha256(raw),"size_bytes":file.stat().st_size})
-        if item.get("kind")=="checkpoint":checkpoint_bytes=raw
+        if item.get("kind")=="checkpoint":checkpoint_records.append(raw)
     if not envelope["artifacts"]: raise ValueError("Workload must provide at least one verified output/report")
     if task=="TRAINING":
         metric=manifest["evaluation"].get("metric")
@@ -246,7 +256,7 @@ def execute_bundle(bundle:Path,expected_manifest_sha256:str,*,preflight=True,exe
     if manifest["result_schema"].get("checkpoint_validation")==CHECKPOINT_VALIDATION_STRUCTURED:
         # Enforced before any success result exists, so a malformed or forged
         # checkpoint can never be recorded as a successful proposal run.
-        validate_checkpoint_record(manifest,checkpoint_bytes)
+        validate_checkpoint_records(manifest,checkpoint_records)
     _atomic_json(output/"result.json",envelope)
     validate_result(output/"result.json",expected_manifest_sha256,allow_pending_proposal=True)
     if envelope.get("execution_evidence"):
@@ -314,14 +324,14 @@ def validate_result(path:Path,expected_manifest_sha256:str,*,allow_pending_propo
     if manifest["preflight"]["enabled"]:
         preflight=json.loads((output/"preflight.json").read_text(encoding="utf-8"))
         if preflight.get("schema_version")!=1 or preflight.get("status")!="PASSED" or result.get("preflight")!="PASSED": raise ValueError("Failed or missing preflight cannot produce success")
-    checkpoint_bytes=None
+    checkpoint_records=[]
     for art in result.get("artifacts",[]):
         rel=Path(art["path"])
         if rel.is_absolute() or ".." in rel.parts: raise ValueError("Result artifact path traversal rejected")
         file=(output.parent/rel).resolve()
         if output.parent not in file.parents or not file.is_file() or file.stat().st_size>100_000_000 or file.stat().st_size!=art.get("size_bytes") or sha256(file.read_bytes())!=art.get("sha256"):
             raise ValueError("Result artifact failed path/existence/hash validation")
-        if art.get("kind")=="checkpoint":checkpoint_bytes=file.read_bytes()
+        if art.get("kind")=="checkpoint":checkpoint_records.append(file.read_bytes())
     if sum(a.get("size_bytes",0) for a in result.get("artifacts",[]))>500_000_000:raise ValueError("Result artifacts exceed the 500 MB bundle limit")
     kinds={a.get("kind") for a in result.get("artifacts",[])}
     if not {"notebook","source","config","manifest","report"}.issubset(kinds): raise ValueError("Result is missing pinned source/notebook/config/manifest/report evidence")
@@ -329,7 +339,7 @@ def validate_result(path:Path,expected_manifest_sha256:str,*,allow_pending_propo
     if manifest["result_schema"].get("checkpoint_validation")==CHECKPOINT_VALIDATION_STRUCTURED:
         # Collection re-runs this, so success output is not accepted while a
         # required checkpoint record is malformed or forged.
-        validate_checkpoint_record(manifest,checkpoint_bytes)
+        validate_checkpoint_records(manifest,checkpoint_records)
     return result
 
 def _validate_etc_payload(payload,schema):

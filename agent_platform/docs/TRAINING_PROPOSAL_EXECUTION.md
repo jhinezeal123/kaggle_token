@@ -51,11 +51,13 @@ the Processing contract:
   `json.dumps(state, sort_keys=True, separators=(",", ":"))` hash matches its recorded `sha256`, the
   `code/data/evaluation/compatibility` pins equal the manifest pins, the recorded Python environment is
   compatible with the pinned runtime under the existing rules, and `step` is a bounded integer inside
-  the pinned step budget. This is enforced **before** any success result exists, and again by the
-  shared `validate_result` path that output collection re-runs, so a malformed or forged success
-  checkpoint cannot be recorded as `SUCCEEDED`. This is structural checkpoint acceptance only: it makes
-  no claim about the mathematical correctness of the generated model state, and built-in declared
-  workloads and ETC output rules are untouched.
+  the pinned step budget. **Every** declared checkpoint-labelled artifact is validated this way — a
+  checkpoint history is allowed and at least one record is required — so an earlier malformed or forged
+  record can never be hidden behind a later valid one. This is enforced **before** any success result
+  exists, and again by the shared `validate_result` path that output collection re-runs, so a malformed
+  or forged success checkpoint cannot be recorded as `SUCCEEDED`. This is structural checkpoint
+  acceptance only: it makes no claim about the mathematical correctness of the generated model state,
+  and built-in declared workloads and ETC output rules are untouched.
 - Checkpoint promotion on cancellation/failure/timeout keeps its existing proven-termination and
   receipt rules unchanged; success acceptance is not inferred from that failure-only path, and
   resuming a checkpoint still re-checks runtime compatibility through the existing resume rules.
@@ -97,6 +99,12 @@ receipts, including the pre-fix falsification and the exact commands, are under
   `test_proposal_runs.py` + `test_research.py` + `test_architecture.py` 31 passed;
   `test_workbench.py -k "training or checkpoint or resume or preflight or subtype or legacy"`
   16 passed, 56 deselected. Exit code 0 for every command.
+- `baseline-multi-checkpoint.txt` — against `bc23e56`, one admitted/executed run declaring a malformed
+  checkpoint **first** and a genuinely valid one **last** was accepted with `RunStatus.SUCCEEDED`
+  (only the last record was validated) while the two-valid-record control passed.
+- `final-multi-checkpoint-a.txt` / `-b.txt` / `-c.txt` — after validating every record: 39 passed,
+  31 passed, and 16 passed/56 deselected, exit code 0, each receipt written in one explicit UTF-8
+  encoding with the child pid, creation time, deadline of 600 s and the real OS exit code.
 
 The three malformed/forged checkpoint variants now fail with no `output/result.json`, and the
 contract-field cases are refused with zero runs and zero pending jobs. The Processing proposal path is

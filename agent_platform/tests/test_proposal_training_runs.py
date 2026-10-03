@@ -94,12 +94,16 @@ _TRAINING_WORKLOAD_TEMPLATE = textwrap.dedent(r'''
         return {"passed": passed, "scope": {"steps": step + 1, "device": "cpu", "data": "explicitly synthetic"}}
 
 
-    def _write_checkpoint(context, config, step, weight, rate):
+    MALFORMED_RECORD = {"schema_version": 1, "sha256": "0" * 64}
+
+
+    def _write_checkpoint(context, config, step, weight, rate, path="checkpoint.json", malformed=False):
         state = _state(context, config, step, weight, rate)
         __CHECKPOINT_MUTATION__
         raw = json.dumps(state, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-        record = json.dumps(__CHECKPOINT_RECORD__, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-        _atomic(Path(context["output_dir"]) / "checkpoint.json", record)
+        payload = MALFORMED_RECORD if malformed else __CHECKPOINT_RECORD__
+        record = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        _atomic(Path(context["output_dir"]) / path, record)
 
 
     def run(context):
@@ -118,9 +122,10 @@ _TRAINING_WORKLOAD_TEMPLATE = textwrap.dedent(r'''
             if (step + 1) % max(1, steps // 10) == 0 or step + 1 == steps:
                 _telemetry(context, (step + 1) / steps, {"mse": (weight - target) ** 2})
             if (step + 1) % 5 == 0 or step + 1 == steps:
-                _write_checkpoint(context, config, step + 1, weight, rate)
+                _write_checkpoint(context, config, step + 1, weight, rate, __CHECKPOINT_PATH__, __CHECKPOINT_MALFORMED__)
             if FAIL_AFTER is not None and step + 1 >= FAIL_AFTER:
                 raise RuntimeError("synthetic proposal training failed after a verified checkpoint")
+        __EXTRA_CHECKPOINTS__
         mse = (weight - target) ** 2
         (output / "report.json").write_text(json.dumps({"steps": steps, "final_weight": weight}, sort_keys=True), encoding="utf-8")
         return {"measurements": __MEASUREMENTS__, "payload": {"steps": steps, "seed": config.get("seed"), "final_weight": weight},
@@ -131,13 +136,18 @@ _TRAINING_WORKLOAD_TEMPLATE = textwrap.dedent(r'''
 def _training_source(*, fail_after=None, preflight_passed=None, measurements='{"mse": mse}',
                      artifacts='[{"kind": "checkpoint", "path": "checkpoint.json"}, {"kind": "report", "path": "report.json"}]',
                      main_marker=False, checkpoint_mode="valid"):
-    mutation, record = "", '{"state": state, "sha256": hashlib.sha256(raw).hexdigest()}'
+    mutation, record, malformed, extra = "", '{"state": state, "sha256": hashlib.sha256(raw).hexdigest()}', "False", "pass"
     if checkpoint_mode == "forged_pins":
         mutation = 'state["code_sha256"] = "0" * 64'
     elif checkpoint_mode == "runtime_mismatch":
         mutation = 'state["environment"] = {"python": "3.0.0", "device": "cpu", "amp": "not applicable"}'
     elif checkpoint_mode == "missing_state":
         record = '{"schema_version": 1, "sha256": "0" * 64}'
+    elif checkpoint_mode == "malformed_then_valid":
+        malformed = "True"
+        extra = '_write_checkpoint(context, config, steps, weight, rate, "checkpoint-2.json")'
+    elif checkpoint_mode == "valid_pair":
+        extra = '_write_checkpoint(context, config, steps, weight, rate, "checkpoint-2.json")'
     else:
         assert checkpoint_mode == "valid", checkpoint_mode
     return (_TRAINING_WORKLOAD_TEMPLATE
@@ -148,6 +158,9 @@ def _training_source(*, fail_after=None, preflight_passed=None, measurements='{"
             .replace("__ARTIFACTS__", artifacts)
             .replace("__CHECKPOINT_MUTATION__", mutation or "pass")
             .replace("__CHECKPOINT_RECORD__", record)
+            .replace("__CHECKPOINT_PATH__", '"checkpoint.json"')
+            .replace("__CHECKPOINT_MALFORMED__", malformed)
+            .replace("__EXTRA_CHECKPOINTS__", extra)
             .replace("__MAIN_MARKER__", 'Path(context["output_dir"], "main-started.marker").write_text("started", encoding="utf-8")'
                      if main_marker else "pass"))
 
@@ -602,6 +615,52 @@ def test_success_checkpoint_record_must_be_structurally_valid(platform, mode, ex
     logged = " ".join(item["text"] for item in prepared.runtime.workbench.logs(run_id, limit=2000)["items"])
     assert expected in (run.error_message or "") or expected in logged
     assert not any(item["kind"] == "result" for item in prepared.runtime.workbench.artifacts(run_id))
+
+
+def test_every_declared_checkpoint_record_must_be_structurally_valid(platform):
+    # The malformed record is declared FIRST and a genuinely valid one LAST, so
+    # no single "last" checkpoint may stand in for the unchecked earlier record.
+    prepared = _prepare_training_proposal(platform, source=_training_source(
+        checkpoint_mode="malformed_then_valid",
+        artifacts='[{"kind": "checkpoint", "path": "checkpoint.json"},'
+                  ' {"kind": "checkpoint", "path": "checkpoint-2.json"},'
+                  ' {"kind": "report", "path": "report.json"}]'))
+    with _client(platform) as client:
+        response = _approve(client, prepared.workspace.id, prepared.request_id, "training-checkpoint-history")
+        assert response.status_code == 202, response.text
+    run_id = response.json()["id"]
+    run = _run_queued(platform, prepared.runtime, run_id)
+    assert run.status == RunStatus.FAILED, f"a malformed first checkpoint was accepted with status {run.status}"
+    execution = prepared.runtime.workbench.execution(run_id)
+    assert execution.state == "FAILED"
+    bundle = Path(execution.bundle_ref)
+    assert not (bundle / "output" / "result.json").exists()
+    malformed = json.loads((bundle / "output" / "checkpoint.json").read_text(encoding="utf-8"))
+    valid = json.loads((bundle / "output" / "checkpoint-2.json").read_text(encoding="utf-8"))
+    assert "state" not in malformed
+    assert valid["sha256"] == hashlib.sha256(json.dumps(valid["state"], sort_keys=True, separators=(",", ":"),
+                                                       allow_nan=False).encode()).hexdigest()
+    logged = " ".join(item["text"] for item in prepared.runtime.workbench.logs(run_id, limit=2000)["items"])
+    assert "Training checkpoint record is malformed" in ((run.error_message or "") + " " + logged)
+
+
+def test_multiple_valid_checkpoint_records_are_all_accepted(platform):
+    prepared = _prepare_training_proposal(platform, source=_training_source(
+        checkpoint_mode="valid_pair",
+        artifacts='[{"kind": "checkpoint", "path": "checkpoint.json"},'
+                  ' {"kind": "checkpoint", "path": "checkpoint-2.json"},'
+                  ' {"kind": "report", "path": "report.json"}]'))
+    with _client(platform) as client:
+        response = _approve(client, prepared.workspace.id, prepared.request_id, "training-checkpoint-pair-ok")
+        assert response.status_code == 202, response.text
+    run_id = response.json()["id"]
+    run = _run_queued(platform, prepared.runtime, run_id)
+    assert run.status == RunStatus.SUCCEEDED, run.error_message
+    bundle = Path(prepared.runtime.workbench.execution(run_id).bundle_ref)
+    checkpoints = [item for item in prepared.runtime.workbench.artifacts(run_id) if item["kind"] == "checkpoint"]
+    assert sorted(item["relative_path"] for item in checkpoints) == ["output/checkpoint-2.json", "output/checkpoint.json"]
+    for item in checkpoints:
+        assert item["sha256"] == hashlib.sha256((bundle / item["relative_path"]).read_bytes()).hexdigest()
 
 
 def test_training_proposal_prompt_carries_training_contract_and_processing_reference_is_unchanged(platform):
