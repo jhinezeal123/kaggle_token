@@ -285,4 +285,38 @@ this slice only gives them a lane, a tick and a scoped surface.
   drives the component in isolation against a stub, not the whole app through a real
   workspace, and it supports **no narrow, mobile or touch claim** and no live Notion
   traffic. The screenshots in the same directory are that layout at 1280×900 only.
+- **Composition evidence: the same panel, now inside the real dashboard.** The isolated
+  check above cannot show that `App` ever mounts the panel, so a second harness
+  (`tests/desktop_qa_notion_logs_integration.py`) serves the **built frontend**
+  (`frontend/dist/index.html`, the normal entry and `App`) from the **real FastAPI app**
+  on loopback over a real temporary SQLite catalog plus real per-workspace SQLite files,
+  and drives it with the installed Chromium. Receipt:
+  `_n2_receipts/n2-integration-qa-report.json` (91 named checks — 30 owner / 42 roles /
+  19 switch — zero failed, one own PID, exit 0, 39.8 s, source and bundle sha256s,
+  screenshots at 1440×1000 and 1366×900) with the raw console in
+  `_n2_receipts/integration_all.txt`. It records: real `App` navigation selecting a
+  workspace and a run; the log section **nested inside `NotionRunMirrorPanel`** and nowhere
+  else in the document, collapsed by default, with the cached summary visible while
+  collapsed and the acknowledged cursor / pinned batch / freshness grid after expanding;
+  the owner's "Sync this run's logs" reaching the real route and answering **202**, leaving
+  exactly one durable `notion.logs.sync` job row for that exact run in SQLite, with the
+  follow-up read recovering the new queued state; a foreign `Origin` still refused with
+  403; a member, a viewer and an owner **without** the capability each reading the same
+  cached state with no write control rendered, and each refused with 403 by a direct POST
+  (with the configured origin too) leaving the job table unchanged; and switching between
+  two runs and two workspaces moving the panel with the selection, with no read issued for
+  the abandoned workspace. No console or page error, no `NaN`/`undefined` and no horizontal
+  overflow at either width.
+- Fixture versus real, stated exactly: workspaces, runs, the `notion_mirror` binding, the
+  run page maps, the `notion_log_syncs` rows and the `run_logs` rows are **fixture rows
+  written into the temp workspace files**; everything the browser rendered came from the
+  real app reading them. Identity is real catalog membership plus the shared-mode header
+  injected by the QA loopback shim, which also rewrites **only its own loopback origin** to
+  the configured origin because production serves this app from that origin (a different
+  origin is forwarded untouched and still refused, as the 403 check above proves). The
+  provider adapter is a deterministic fixture that recorded **0 calls** and the coordinator
+  loop is never started, so the queued job stays durable and undispatched by construction —
+  this is not live Notion traffic and **not G3 multi-device evidence**. Windows-only local
+  auth smoke, desktop layout only, no mobile/touch claim, no production load claim, no
+  full-suite claim (the wiring and regression receipts stand separately).
 
