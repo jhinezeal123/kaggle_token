@@ -40,6 +40,55 @@ EDITABLE_WORKLOAD_RUNNER_REFERENCE: dict[str, Any] = {
 }
 
 
+# Self-contained contract for a proposed TRAINING workload. It is deliberately
+# separate from the ETC reference: a training proposal must know its registered
+# metric, its explicitly synthetic scope and its hash-pinned checkpoint shape,
+# and the reviewed ETC prompt contract stays byte-for-byte unchanged.
+TRAINING_WORKLOAD_RUNNER_REFERENCE: dict[str, Any] = {
+    "context_fields": [
+        "config", "input_dir", "output_dir", "run_id", "source_sha256", "data_sha256", "inputs",
+        "task_subtype", "result_schema", "evaluation_sha256", "compatibility_sha256", "environment",
+        "resume_state",
+    ],
+    "environment_fields": ["python", "device", "amp"],
+    "output_directory": {
+        "run": "context['output_dir'] is already the bundle/output directory; write files directly there.",
+        "preflight": "preflight(context) receives the same context fields plus preflight=True with temporary input_dir/output_dir paths; keep preflight scratch files there and never write them into the final bundle.",
+        "pinned_path_rule": "For a pinned output/NAME, write NAME under context['output_dir'] and return path NAME; the runner adds the output/ prefix when recording the artifact.",
+        "artifact_paths": "Each artifacts item uses a safe relative path under context['output_dir']; never return an absolute path or append another output/ directory.",
+    },
+    "preflight_result": {
+        "required": {"passed": True},
+        "optional_fields": {"scope": "object", "checks": "object"},
+        "rule": "Exercise at most the first 5 steps in the isolated preflight scope, including one atomic checkpoint round-trip; return passed False instead of raising when the pinned configuration cannot run.",
+    },
+    "run_result": {
+        "required_fields": {"measurements": "object", "payload": "object", "artifacts": "array of {kind, path} objects"},
+        "training_example": {
+            "measurements": {"mse": 0.032},
+            "payload": {"steps": 40, "seed": 17, "history": [{"step": 1, "loss": 1.21}]},
+            "artifacts": [
+                {"kind": "checkpoint", "path": "checkpoint.json"},
+                {"kind": "report", "path": "report.json"},
+            ],
+        },
+        "training_rules": "measurements must carry exactly the pinned evaluation metric as one finite number: no other metric, no official score. This contract is explicitly synthetic, so never read a dataset file, install or download anything, or call a network service; stay CPU-only, stdlib-only and deterministic for the pinned seed.",
+        "data_scope": "context['inputs'] describes synthetic data; context['config'] carries the pinned steps/seed/learning_rate/step_delay_seconds only.",
+    },
+    "checkpoint_record": {
+        "required": True,
+        "path": "checkpoint.json under context['output_dir']",
+        "minimum_steps_before_first_write": 5,
+        "json_shape": {"state": "object", "sha256": "sha256 of the canonical state JSON, json.dumps(state, sort_keys=True, separators=(',', ':'))"},
+        "state_fields": ["schema_version", "step", "epoch", "model", "optimizer", "sampler_position", "config",
+                         "code_sha256", "data_sha256", "evaluation_sha256", "compatibility_sha256", "environment"],
+        "pin_rule": "state.code_sha256, state.data_sha256, state.evaluation_sha256 and state.compatibility_sha256 must be copied from context['source_sha256'], context['data_sha256'], context['evaluation_sha256'] and context['compatibility_sha256']; a checkpoint that disagrees with those pins is refused and can never be resumed.",
+        "frequency": "write the checkpoint at least every 5 steps and at the final step",
+    },
+    "proposal_validation": "The research proposal path performs Python syntax and AST structure checks only; it does not execute proposed source or establish runtime acceptance. A measured metric exists only after the owner-approved run actually executes.",
+}
+
+
 RESEARCH_OUTPUT_SCHEMAS: dict[str, dict[str, Any]] = {
     "planner": {
         "type": "object",

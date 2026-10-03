@@ -481,7 +481,7 @@ def create_app(*, platform=None, settings=None, github_identity=None):
         experiment = rt.experiments.require(proposal.get("baseline_id", ""))
         if experiment.workspace_id != workspace_id:
             raise NotFoundError("Pinned baseline experiment not found in this workspace")
-        execution_spec = rt.research.build_processing_execution_spec(request_id, who.id, experiment)
+        execution_spec = rt.research.build_proposal_execution_spec(request_id, who.id, experiment)
         run = rt.runs.launch(experiment.id, provider="local", actor_id=who.id,
                              request_key=idempotency_key, execution_spec=execution_spec)
         return jsonable_encoder(run)
@@ -650,6 +650,13 @@ def create_app(*, platform=None, settings=None, github_identity=None):
                 reporter.require_launch(workspace_id, who.id, source.provider, source.account_ref)
             else:
                 require_shared_credential_owner(platform, who)
+        source_spec=source.spec_snapshot.get("execution_spec") if isinstance(source.spec_snapshot,dict) else None
+        if (isinstance(source_spec,dict) and source_spec.get("research_proposal") is not None
+                and source_spec.get("notebook_type")=="TRAINING"):
+            # A proposal-sourced training attempt is bound to mutable saved proposal
+            # bytes, so reviving it here could not preserve its approved pins. Refuse
+            # before any checkpoint read and before creating a new intent or job.
+            raise ConflictError("A proposal-sourced training attempt is not resumable in this checkpoint; re-approve the proposal to start a fresh attempt from its pinned source")
         if source.status not in {RunStatus.FAILED,RunStatus.CANCELLED}:
             raise ConflictError("Resume requires a stopped FAILED or CANCELLED source run")
         saved=rt.workbench.execution(run_id)

@@ -73,9 +73,13 @@ def create_bundle(root:Path,run_id:str,spec:dict,*,project_root:Path|None=None,
         raise ValueError("Declared workload must be a Python module under agent_platform/workloads")
     if proposal is not None:
         request_id=proposal.get("request_id") if isinstance(proposal,dict) else None
+        # Only the two explicitly supported proposal contracts may carry saved
+        # proposal source; resume stays refused here as defense in depth.
+        proposal_contract=((recipe=="etc.processing_csv" and notebook_type=="ETC")
+                           or (recipe=="training.linear_synthetic" and notebook_type=="TRAINING"))
         if (resume_root or proposal_source is None or not isinstance(request_id,str)
                 or not re.fullmatch(r"req_[a-f0-9]{32}",request_id)
-                or recipe!="etc.processing_csv"
+                or not proposal_contract
                 or declared_source!=f"research-proposals/{request_id}/workload.py"):
             raise ValueError("Research proposal bundle source is invalid or missing")
         source_path=None

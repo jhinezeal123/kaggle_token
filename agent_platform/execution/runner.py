@@ -163,8 +163,10 @@ def execute_bundle(bundle:Path,expected_manifest_sha256:str,*,preflight=True,exe
         "terminal_outcome":"SUCCEEDED","duration_seconds":duration,"environment":ctx["environment"],"artifacts":[],"measurements":result_payload["measurements"],
         "error":None,"preflight":"PASSED" if pf_enabled else "OFF","payload":result_payload.get("payload",{})}
     if manifest.get("research_proposal") is not None:
+        # A training proposal measures its pinned registered metric; an ETC
+        # proposal registers none. Neither ever carries an official score.
         envelope["execution_evidence"]={"source_executed":True,"runtime_verified":False,
-            "measured_run_id":manifest["run_id"],"metrics_available":False,
+            "measured_run_id":manifest["run_id"],"metrics_available":task=="TRAINING",
             "comparability":"UNVERIFIED","official_score":False}
     for item in result_payload["artifacts"]:
         rel=Path(item.get("path",""))
@@ -250,9 +252,10 @@ def validate_result(path:Path,expected_manifest_sha256:str,*,allow_pending_propo
     if result.get("evaluation")!=manifest["evaluation"] or result.get("result_schema")!=manifest["result_schema"]:raise ValueError("Result evaluation schema/scope does not match its pinned contract")
     if manifest.get("research_proposal") is not None:
         evidence=result.get("execution_evidence")
+        proposal_metrics_available=manifest["notebook_type"]=="TRAINING"
         if (not isinstance(evidence,dict) or evidence.get("source_executed") is not True
                 or evidence.get("measured_run_id")!=manifest["run_id"]
-                or evidence.get("metrics_available") is not False
+                or evidence.get("metrics_available") is not proposal_metrics_available
                 or evidence.get("comparability")!="UNVERIFIED"
                 or evidence.get("official_score") is not False
                 or evidence.get("runtime_verified") not in {True,False}

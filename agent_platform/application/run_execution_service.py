@@ -145,7 +145,7 @@ class RunExecutionService:
             if spec.get("research_proposal") is not None:
                 if self.proposal_validator is None:
                     raise ValueError("Queued research proposal cannot be revalidated")
-                self.proposal_validator.validate_processing_execution_spec(
+                self.proposal_validator.validate_proposal_execution_spec(
                     spec, actor_id=run.requested_by, experiment_id=run.experiment_id,
                     workspace_id=run.workspace_id, experiment_snapshot=run.spec_snapshot,
                 )

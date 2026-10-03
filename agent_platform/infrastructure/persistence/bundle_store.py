@@ -22,10 +22,15 @@ class LocalBundleStore:
                     or files.diff!=canonical_proposal_diff({"workload.py":files.source})):
                 raise ValueError("Saved proposal source or diff changed after approval")
             proposal_source=files.source
-            proposal_dataset=self.proposal_inputs.read_dataset(spec.get("data_path"))
-            if (sha256(proposal_dataset)!=spec.get("data_path_sha256")
-                    or sha256(proposal_dataset)!=proposal.get("data_sha256")):
-                raise ValueError("Pinned proposal dataset changed after owner approval")
+            if spec.get("data_path"):
+                proposal_dataset=self.proposal_inputs.read_dataset(spec["data_path"])
+                if (sha256(proposal_dataset)!=spec.get("data_path_sha256")
+                        or sha256(proposal_dataset)!=proposal.get("data_sha256")):
+                    raise ValueError("Pinned proposal dataset changed after owner approval")
+            elif proposal.get("data_sha256") is not None or spec.get("data_path_sha256") is not None:
+                # A synthetic proposal may never smuggle dataset bytes in through a
+                # hash pin while declaring no real pinned dataset path.
+                raise ValueError("Explicitly synthetic proposal execution cannot pin dataset bytes")
         bundle,digest=create_bundle(self.artifact_root,run_id,spec,project_root=self.project_root,
                                     proposal_source=proposal_source,proposal_dataset=proposal_dataset)
         if digest is None or not expected:raise ValueError("Bundle source pin is missing")

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import time
@@ -10,13 +11,23 @@ from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
 from agent_platform.ports.agent_runtime import AgentRuntime, RuntimeCancelled, RuntimePermissionRequired, RuntimeProgress, RuntimeRequest
-from agent_platform.ports.research_outputs import (EDITABLE_WORKLOAD_RUNNER_REFERENCE, ResearchOutputValidationError,
-    parse_research_output, research_role_instruction, validate_editable_workload_files)
+from agent_platform.ports.research_outputs import (EDITABLE_WORKLOAD_RUNNER_REFERENCE, TRAINING_WORKLOAD_RUNNER_REFERENCE,
+    ResearchOutputValidationError, parse_research_output, research_role_instruction, validate_editable_workload_files)
 from agent_platform.ports.research_proposals import ResearchProposalInputs, canonical_proposal_diff
 from agent_platform.ports.errors import PermissionDeniedError
 
 _ID=re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$")
 _TASKS={"TRAINING","EDA","Processing","Testing","Other"}
+# An approved Training proposal reuses the existing built-in synthetic CPU recipe
+# and the existing pinned evaluation contract; it declares no new recipe,
+# provider, dependency or dataset.
+_TRAINING_RECIPE="training.linear_synthetic"
+_TRAINING_EVALUATION_KEYS=("schema","version","metric","direction","dataset","split","scope","seed","synthetic_data_policy")
+_TRAINING_CONFIG_KEYS={"steps","seed","learning_rate","step_delay_seconds"}
+# Only these data keys can bind a real local dataset file or an ETC-style output
+# contract; the admission-required synthetic identity name/hash stays allowed
+# because it can never supply dataset bytes.
+_TRAINING_DATA_REJECT_KEYS=("path","expected_outputs")
 _SECRET_TEXT=re.compile(r"(?i)(?:bearer\s+[A-Za-z0-9._~+/=-]{16,}|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|secret)\s*[:=]\s*[^\s,;]+|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)")
 _CREDENTIAL_URL=re.compile(r"(?i)\b(?:https?|ftp)://[^\s\"'<>]+")
 _SENSITIVE_URL_PARAMETER={"key","apikey","token","accesstoken","refreshtoken","password","secret","credential","authorization","cookie"}
@@ -75,6 +86,35 @@ class ResearchService:
         )
         if rebuilt != spec:
             raise ValueError("Queued proposal or pinned scope changed after owner approval")
+
+    def build_proposal_execution_spec(self, request_id: str, actor_id: str, experiment) -> dict[str, Any]:
+        """Validate an explicit owner approval and return the pinned local spec for the request's task."""
+        request = self.workbench.get_request(self.workspace_id, request_id)
+        if request.get("task_kind") == "TRAINING":
+            return self._training_execution_spec(
+                request_id, actor_id, experiment.id, experiment.workspace_id, experiment.config,
+            )
+        return self.build_processing_execution_spec(request_id, actor_id, experiment)
+
+    def validate_proposal_execution_spec(self, spec: dict[str, Any], *, actor_id: str,
+                                         experiment_id: str, workspace_id: str,
+                                         experiment_snapshot: dict[str, Any]) -> None:
+        """Revalidate the persisted proposal, pins and source before queued bundle creation."""
+        proposal = spec.get("research_proposal") if isinstance(spec, dict) else None
+        if not isinstance(proposal, dict) or not isinstance(proposal.get("request_id"), str):
+            raise ValueError("Queued research proposal provenance is missing")
+        if spec.get("notebook_type") == "TRAINING":
+            rebuilt = self._training_execution_spec(
+                proposal["request_id"], actor_id, experiment_id, workspace_id,
+                experiment_snapshot.get("config"),
+            )
+            if rebuilt != spec:
+                raise ValueError("Queued proposal or pinned scope changed after owner approval")
+            return
+        self.validate_processing_execution_spec(
+            spec, actor_id=actor_id, experiment_id=experiment_id, workspace_id=workspace_id,
+            experiment_snapshot=experiment_snapshot,
+        )
 
     def _processing_execution_spec(self, request_id: str, actor_id: str, experiment_id: str,
                                    workspace_id: str, experiment_config: Any) -> dict[str, Any]:
@@ -184,6 +224,137 @@ class ResearchService:
         pin = {"baseline_id": request.get("baseline_id"), "data": request.get("data_spec"),
                "evaluation": None, "task_kind": "Processing", "mode": "processing_only",
                "autonomy": request.get("autonomy"), "budget": request.get("budget") or {}}
+        return hashlib.sha256(json.dumps(pin, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+    def _training_execution_spec(self, request_id: str, actor_id: str, experiment_id: str,
+                                 workspace_id: str, experiment_config: Any) -> dict[str, Any]:
+        """Validate an owner approval and return a pinned, explicitly synthetic local Training spec."""
+        if self.proposal_inputs is None:
+            raise ValueError("Research proposal execution is unavailable")
+        if workspace_id != self.workspace_id or not isinstance(experiment_config, dict):
+            raise ValueError("Research proposal workspace or baseline snapshot is invalid")
+        request = self.workbench.get_request(self.workspace_id, request_id)
+        if request.get("created_by") != actor_id:
+            raise PermissionDeniedError("Only the request owner may approve its saved proposal")
+        evaluation = request.get("evaluation")
+        if (request.get("status") != "SUCCEEDED" or request.get("task_kind") != "TRAINING"
+                or request.get("autonomy") != "propose_only" or request.get("baseline_id") != experiment_id
+                or request.get("metrics_allowed") is not True
+                or not isinstance(evaluation, dict) or not evaluation):
+            raise ValueError("Only a completed propose-only Training request with a pinned evaluation contract can be launched")
+        if request.get("files") != ["workload.py"]:
+            raise ValueError("Training proposal must contain only its validated workload module")
+        data_spec = request.get("data_spec")
+        if not isinstance(data_spec, dict):
+            raise ValueError("Training proposal data scope is invalid")
+        if data_spec.get("official_score") not in (None, False):
+            raise ValueError("Training proposal cannot claim an official score")
+        requested_pins = sorted(key for key in _TRAINING_DATA_REJECT_KEYS if data_spec.get(key) not in (None, "", [], {}))
+        if requested_pins:
+            raise ValueError("Training proposal execution is explicitly synthetic and cannot pin a dataset path or expected outputs: " + ", ".join(requested_pins))
+        if experiment_config.get("recipe") != _TRAINING_RECIPE:
+            raise ValueError("Training proposal requires the pinned " + _TRAINING_RECIPE + " baseline recipe")
+        if experiment_config.get("source_files") or experiment_config.get("source_hashes"):
+            raise ValueError("Training proposal execution cannot pin additional source modules")
+        if experiment_config.get("dependencies"):
+            raise ValueError("Training proposal execution cannot pin dependency wheels")
+        current = self.workbench.config()
+        current_evaluation = current.get("evaluation")
+        if not isinstance(current_evaluation, dict) or not current_evaluation:
+            raise ValueError("Training proposal requires a pinned workspace evaluation contract")
+        missing = [key for key in _TRAINING_EVALUATION_KEYS if current_evaluation.get(key) in (None, "")]
+        if missing:
+            raise ValueError("Training evaluation schema is incomplete: " + ", ".join(missing))
+        if not isinstance(current_evaluation.get("metric"), str) or current_evaluation.get("direction") not in {"minimize", "maximize"}:
+            raise ValueError("Training evaluation must declare a registered metric and minimize/maximize direction")
+        if type(current_evaluation.get("seed")) is not int or not 0 <= current_evaluation["seed"] <= 2_147_483_647:
+            raise ValueError("Training evaluation seed must be a bounded integer")
+        if current_evaluation != evaluation:
+            raise ValueError("Workspace evaluation contract changed after the Training proposal was pinned")
+        current_data = current.get("data")
+        if not isinstance(current_data, dict):
+            raise ValueError("Workspace data scope is invalid")
+        current_pins = sorted(key for key in _TRAINING_DATA_REJECT_KEYS if current_data.get(key) not in (None, "", [], {}))
+        if current_pins:
+            raise ValueError("Training proposal execution is explicitly synthetic; the workspace cannot pin a dataset path or expected outputs: " + ", ".join(current_pins))
+        if current_data != data_spec:
+            raise ValueError("Workspace data scope changed after the Training proposal was pinned")
+        if request.get("context_sha256") != self._training_context_hash(request):
+            raise ValueError("Research request context pins are inconsistent")
+        report = request.get("report")
+        evidence = report.get("evidence") if isinstance(report, dict) else None
+        if (not isinstance(evidence, dict) or evidence.get("code_check") != "passed"
+                or evidence.get("source_validation") != "static_syntax_and_ast_only"
+                or evidence.get("source_executed") is not False
+                or evidence.get("runtime_verified") is not False
+                or evidence.get("measured_run_id") is not None
+                or evidence.get("metrics_available") is not False
+                or report.get("comparability") != "UNVERIFIED"):
+            raise ValueError("Saved proposal report is not an unexecuted Training proposal")
+        if report.get("official_score") not in (None, False):
+            raise ValueError("Training proposal report cannot claim an official score")
+        files = self.proposal_inputs.read_proposal(request_id)
+        if (hashlib.sha256(files.diff).hexdigest() != report.get("diff_sha256")
+                or report.get("diff_sha256") != request.get("diff_sha256")):
+            raise ValueError("Saved proposal diff hash does not match the request record")
+        if files.diff != canonical_proposal_diff({"workload.py": files.source}):
+            raise ValueError("Saved proposal diff is not the canonical source snapshot")
+        try:
+            validate_editable_workload_files({"workload.py": files.source})
+            compile(files.source, "workload.py", "exec")
+        except (ResearchOutputValidationError, SyntaxError, UnicodeDecodeError) as exc:
+            raise ValueError("Saved proposal source no longer passes the bounded static workload checks") from exc
+        run_config = experiment_config.get("run_config", {})
+        if not isinstance(run_config, dict):
+            raise ValueError("Baseline run configuration is invalid")
+        unsupported = sorted(set(run_config) - _TRAINING_CONFIG_KEYS)
+        if unsupported:
+            raise ValueError("Baseline run configuration has unsupported Training options: " + ", ".join(unsupported))
+        steps = run_config.get("steps", 40)
+        seed = run_config.get("seed", current_evaluation["seed"])
+        rate = run_config.get("learning_rate", 0.08)
+        delay = run_config.get("step_delay_seconds", 0)
+        if type(steps) is not int or not 1 <= steps <= 200:
+            raise ValueError("Training steps must be an integer between 1 and 200 for this bounded local CPU checkpoint")
+        if type(seed) is not int or not 0 <= seed <= 2_147_483_647:
+            raise ValueError("Training seed must be a bounded integer")
+        if type(rate) not in (int, float) or not math.isfinite(float(rate)) or not 0 < float(rate) <= 1:
+            raise ValueError("Training learning_rate must be a finite number above 0 and at most 1")
+        if type(delay) not in (int, float) or not math.isfinite(float(delay)) or not 0 <= float(delay) <= 0.5:
+            raise ValueError("Training step_delay_seconds must be a number between 0 and 0.5")
+        source_digest = hashlib.sha256(files.source).hexdigest()
+        return {
+            "recipe": _TRAINING_RECIPE,
+            "source_path": f"research-proposals/{request_id}/workload.py",
+            "source_sha256": source_digest,
+            "source_files": [], "source_hashes": {}, "dependencies": [],
+            "workspace_id": self.workspace_id, "experiment_id": experiment_id,
+            "notebook_type": "TRAINING", "task_subtype": "Training",
+            "config": {"steps": steps, "seed": seed, "learning_rate": float(rate), "step_delay_seconds": float(delay)},
+            "evaluation": current_evaluation, "baseline": current.get("baseline", {}),
+            "data_spec": data_spec, "data_path": None, "data_path_sha256": None,
+            "result_schema": {"kind": "registered-training-metric", "metric": current_evaluation["metric"],
+                              "version": current_evaluation["version"], "direction": current_evaluation["direction"],
+                              "required_artifact_kinds": ["checkpoint", "report"]},
+            "preflight": True, "timeout_seconds": 60, "max_output_bytes": 262_144,
+            "target_runtime": None,
+            "baseline_experiment_config_sha256": hashlib.sha256(
+                json.dumps(experiment_config, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+            ).hexdigest(),
+            "research_proposal": {
+                "request_id": request_id, "approved_by": actor_id,
+                "context_sha256": request["context_sha256"],
+                "diff_sha256": report["diff_sha256"], "source_sha256": source_digest,
+                "data_sha256": None,
+            },
+        }
+
+    @staticmethod
+    def _training_context_hash(request: dict[str, Any]) -> str:
+        pin = {"baseline_id": request.get("baseline_id"), "data": request.get("data_spec"),
+               "evaluation": request.get("evaluation"), "task_kind": "TRAINING",
+               "mode": "measured_evaluation", "autonomy": request.get("autonomy"),
+               "budget": request.get("budget") or {}}
         return hashlib.sha256(json.dumps(pin, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
     def selects_authorized_runtime(self, agent_profile, runtime_kind):
@@ -315,6 +486,8 @@ class ResearchService:
                                      "artifacts":"list of required output files under context['output_dir']"}}}
                 if req["task_kind"]=="Processing":
                     code_prompt["runner_contract"]=EDITABLE_WORKLOAD_RUNNER_REFERENCE
+                elif req["task_kind"]=="TRAINING":
+                    code_prompt["runner_contract"]=TRAINING_WORKLOAD_RUNNER_REFERENCE
                 code=self._invoke(req,"coder",json.dumps(code_prompt,sort_keys=True),source,cancelled,deadline)
                 changes=self._files(code)
                 for relative,content in changes.items():
