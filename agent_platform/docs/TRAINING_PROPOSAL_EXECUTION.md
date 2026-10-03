@@ -88,8 +88,9 @@ contract after the parent stopped cannot change the resumed experiment.
   hash, pins, runtime compatibility, bounded step) and only then selected deterministically: the
   highest valid integer step wins, an identical canonical state may win a tie, and conflicting states
   at the highest step refuse. An earlier invalid declared record refuses the whole history even when a
-  later one is valid. History is read in explicit bounded pages (100 rows, 500-row ceiling) and a
-  longer history is refused rather than silently truncated at the store default.
+  later one is valid. History is read in explicit pages of 100 artifact rows and refused once paging
+  reaches 500 rows, so an exactly 500-row history is refused and 499 is the largest accepted history;
+  that bound counts every declared artifact row of the attempt, not only the checkpoint-labelled ones.
 - The read itself is bounded: the declared size must be an integer inside the single 20 MB
   structured-record limit before anything else, the real file size must equal it, and only then are
   the bytes read and re-checked against the stored size and hash. A replaced or oversized record is
@@ -241,12 +242,14 @@ usable continuation and that the fixture consumed it, without any claim about ar
 model correctness. Resume of a stopped attempt is also proven across a real platform restart, with the
 live proposal source and workspace contract mutated and then deleted before the restart.
 
-Honest limits of this checkpoint: the durable promoted history is read in bounded pages of 100 rows
-with a 500-row ceiling that **refuses** a longer history rather than scanning it, which is far beyond
-anything the shipped producer can create; the producer promotes only `output/checkpoint.json`, so
-exactly one promoted row is real and every additional history record in the tests is a labelled
-fixture row; and the whole slice is local synthetic CPU training only, with no remote, generated-on-
-provider, competition-data or arbitrary-model-correctness claim.
+Honest limits of this checkpoint: the attempt's declared artifact rows are read in pages of 100 and
+the review is **refused once paging reaches 500 rows** — an exactly 500-row history is refused, so 499
+rows is the largest accepted history — and that bound counts every declared artifact row of the
+attempt, checkpoint-labelled or not, which is far beyond anything the shipped producer can create; the
+producer promotes only `output/checkpoint.json`, so exactly one promoted row is real and every
+additional history record in the tests is a labelled fixture row; and the whole slice is local
+synthetic CPU training only, with no remote, generated-on-provider, competition-data or
+arbitrary-model-correctness claim.
 
 ### Receipts and commands (this checkpoint)
 
@@ -275,7 +278,8 @@ used by the earlier checkpoints (Python 3.12.3, pytest 8.4.2), invoked as
   and two symlink-refusal tests that need a symlink privilege this Windows host does not hold. They
   were identified once by the earlier published `skip-identification.txt` run, not by a new suite run,
   and the platform-suite receipts themselves record only the count.
-- Intermediate failing receipts (`focused-1…5`, `focused-12`) are preserved unchanged as the honest
+- Intermediate failing receipts (`focused-1` through `focused-5`, and `focused-12`) are preserved
+  unchanged as the honest
   history of the fixes; they are not evidence of the final state.
 
 ### Published slice identity

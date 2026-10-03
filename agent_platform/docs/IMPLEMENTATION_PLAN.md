@@ -1293,10 +1293,12 @@ N2 bounded Notion log-delta checkpoint, 2026-10-03 (temporary SQLite, real local
   bundle, checked against its stored size and hash, structurally validated (canonical state hash, pins,
   runtime, bounded step) and then selected deterministically: the highest valid integer step wins, an
   identical canonical state may win a tie, conflicting states at the highest step refuse, and an earlier
-  invalid record refuses the whole history. History is read in bounded pages of 100 rows with a 500-row
-  ceiling that refuses a longer history, and the declared size must be an integer inside the single
-  20 MB structured-record limit and must equal the real file size **before** any bytes are read, with
-  the read bytes re-checked against the stored size and hash afterwards.
+  invalid record refuses the whole history. History is read in pages of 100 artifact rows and the review
+  is refused once paging reaches 500 rows, so an exactly 500-row history is refused and 499 is the
+  largest accepted history; that bound counts every declared artifact row of the attempt, not only the
+  checkpoint-labelled ones. The declared size must be an integer inside the single 20 MB
+  structured-record limit and must equal the real file size **before** any bytes are read, with the
+  read bytes re-checked against the stored size and hash afterwards.
 - **Idempotency.** The same key and body return the same child without a second launch, a changed body
   under the same key is a `409` collision, and this holds across a real platform restart on the same
   temporary SQLite catalog and artifact paths, with the child still completing from the frozen parent
