@@ -1,6 +1,8 @@
+import json
 from pathlib import Path
-from agent_platform.execution.bundle import create_bundle, sha256
-from agent_platform.ports.workbench import PreparedBundle
+from agent_platform.execution.bundle import create_bundle, load_verified, sha256
+from agent_platform.execution.runner import validate_checkpoint_record
+from agent_platform.ports.workbench import ParentHistory, PreparedBundle
 from agent_platform.ports.research_proposals import ResearchProposalInputs, canonical_proposal_diff
 
 class LocalBundleStore:
@@ -8,11 +10,34 @@ class LocalBundleStore:
     def __init__(self, project_root:Path, artifact_root:Path, proposal_inputs:ResearchProposalInputs|None=None):
         self.project_root=project_root.resolve();self.artifact_root=artifact_root.resolve()
         self.proposal_inputs=proposal_inputs
+    def load_parent(self,bundle_ref,manifest_sha256,declared):
+        """Re-read the declared promoted checkpoints from one frozen parent bundle."""
+        root=Path(bundle_ref).resolve()
+        manifest=load_verified(root,manifest_sha256)
+        checkpoints=[]
+        for item in declared:
+            relative=item.get("path")
+            if (not isinstance(relative,str) or "\\" in relative or Path(relative).is_absolute()
+                    or any(part in {"",".",".."} for part in relative.split("/"))):
+                raise ValueError("Declared parent checkpoint path is invalid")
+            path=(root/relative).resolve()
+            if root not in path.parents or not path.is_file():
+                raise ValueError("Declared parent checkpoint is missing from its frozen bundle")
+            raw=path.read_bytes()
+            if sha256(raw)!=item.get("sha256") or len(raw)!=item.get("size_bytes"):
+                raise ValueError("Declared parent checkpoint failed its stored hash or size")
+            state=validate_checkpoint_record(manifest,raw)
+            checkpoints.append({"path":relative,"sha256":item.get("sha256"),"size_bytes":len(raw),"state":state,
+                "state_sha256":sha256(json.dumps(state,sort_keys=True,separators=(",",":"),allow_nan=False).encode())})
+        return ParentHistory(manifest=manifest,checkpoints=tuple(checkpoints),
+                             result_envelope_present=(root/"output"/"result.json").is_file())
     def create(self,run_id,spec):
         expected=spec.get("source_sha256")
         proposal_source=None;proposal_dataset=None
         proposal=spec.get("research_proposal")
-        if proposal is not None:
+        # A resumed proposal is rebuilt from its frozen parent bundle, so the live
+        # proposal directory is never read again and later edits cannot leak in.
+        if proposal is not None and not spec.get("resume_bundle_ref"):
             if self.proposal_inputs is None or not isinstance(proposal,dict):
                 raise ValueError("Research proposal inputs are unavailable")
             files=self.proposal_inputs.read_proposal(proposal.get("request_id"))

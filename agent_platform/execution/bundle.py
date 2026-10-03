@@ -11,6 +11,9 @@ _SAFE_ID = re.compile(r"run_[a-f0-9]{32}$")
 _PACKAGE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+!-]{0,127}$")
 _RECIPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+# Frozen proposal identity pins. A resumed proposal must carry the identical
+# block so a later edit of the live proposal directory cannot change it.
+_PROPOSAL_PINS = ("request_id", "context_sha256", "diff_sha256", "source_sha256", "data_sha256")
 # Opt-in structural checkpoint acceptance for a proposal-declared Training
 # result schema. The requirement is pinned in the manifest and enforced by
 # execution/runner.py; built-in declared workloads do not opt in.
@@ -78,21 +81,31 @@ def create_bundle(root:Path,run_id:str,spec:dict,*,project_root:Path|None=None,
     if proposal is not None:
         request_id=proposal.get("request_id") if isinstance(proposal,dict) else None
         # Only the two explicitly supported proposal contracts may carry saved
-        # proposal source; resume stays refused here as defense in depth.
+        # proposal source. A resumed proposal derives every pin from the frozen
+        # parent bundle instead of the live proposal directory.
         proposal_contract=((recipe=="etc.processing_csv" and notebook_type=="ETC")
                            or (recipe=="training.linear_synthetic" and notebook_type=="TRAINING"))
-        if (resume_root or proposal_source is None or not isinstance(request_id,str)
+        if ((proposal_source is None and resume_root is None) or not isinstance(request_id,str)
                 or not re.fullmatch(r"req_[a-f0-9]{32}",request_id)
                 or not proposal_contract
                 or declared_source!=f"research-proposals/{request_id}/workload.py"):
             raise ValueError("Research proposal bundle source is invalid or missing")
         source_path=None
-        source=proposal_source
-        if (not isinstance(proposal.get("diff_sha256"),str)
-                or not re.fullmatch(r"[a-f0-9]{64}",proposal["diff_sha256"])
-                or proposal.get("source_sha256")!=sha256(source)
-                or spec.get("source_sha256")!=proposal.get("source_sha256")):
-            raise ValueError("Research proposal source/diff pin is inconsistent")
+        if resume_root:
+            frozen=resume_manifest.get("research_proposal")
+            if (not isinstance(frozen,dict) or any(key not in frozen for key in _PROPOSAL_PINS)
+                    or any(proposal.get(key)!=frozen.get(key) for key in _PROPOSAL_PINS)
+                    or spec.get("source_sha256")!=resume_manifest["source"]["sha256"]
+                    or spec.get("source_files")!=[]):
+                raise ValueError("Resumed proposal does not match its frozen parent proposal")
+            source=(resume_root/"workload.py").read_bytes()
+        else:
+            source=proposal_source
+            if (not isinstance(proposal.get("diff_sha256"),str)
+                    or not re.fullmatch(r"[a-f0-9]{64}",proposal["diff_sha256"])
+                    or proposal.get("source_sha256")!=sha256(source)
+                    or spec.get("source_sha256")!=proposal.get("source_sha256")):
+                raise ValueError("Research proposal source/diff pin is inconsistent")
     else:
         if proposal_source is not None:
             raise ValueError("Proposal source bytes require an explicit research proposal pin")

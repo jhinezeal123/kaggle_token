@@ -2,6 +2,8 @@
 from __future__ import annotations
 import time
 import math
+import json
+from copy import deepcopy
 from datetime import datetime
 from typing import Callable
 from agent_platform.domain.enums import RunStatus
@@ -29,6 +31,144 @@ class RunExecutionService:
         if self.launch_access is None:
             return
         self.launch_access.require_launch(run.workspace_id,run.requested_by,run.provider,run.account_ref)
+
+    # A proposal resume may add only this linkage/progress envelope to the frozen
+    # approved specification. Every other field, and every other config key, stays
+    # byte-identical to the persisted parent intent.
+    _RESUME_LINK_KEYS=("resume_state","parent_run_id","resume_bundle_ref","resume_manifest_sha256","logical_run_id")
+    _PROPOSAL_PINS=("request_id","context_sha256","diff_sha256","source_sha256","data_sha256")
+    _PROMOTION_RECEIPT="verified-after-process-tree-termination"
+    _MAX_PROPOSAL_STEPS=200
+    _ARTIFACT_PAGE=100
+    _MAX_DECLARED_RECORDS=500
+
+    def _declared_checkpoints(self,run_id):
+        """Every durable promoted checkpoint row of one attempt.
+
+        Pagination is explicit and bounded, so a longer history is refused
+        instead of being silently truncated at the store's default page.
+        """
+        rows=[];after=0
+        while True:
+            page=self.evidence.artifacts(run_id,after=after,limit=self._ARTIFACT_PAGE)
+            rows.extend(page)
+            if len(page)<self._ARTIFACT_PAGE:break
+            after+=self._ARTIFACT_PAGE
+            if after>=self._MAX_DECLARED_RECORDS:
+                raise ConflictError("The source checkpoint history exceeds the bounded review limit")
+        declared=[]
+        for row in rows:
+            if row.get("kind")!="checkpoint":continue
+            metadata=row.get("metadata")
+            if isinstance(metadata,str):
+                try:metadata=json.loads(metadata)
+                except ValueError:metadata=None
+            if not isinstance(metadata,dict) or metadata.get("resume_state")!=self._PROMOTION_RECEIPT:
+                raise ConflictError("A declared checkpoint was not promoted by verified process-tree termination")
+            declared.append({"path":row.get("relative_path"),"sha256":row.get("sha256"),"size_bytes":row.get("size_bytes")})
+        return declared
+
+    def _proposal_resume_parent(self,run,*,actor_id):
+        """Fail-closed review of one stopped proposal attempt and its frozen bundle."""
+        if run.requested_by!=actor_id:
+            raise PermissionDeniedError("Only the owner of the source attempt may resume it")
+        if run.provider!="local":
+            raise ConflictError("A proposal checkpoint can only be resumed on the local provider")
+        spec=run.spec_snapshot.get("execution_spec") if isinstance(run.spec_snapshot,dict) else None
+        if not isinstance(spec,dict) or not isinstance(spec.get("research_proposal"),dict):
+            raise ConflictError("The source attempt is not a research proposal run")
+        if spec.get("notebook_type")!="TRAINING" or spec.get("recipe")!="training.linear_synthetic":
+            raise ConflictError("Only the bounded synthetic local CPU training contract can resume")
+        if run.status not in {RunStatus.FAILED,RunStatus.CANCELLED}:
+            raise ConflictError("Resume requires a stopped FAILED or CANCELLED source run")
+        saved=self.evidence.execution(run.id)
+        if saved is None or not saved.bundle_ref or not saved.manifest_sha256:
+            raise ConflictError("Source run has no pinned bundle to resume")
+        if saved.state not in {"FAILED","CANCELLED"}:
+            raise ConflictError("Source run has no verified terminal execution receipt")
+        declared=self._declared_checkpoints(run.id)
+        if not declared:raise ConflictError("Source run has no verified training checkpoint")
+        history=self.bundles.load_parent(saved.bundle_ref,saved.manifest_sha256,declared)
+        manifest=history.manifest
+        if manifest.get("run_id")!=run.id:
+            raise ConflictError("The frozen parent bundle belongs to a different run")
+        for key,value in (("recipe",spec.get("recipe")),("notebook_type",spec.get("notebook_type")),
+                ("task_subtype",spec.get("task_subtype")),("workspace_id",spec.get("workspace_id")),
+                ("experiment_id",spec.get("experiment_id")),("config",spec.get("config") or {}),
+                ("evaluation",spec.get("evaluation") or {}),("baseline",spec.get("baseline") or {})):
+            if manifest.get(key)!=value:
+                raise ConflictError("The frozen parent manifest disagrees with the persisted run intent: "+key)
+        source=manifest.get("source") if isinstance(manifest.get("source"),dict) else {}
+        if source.get("path")!=spec.get("source_path") or source.get("sha256")!=spec.get("source_sha256"):
+            raise ConflictError("The frozen parent source disagrees with the persisted run intent")
+        if spec.get("result_schema") is not None and manifest.get("result_schema")!=spec.get("result_schema"):
+            raise ConflictError("The frozen parent result contract disagrees with the persisted run intent")
+        frozen=manifest.get("research_proposal")
+        if not isinstance(frozen,dict) or any(spec["research_proposal"].get(key)!=frozen.get(key) for key in self._PROPOSAL_PINS):
+            raise ConflictError("The frozen parent proposal disagrees with the persisted run intent")
+        if history.result_envelope_present:
+            # Collection only records a validated success envelope for an attempt
+            # it proved successful, so its presence beside a terminal failure
+            # receipt is contradictory: never treat the file as success evidence.
+            raise ConflictError("A source attempt holding an uncollected result envelope cannot resume")
+        return spec,manifest,saved,self._select_parent_checkpoint(history.checkpoints)
+
+    @staticmethod
+    def _select_parent_checkpoint(checkpoints):
+        """Deterministic highest-step choice over already validated promoted records."""
+        if not checkpoints:raise ConflictError("Source run has no verified training checkpoint")
+        best=max(item["state"]["step"] for item in checkpoints)
+        highest=[item for item in checkpoints if item["state"]["step"]==best]
+        if len({item["state_sha256"] for item in highest})>1:
+            raise ConflictError("Conflicting checkpoints share the highest step, so no resume is safe")
+        return highest[0]["state"]
+
+    def _derive_proposal_resume_spec(self,parent_spec,manifest,*,parent_run_id,bundle_ref,manifest_sha256,state,target_steps):
+        """Copy the frozen approved spec and apply only the resume envelope."""
+        child=deepcopy(parent_spec)
+        child["resume_state"]=deepcopy(state)
+        child["parent_run_id"]=parent_run_id
+        child["resume_bundle_ref"]=str(bundle_ref)
+        child["resume_manifest_sha256"]=manifest_sha256
+        child["logical_run_id"]=manifest.get("logical_run_id") or manifest.get("parent_run_id") or parent_run_id
+        child["config"]={**parent_spec["config"],"steps":target_steps}
+        changed={key for key in set(child)|set(parent_spec) if child.get(key)!=parent_spec.get(key)}
+        frozen_config={key:value for key,value in parent_spec["config"].items() if key!="steps"}
+        if (changed-set(self._RESUME_LINK_KEYS)-{"config"}
+                or {key:value for key,value in child["config"].items() if key!="steps"}!=frozen_config):
+            raise ValueError("Resume derivation changed a field outside the resume envelope")
+        return child
+
+    def _bounded_resume_steps(self,state,target_steps):
+        step=state.get("step")
+        if type(target_steps) is not int or isinstance(target_steps,bool) or type(step) is not int:
+            raise ValueError("Resumed training steps must be integers")
+        if not step<target_steps<=self._MAX_PROPOSAL_STEPS:
+            raise ValueError(f"Resumed training must continue within the bounded local CPU limit of {self._MAX_PROPOSAL_STEPS} total steps")
+        return target_steps
+
+    def prepare_proposal_resume(self,source_run,*,actor_id,additional_steps):
+        """Owner-authorized child specification for one stopped proposal attempt."""
+        if type(additional_steps) is not int or isinstance(additional_steps,bool) or additional_steps<1:
+            raise ValueError("additional_steps must be a positive integer")
+        parent_spec,manifest,saved,state=self._proposal_resume_parent(source_run,actor_id=actor_id)
+        return self._derive_proposal_resume_spec(parent_spec,manifest,parent_run_id=source_run.id,
+            bundle_ref=saved.bundle_ref,manifest_sha256=saved.manifest_sha256,state=state,
+            target_steps=self._bounded_resume_steps(state,state["step"]+additional_steps))
+
+    def _validate_proposal_resume(self,spec,run):
+        """Queued re-derivation: the child must be exactly its frozen parent plus the envelope."""
+        parent_id=spec.get("parent_run_id")
+        parent=self.runs.get(parent_id) if isinstance(parent_id,str) else None
+        if parent is None:raise ValueError("Resumed attempt has no durable parent run")
+        if run.requested_by!=parent.requested_by:
+            raise PermissionDeniedError("Only the owner of the source attempt may resume it")
+        parent_spec,manifest,saved,state=self._proposal_resume_parent(parent,actor_id=run.requested_by)
+        config=spec.get("config") if isinstance(spec.get("config"),dict) else {}
+        expected=self._derive_proposal_resume_spec(parent_spec,manifest,parent_run_id=parent.id,
+            bundle_ref=saved.bundle_ref,manifest_sha256=saved.manifest_sha256,state=state,
+            target_steps=self._bounded_resume_steps(state,config.get("steps")))
+        if expected!=spec:raise ValueError("The queued resume differs from its frozen parent derivation")
 
     def _finish_execution(self,run_id,state,prepared,handle):
         """Keep the persisted execution row consistent with a terminal refusal."""
@@ -142,7 +282,9 @@ class RunExecutionService:
             spec=job.payload.get("execution_spec")
             if not isinstance(spec,dict) or spec!=run.spec_snapshot.get("execution_spec"):
                 raise ValueError("Queued execution spec differs from immutable run snapshot")
-            if spec.get("research_proposal") is not None:
+            if spec.get("research_proposal") is not None and spec.get("resume_bundle_ref") is not None:
+                self._validate_proposal_resume(spec,run)
+            elif spec.get("research_proposal") is not None:
                 if self.proposal_validator is None:
                     raise ValueError("Queued research proposal cannot be revalidated")
                 self.proposal_validator.validate_proposal_execution_spec(

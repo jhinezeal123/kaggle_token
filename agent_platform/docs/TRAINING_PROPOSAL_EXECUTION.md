@@ -1,7 +1,7 @@
 # Training proposal execution (explicitly synthetic local CPU checkpoint)
 
 Status: incremental software checkpoint. It does not claim M3/M4 completion, live agent
-training, competition-data training, or proposal-checkpoint resume.
+training, or competition-data training.
 
 ## What is enabled
 
@@ -35,8 +35,8 @@ the Processing contract:
   `dependencies`/`source_files`, a non-`training.linear_synthetic` baseline recipe, a mutated proposal
   source/diff, a drifted workspace evaluation/data contract, malformed or unbounded
   `steps`/`seed`/`learning_rate`/`step_delay_seconds`, and any non-owner approver.
-- Queue dispatch rebuilds the spec and requires exact equality with the persisted intent; resuming a
-  proposal bundle stays refused inside `create_bundle` as defense in depth.
+- Queue dispatch rebuilds the spec and requires exact equality with the persisted intent; a resumed
+  child is instead re-derived from its frozen parent and must match that derivation exactly.
 - Run evidence keeps the same key set: `source_executed true`, `measured_run_id` = the run,
   `comparability UNVERIFIED`, `official_score false`; `metrics_available` is `true` only for TRAINING,
   where it means "the pinned registered synthetic metric was measured", never an official or
@@ -65,16 +65,53 @@ the Processing contract:
   cancellation/failure/timeout receipt, a well-formed state hash and matching
   `code/data/evaluation/compatibility` pins.
 
-## Explicitly deferred (not resumable yet)
+## Proposal-checkpoint resume
 
-A **proposal-sourced training attempt cannot be resumed** in this checkpoint. `POST
-/v1/workspaces/{ws}/runs/{id}/resume` refuses it with `409` **after** launch authorization and
-**before** any checkpoint read or any new intent/job. `bundle.py`'s resume guard is not the only
-obstacle: `LocalBundleStore` reloads the current proposal bytes for a proposal bundle, and the queued
-revalidation rebuilds a spec that cannot equal a resume spec carrying `resume_state`/`parent_run_id`/
-`additional_steps`, so merely relaxing that guard would break provenance. The next checkpoint must
-read the immutable parent bundle through the existing abstractions and never the mutable proposal
-files. Direct declared-workload training resume is untouched and still covered by its existing tests.
+A proposal-sourced TRAINING attempt that stopped `FAILED` or `CANCELLED` **can** be resumed
+(`POST /v1/workspaces/{ws}/runs/{id}/resume` with `{"additional_steps": N}`). The child is a new run
+that continues the frozen parent; the live proposal directory is never read again, so editing or
+deleting `research-proposals/<req>/workload.py`, the saved diff, or the workspace data/evaluation
+contract after the parent stopped cannot change the resumed experiment.
+
+- Admission requires the source owner (`requested_by`), the existing workspace write role and the
+  existing launch authorization, plus a source run that is terminal `FAILED`/`CANCELLED` on the local
+  provider under the synthetic local CPU TRAINING contract, a persisted terminal execution receipt in
+  the same state, and at least one durable promoted checkpoint row whose stored metadata carries the
+  `verified-after-process-tree-termination` receipt written by `collect_checkpoint`. A checkpoint file
+  that merely exists under `output/` is never a candidate: only declared, promoted rows are. An
+  attempt whose bundle holds a collected `output/result.json` envelope is refused — that envelope is
+  written only for an attempt collection proved successful, so its presence beside a terminal failure
+  receipt is contradictory; file presence alone is never success evidence and never rewrites the
+  parent status.
+- Every declared promoted row is re-read from the immutable parent bundle, checked against its stored
+  hash and size, structurally validated with the shared `validate_checkpoint_record` (canonical state
+  hash, pins, runtime compatibility, bounded step) and only then selected deterministically: the
+  highest valid integer step wins, an identical canonical state may win a tie, and conflicting states
+  at the highest step refuse. An earlier invalid declared record refuses the whole history even when a
+  later one is valid. History is read in explicit bounded pages (100 rows, 500-row ceiling) and a
+  longer history is refused rather than silently truncated at the store default.
+- The child specification is the persisted parent intent copied verbatim plus exactly the resume
+  envelope: `resume_state`, `parent_run_id`, `resume_bundle_ref`, `resume_manifest_sha256`, the
+  inherited `logical_run_id`, and `config.steps` = selected step + `additional_steps`. No other field
+  and no other config key may differ, and the parent bundle manifest must agree with the persisted
+  parent intent (run id, recipe, notebook type, task subtype, workspace, experiment, config,
+  evaluation, baseline, source path/hash, proposal pins, result schema).
+- The budget stays the accepted proposal bound: the total target step count must be a JSON integer
+  strictly greater than the selected step and at most 200, so a resumed attempt can never extend the
+  bounded local CPU contract beyond its accepted limit. `additional_steps` is refused when it is a
+  boolean, a string, zero, negative, or when the target leaves that bound; direct declared-workload
+  resume keeps its own unchanged request bounds.
+- `LocalBundleStore`/`create_bundle` rebuild the child from the frozen parent manifest: the proposal
+  pin block, workload bytes, helper modules, inputs, harness files and wheels are copied from the
+  parent bundle, and the live proposal/dataset reads are skipped entirely for a resume. Changing the
+  current runner sources between parent and resume does not replace the parent's frozen harness.
+- Queue dispatch re-derives the expected child from the durable parent and requires exact equality
+  with the persisted child spec before any bundle or environment work, and the requester is re-checked
+  against the durable parent, so a launch permission revoked before the queue is drained denies the
+  actual start.
+- The parent is never modified: its promoted checkpoint, status and evidence stay exactly as recorded.
+  Kaggle/G1 gates still refuse any manifest carrying `parent_run_id` or `resume_checkpoint`, so this
+  resume remains local-only.
 
 ## Outside this slice
 
@@ -171,5 +208,19 @@ script-style entry point. They were deliberately not re-run here.
 Scope boundary of this evidence: the receipt distinctions above are historical and were left as they
 were — `baseline-*.txt` still describe the pre-fix sources they were captured against, and the new
 `final-multi-checkpoint-*.txt` / `full-platform-suite.txt` / `skip-identification.txt` receipts add the
-post-fix and post-integration state. No proposal-sourced resume, remote or generated-dependency
-execution, or real agent/CLI training is claimed; proposal resume remains explicitly deferred.
+post-fix and post-integration state. Remote or generated-dependency execution and real agent/CLI
+training are still not claimed.
+
+## Proposal-checkpoint resume (this checkpoint)
+
+Resume of a stopped proposal-sourced TRAINING attempt now continues the frozen parent instead of being
+refused; direct declared-workload resume and the Processing/ETC proposal path are unchanged. The
+replaced refusal test was not softened: its ineligible-parent, no-intent and promotion-tamper
+assertions are covered by the new cases below, and the promotion refusals it used to carry are kept in
+`test_promoted_checkpoint_tamper_is_still_refused_at_collection`.
+
+The shipped failure path only ever promotes `output/checkpoint.json` through `collect_checkpoint`, so a
+real parent carries exactly one promoted row. Multi-record selection, tie handling and the
+whole-history rule are therefore exercised with explicitly labelled declared fixture rows in a real
+frozen parent bundle, and the pure selection helper is unit-tested with labelled fixture states; no
+real multi-checkpoint promotion is claimed.

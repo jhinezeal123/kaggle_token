@@ -1,6 +1,6 @@
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class Payload(BaseModel):
@@ -49,6 +49,15 @@ class TrackingBindCreate(Payload):
 
 class ResumeCreate(Payload):
     additional_steps: int = Field(default=40, ge=1, le=10000)
+
+    @field_validator("additional_steps", mode="before")
+    @classmethod
+    def _integral_steps(cls, value):
+        # Resume progress is an exact JSON integer: a boolean is an int in Python
+        # and "5" would be coerced silently, so both are refused here.
+        if type(value) is not int:
+            raise ValueError("additional_steps must be an integer")
+        return value
 
 class ResearchProposalRunCreate(Payload):
     confirm: Literal[True]

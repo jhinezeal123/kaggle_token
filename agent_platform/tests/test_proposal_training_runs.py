@@ -10,8 +10,11 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import shutil
 from types import SimpleNamespace
 import textwrap
+import threading
+import time
 from uuid import uuid4
 
 import pytest
@@ -24,9 +27,9 @@ from agent_platform.application.comparison import compare_runs
 from agent_platform.application.research_service import ResearchService
 from agent_platform.domain.enums import RunStatus
 from agent_platform.execution import bundle as execution_bundle
-from agent_platform.execution.bundle import verify_notebook
+from agent_platform.execution.bundle import load_verified, verify_notebook
 from agent_platform.ports.agent_runtime import RuntimeProgress, RuntimeResult
-from agent_platform.ports.errors import PermissionDeniedError
+from agent_platform.ports.errors import ConflictError, PermissionDeniedError
 from agent_platform.ports.research_outputs import EDITABLE_WORKLOAD_RUNNER_REFERENCE, TRAINING_WORKLOAD_RUNNER_REFERENCE
 
 
@@ -114,8 +117,23 @@ _TRAINING_WORKLOAD_TEMPLATE = textwrap.dedent(r'''
         delay = float(config.get("step_delay_seconds", 0))
         output = Path(context["output_dir"])
         target = 2.0
-        weight = 0.0
-        for step in range(steps):
+        resume = context.get("resume_state")
+        if resume is None:
+            weight, start = 0.0, 0
+        else:
+            # A resumed attempt continues the exact frozen state it was handed:
+            # same pins, same seed/rate, same single step counter.
+            for state_key, context_key in (("code_sha256", "source_sha256"), ("data_sha256", "data_sha256"),
+                                           ("evaluation_sha256", "evaluation_sha256"),
+                                           ("compatibility_sha256", "compatibility_sha256")):
+                if resume[state_key] != context[context_key]:
+                    raise ValueError("resume state does not match the pinned " + state_key)
+            if resume["config"]["seed"] != config.get("seed") or float(resume["optimizer"]["learning_rate"]) != rate:
+                raise ValueError("resume state does not match the pinned configuration")
+            weight, start = float(resume["model"]["weight"]), int(resume["step"])
+            if int(resume["sampler_position"]) != start:
+                raise ValueError("resume state is not a consistent step")
+        for step in range(start, steps):
             weight += rate * 0.5 * (target - weight)
             if delay:
                 time.sleep(delay)
@@ -123,7 +141,7 @@ _TRAINING_WORKLOAD_TEMPLATE = textwrap.dedent(r'''
                 _telemetry(context, (step + 1) / steps, {"mse": (weight - target) ** 2})
             if (step + 1) % 5 == 0 or step + 1 == steps:
                 _write_checkpoint(context, config, step + 1, weight, rate, __CHECKPOINT_PATH__, __CHECKPOINT_MALFORMED__)
-            if FAIL_AFTER is not None and step + 1 >= FAIL_AFTER:
+            if FAIL_AFTER is not None and step + 1 >= FAIL_AFTER and start < FAIL_AFTER:
                 raise RuntimeError("synthetic proposal training failed after a verified checkpoint")
         __EXTRA_CHECKPOINTS__
         mse = (weight - target) ** 2
@@ -512,58 +530,509 @@ def test_training_proposal_idempotency_and_restart_keep_one_durable_intent(platf
         restarted.close()
 
 
-def test_failed_training_proposal_retains_verified_checkpoint_and_resume_is_refused(platform):
-    source = _training_source(fail_after=5)
-    prepared = _prepare_training_proposal(platform, source=source)
+def _promoted_checkpoint(runtime, run_id):
+    """The single durable checkpoint row a stopped attempt promoted."""
+    rows = [item for item in runtime.workbench.artifacts(run_id) if item["kind"] == "checkpoint"]
+    assert len(rows) == 1, rows
+    assert json.loads(rows[0]["metadata"])["resume_state"] == "verified-after-process-tree-termination", rows[0]
+    return rows[0]
+
+
+def _resume(client, workspace_id, run_id, *, steps, key):
+    return client.post(f"/v1/workspaces/{workspace_id}/runs/{run_id}/resume",
+                       json={"additional_steps": steps}, headers={"Idempotency-Key": key})
+
+
+def _stopped_failed_proposal(platform, *, key="training-resume-parent-failed"):
+    """One approved proposal attempt run to a real CPU stop that keeps a pinned checkpoint."""
+    prepared = _prepare_training_proposal(platform, source=_training_source(fail_after=5))
+    with _client(platform) as client:
+        approved = _approve(client, prepared.workspace.id, prepared.request_id, key)
+        assert approved.status_code == 202, approved.text
+    run_id = approved.json()["id"]
+    run = _run_queued(platform, prepared.runtime, run_id)
+    assert run.status == RunStatus.FAILED, run.error_message
+    return prepared, run_id, run
+
+
+def _checkpoint_bytes(bundle, row):
+    return (Path(bundle) / row["relative_path"]).read_bytes()
+
+
+def _copy(state):
+    return json.loads(json.dumps(state))
+
+
+def _record_bytes(state):
+    return json.dumps({"state": state, "sha256": hashlib.sha256(
+        json.dumps(state, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()},
+        sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def _declare_fixture_checkpoint(runtime, run_id, bundle, name, state):
+    """Declare one extra promoted checkpoint row.
+
+    The shipped producer only ever promotes output/checkpoint.json, so these rows
+    are labelled fixtures used to exercise the deterministic selection contract.
+    """
+    relative = f"output/{name}"
+    raw = _record_bytes(state)
+    (Path(bundle) / relative).write_bytes(raw)
+    runtime.workbench.add_artifact(run_id, "checkpoint", relative, hashlib.sha256(raw).hexdigest(), len(raw),
+                                   {"resume_state": "verified-after-process-tree-termination"})
+    return relative
+
+
+def test_failed_training_proposal_resumes_into_a_linked_child_attempt(platform):
+    """A stopped attempt continues from its frozen checkpoint, never from live resources."""
+    prepared, parent_id, parent = _stopped_failed_proposal(platform)
+    workspace, runtime = prepared.workspace, prepared.runtime
+    execution = runtime.workbench.execution(parent_id)
+    bundle = Path(execution.bundle_ref)
+    assert execution.state == "FAILED" and not (bundle / "output" / "result.json").exists()
+    row = _promoted_checkpoint(runtime, parent_id)
+    parent_state = json.loads(_checkpoint_bytes(bundle, row).decode("utf-8"))["state"]
+    assert parent_state["step"] == 5
+    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    assert parent_state["code_sha256"] == manifest["source"]["sha256"]
+    parent_spec = parent.spec_snapshot["execution_spec"]
+    frozen_source = (bundle / "workload.py").read_bytes()
+
+    # Everything the parent was approved from is replaced afterwards: the resumed
+    # attempt must still run the frozen source, data and evaluation contract.
+    live = platform.catalog.data_dir / "research" / prepared.request_id / "source" / "workload.py"
+    assert live.is_file()
+    live.write_bytes(live.read_bytes().replace(b"target = 2.0", b"target = 9.0"))
+    runtime.workbench.save_config({"evaluation": {**SYNTHETIC_EVALUATION, "dataset": "replaced dataset",
+                                                  "scope": "replaced scope"},
+                                   "data": {"name": "replaced dataset", "sha256": "0" * 64, "split": "replaced"}})
+    with _client(platform) as client:
+        resumed = _resume(client, workspace.id, parent_id, steps=5, key="training-resume-child-failed")
+        assert resumed.status_code == 202, resumed.text
+        replay = _resume(client, workspace.id, parent_id, steps=5, key="training-resume-child-failed")
+        assert replay.status_code == 202 and replay.json()["id"] == resumed.json()["id"]
+        collision = _resume(client, workspace.id, parent_id, steps=6, key="training-resume-child-failed")
+        assert collision.status_code == 409
+    child_id = resumed.json()["id"]
+    assert child_id != parent_id
+    assert len([run for run in runtime.runs.list(workspace_id=workspace.id) if run.id == child_id]) == 1
+
+    # The live proposal source disappears before the queued child is executed.
+    live.unlink()
+    child = _run_queued(platform, runtime, child_id)
+    assert child.status == RunStatus.SUCCEEDED, child.error_message
+
+    child_execution = runtime.workbench.execution(child_id)
+    child_bundle = Path(child_execution.bundle_ref)
+    child_manifest = load_verified(child_bundle, child_execution.manifest_sha256)
+    assert child_manifest["parent_run_id"] == parent_id
+    assert child_manifest["logical_run_id"] == manifest["logical_run_id"] == parent_id
+    assert child_manifest["source"]["sha256"] == manifest["source"]["sha256"]
+    assert (child_bundle / "workload.py").read_bytes() == frozen_source
+    assert child_manifest["data_sha256"] == manifest["data_sha256"]
+    assert child_manifest["evaluation_sha256"] == manifest["evaluation_sha256"]
+    assert child_manifest["compatibility_sha256"] == manifest["compatibility_sha256"]
+    assert child_manifest["research_proposal"] == manifest["research_proposal"]
+    assert child_manifest["harness_files"] == manifest["harness_files"]
+    assert child_manifest["dependencies"] == manifest["dependencies"]
+    assert child_manifest["inputs"]["declared"] == manifest["inputs"]["declared"]
+    assert child_manifest["resume_checkpoint"]["parent_run_id"] == parent_id
+    assert (child_bundle / "input" / "resume-state.json").read_bytes() == json.dumps(
+        parent_state, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+    child_spec = child.spec_snapshot["execution_spec"]
+    envelope = {"resume_state", "parent_run_id", "resume_bundle_ref", "resume_manifest_sha256", "logical_run_id", "config"}
+    assert {key: value for key, value in child_spec.items() if key not in envelope} == \
+           {key: value for key, value in parent_spec.items() if key not in envelope}
+    assert child_spec["resume_state"] == parent_state
+    assert child_spec["parent_run_id"] == parent_id and child_spec["resume_bundle_ref"] == execution.bundle_ref
+    assert child_spec["resume_manifest_sha256"] == execution.manifest_sha256
+    assert child_spec["config"] == {**parent_spec["config"], "steps": 10}
+    assert child_manifest["config"] == child_spec["config"]
+
+    # Numerical control: the resumed attempt must land exactly where the same
+    # synthetic recipe would after ten uninterrupted steps from the same seed.
+    control = _prepare_training_proposal(platform, steps=10)
+    with _client(platform) as client:
+        approved = _approve(client, control.workspace.id, control.request_id, "training-resume-control")
+        assert approved.status_code == 202, approved.text
+    control_run = _run_queued(platform, control.runtime, approved.json()["id"])
+    assert control_run.status == RunStatus.SUCCEEDED, control_run.error_message
+    control_bundle = Path(control.runtime.workbench.execution(control_run.id).bundle_ref)
+    control_result = json.loads((control_bundle / "output" / "result.json").read_text(encoding="utf-8"))
+    child_result = json.loads((child_bundle / "output" / "result.json").read_text(encoding="utf-8"))
+    assert child_result["measurements"] == control_result["measurements"] == {"mse": child.metrics["mse"]}
+    assert control_run.metrics["mse"] == child.metrics["mse"]
+    assert child_result["payload"]["final_weight"] == control_result["payload"]["final_weight"]
+    assert (child_result["payload"]["steps"], control_result["payload"]["steps"]) == (10, 10)
+
+
+def test_cancelled_training_proposal_resumes_from_its_promoted_checkpoint(platform):
+    """A cancelled proposal attempt resumes once its checkpoint promotion is proven."""
+    prepared = _prepare_training_proposal(
+        platform, source=_training_source(),
+        experiment_config={"run_config": {"steps": 40, "seed": 17, "step_delay_seconds": 0.15}})
     workspace, runtime, request_id = prepared.workspace, prepared.runtime, prepared.request_id
     with _client(platform) as client:
-        response = _approve(client, workspace.id, request_id, "training-failed-1")
-        assert response.status_code == 202, response.text
-    run_id = response.json()["id"]
-    run = _run_queued(platform, runtime, run_id)
-    assert run.status == RunStatus.FAILED
-    execution = runtime.workbench.execution(run_id)
-    bundle = Path(execution.bundle_ref)
-    assert execution.state == "FAILED"
-    assert not (bundle / "output" / "result.json").exists()
-    logged = " ".join(item["text"] for item in runtime.workbench.logs(run_id, limit=2000)["items"])
-    assert "synthetic proposal training failed after a verified checkpoint" in logged
-    checkpoint = next(item for item in runtime.workbench.artifacts(run_id) if item["kind"] == "checkpoint")
-    raw = (bundle / "output" / "checkpoint.json").read_bytes()
-    assert checkpoint["sha256"] == hashlib.sha256(raw).hexdigest()
-    record = json.loads(raw.decode("utf-8"))
-    state = record["state"]
-    assert record["sha256"] == hashlib.sha256(json.dumps(state, sort_keys=True, separators=(",", ":"),
-                                                       allow_nan=False).encode()).hexdigest()
-    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
-    assert state["step"] == 5
-    assert state["code_sha256"] == manifest["source"]["sha256"]
-    assert state["data_sha256"] == manifest["data_sha256"]
-    assert state["evaluation_sha256"] == manifest["evaluation_sha256"]
-    assert state["compatibility_sha256"] == manifest["compatibility_sha256"]
-
+        approved = _approve(client, workspace.id, request_id, "training-resume-parent-cancelled")
+        assert approved.status_code == 202, approved.text
+        parent_id = approved.json()["id"]
+        job = runtime.jobs.dequeue(kind="run.submit", require_execution=True)
+        assert job and job.payload["run_id"] == parent_id
+        worker = threading.Thread(target=platform._process_submission, args=(runtime, job), daemon=True)
+        worker.start()
+        cancel_worker = None
+        try:
+            deadline = time.monotonic() + 30
+            saved = None
+            while time.monotonic() < deadline:
+                saved = runtime.workbench.execution(parent_id)
+                if saved and (Path(saved.bundle_ref) / "output" / "checkpoint.json").is_file():
+                    break
+                time.sleep(0.02)
+            assert saved and (Path(saved.bundle_ref) / "output" / "checkpoint.json").is_file()
+            cancelled = client.post(f"/v1/workspaces/{workspace.id}/runs/{parent_id}/cancel")
+            assert cancelled.status_code == 202, cancelled.text
+            # Cancellation travels on its own coordinator lane: drain it explicitly.
+            cancel_job = runtime.jobs.dequeue(kind="run.cancel")
+            assert cancel_job and cancel_job.payload["run_id"] == parent_id
+            cancel_worker = threading.Thread(target=runtime.execution.process_cancel,
+                                            args=(cancel_job,), daemon=True)
+            cancel_worker.start()
+        finally:
+            worker.join(timeout=60)
+            if cancel_worker is not None:
+                cancel_worker.join(timeout=60)
+    parent = runtime.runs.require(parent_id)
+    assert parent.status == RunStatus.CANCELLED, parent.error_message
+    execution = runtime.workbench.execution(parent_id)
+    assert execution.state == "CANCELLED"
+    row = _promoted_checkpoint(runtime, parent_id)
+    state = json.loads(_checkpoint_bytes(execution.bundle_ref, row).decode("utf-8"))["state"]
+    assert state["step"] % 5 == 0 and 5 <= state["step"] < 40
     with _client(platform) as client:
-        refused = client.post(f"/v1/workspaces/{workspace.id}/runs/{run_id}/resume", json={"additional_steps": 3},
-                              headers={"Idempotency-Key": "training-resume-1"})
-    assert refused.status_code == 409
-    assert "not resumable in this checkpoint" in refused.json()["error"]
-    assert len(runtime.runs.list(workspace_id=workspace.id)) == 1
-    assert runtime.jobs.counts_by_state().get("pending", 0) == 0
+        resumed = _resume(client, workspace.id, parent_id, steps=5, key="training-resume-child-cancelled")
+        assert resumed.status_code == 202, resumed.text
+    child = _run_queued(platform, runtime, resumed.json()["id"])
+    assert child.status == RunStatus.SUCCEEDED, child.error_message
+    assert child.spec_snapshot["execution_spec"]["resume_state"] == state
 
+
+@pytest.mark.parametrize("case,expected", [
+    ("stale_bytes", "failed its stored hash or size"),
+    ("forged_pins", "differs from its pinned source, data or evaluation"),
+    ("runtime_mismatch", "Python environment differs from its pinned runtime"),
+    ("unbounded_step", "progress step must be a bounded integer"),
+    ("edited_manifest", "Bundle manifest does not match the durable run-intent hash"),
+    ("unpromoted_row", "not promoted by verified process-tree termination"),
+    ("result_envelope", "uncollected result envelope"),
+    ("conflicting_tie", "Conflicting checkpoints share the highest step"),
+    ("earlier_invalid", "failed its stored hash or size"),
+])
+def test_proposal_resume_refuses_tampered_or_unverified_parent_state(platform, tmp_path, case, expected):
+    prepared, parent_id, parent = _stopped_failed_proposal(platform, key=f"training-resume-tamper-{case}")
+    workspace, runtime = prepared.workspace, prepared.runtime
+    execution = runtime.workbench.execution(parent_id)
+    frozen = Path(execution.bundle_ref)
+    row = _promoted_checkpoint(runtime, parent_id)
+    state = json.loads(_checkpoint_bytes(frozen, row).decode("utf-8"))["state"]
+    assert state["step"] == 5
+
+    # Each case works on its own byte-identical copy of the frozen parent bundle
+    # so no case can leak into the next one.
+    bundle = tmp_path / case
+    shutil.copytree(frozen, bundle)
+    runtime.workbench.save_execution(parent_id, execution.state, execution.handle,
+                                     manifest_sha256=execution.manifest_sha256, bundle_ref=str(bundle))
+    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    if case == "stale_bytes":
+        (bundle / row["relative_path"]).write_bytes(_checkpoint_bytes(bundle, row) + b"\n")
+    elif case in {"forged_pins", "runtime_mismatch", "unbounded_step"}:
+        # The forged record is promoted under its own declared path, so the stored
+        # hash and size match and the structural validation is what must refuse it.
+        forged = _copy(state)
+        forged["step"], forged["sampler_position"] = 20, 20
+        if case == "forged_pins":
+            forged["code_sha256"] = "1" * 64
+        elif case == "runtime_mismatch":
+            forged["environment"] = {"python": "3.0.0", "device": "cpu", "amp": "not applicable"}
+        else:
+            forged["step"] = manifest["config"]["steps"] + 1
+            forged["sampler_position"] = forged["step"]
+        _declare_fixture_checkpoint(runtime, parent_id, bundle, "checkpoint-forged.json", forged)
+    elif case == "edited_manifest":
+        (bundle / "manifest.json").write_text("{}\n", encoding="utf-8")
+    elif case == "unpromoted_row":
+        extra = _copy(state)
+        extra["step"], extra["sampler_position"] = 20, 20
+        raw = _record_bytes(extra)
+        (bundle / "output" / "checkpoint-2.json").write_bytes(raw)
+        runtime.workbench.add_artifact(parent_id, "checkpoint", "output/checkpoint-2.json",
+                                       hashlib.sha256(raw).hexdigest(), len(raw), {"pinned_before_launch": True})
+    elif case == "result_envelope":
+        (bundle / "output" / "result.json").write_text("{}\n", encoding="utf-8")
+    elif case in {"conflicting_tie", "earlier_invalid"}:
+        highest = _copy(state)
+        highest["step"], highest["sampler_position"] = 20, 20
+        _declare_fixture_checkpoint(runtime, parent_id, bundle, "checkpoint-10.json", highest)
+        if case == "conflicting_tie":
+            other = _copy(highest)
+            other["model"]["weight"] = float(highest["model"]["weight"]) + 1.0
+            _declare_fixture_checkpoint(runtime, parent_id, bundle, "checkpoint-11.json", other)
+        else:
+            (bundle / row["relative_path"]).write_bytes(_checkpoint_bytes(bundle, row) + b"\n")
+    runs_before = len(runtime.runs.list(workspace_id=workspace.id))
+    with _client(platform) as client:
+        refused = _resume(client, workspace.id, parent_id, steps=5, key=f"training-resume-refused-{case}")
+    assert refused.status_code in {400, 409}, (refused.status_code, refused.text)
+    assert expected in refused.json()["error"], refused.json()
+    assert len(runtime.runs.list(workspace_id=workspace.id)) == runs_before
+    assert runtime.jobs.counts_by_state().get("pending", 0) == 0
+    assert runtime.runs.require(parent_id).status == RunStatus.FAILED
+
+
+def test_proposal_resume_ignores_undeclared_higher_step_outputs(platform, tmp_path):
+    """Only declared, promoted rows are candidates: a stray output file is never a resume point."""
+    prepared, parent_id, parent = _stopped_failed_proposal(platform, key="training-resume-stray")
+    workspace, runtime = prepared.workspace, prepared.runtime
+    execution = runtime.workbench.execution(parent_id)
+    bundle = tmp_path / "stray"
+    shutil.copytree(execution.bundle_ref, bundle)
+    runtime.workbench.save_execution(parent_id, execution.state, execution.handle,
+                                     manifest_sha256=execution.manifest_sha256, bundle_ref=str(bundle))
+    row = _promoted_checkpoint(runtime, parent_id)
+    state = json.loads(_checkpoint_bytes(bundle, row).decode("utf-8"))["state"]
+    stray = _copy(state)
+    stray["step"], stray["sampler_position"] = 20, 20
+    (bundle / "output" / "checkpoint-undeclared.json").write_bytes(_record_bytes(stray))
+    with _client(platform) as client:
+        resumed = _resume(client, workspace.id, parent_id, steps=5, key="training-resume-stray-child")
+        assert resumed.status_code == 202, resumed.text
+    child = _run_queued(platform, runtime, resumed.json()["id"])
+    assert child.status == RunStatus.SUCCEEDED, child.error_message
+    assert child.spec_snapshot["execution_spec"]["resume_state"]["step"] == 5
+
+
+def test_proposal_resume_accepts_an_identical_declared_tie_at_the_highest_step(platform, tmp_path):
+    """Identical canonical states at the highest step choose deterministically."""
+    prepared, parent_id, parent = _stopped_failed_proposal(platform, key="training-resume-tie")
+    workspace, runtime = prepared.workspace, prepared.runtime
+    execution = runtime.workbench.execution(parent_id)
+    bundle = tmp_path / "tie"
+    shutil.copytree(execution.bundle_ref, bundle)
+    runtime.workbench.save_execution(parent_id, execution.state, execution.handle,
+                                     manifest_sha256=execution.manifest_sha256, bundle_ref=str(bundle))
+    row = _promoted_checkpoint(runtime, parent_id)
+    state = json.loads(_checkpoint_bytes(bundle, row).decode("utf-8"))["state"]
+    highest = _copy(state)
+    highest["step"], highest["sampler_position"] = 20, 20
+    _declare_fixture_checkpoint(runtime, parent_id, bundle, "checkpoint-20.json", highest)
+    _declare_fixture_checkpoint(runtime, parent_id, bundle, "checkpoint-21.json", _copy(highest))
+    with _client(platform) as client:
+        resumed = _resume(client, workspace.id, parent_id, steps=5, key="training-resume-tie-child")
+        assert resumed.status_code == 202, resumed.text
+    child = _run_queued(platform, runtime, resumed.json()["id"])
+    assert child.status == RunStatus.SUCCEEDED, child.error_message
+    resumed_state = child.spec_snapshot["execution_spec"]["resume_state"]
+    assert resumed_state["step"] == 20 and resumed_state == highest
+
+
+def test_checkpoint_selection_is_deterministic_over_validated_records():
+    """Labelled fixture states exercise the pure selection contract."""
+    from agent_platform.application.run_execution_service import RunExecutionService
+
+    def record(step, state_hash, weight=0.0):
+        return {"state": {"step": step, "model": {"weight": weight}}, "state_sha256": state_hash}
+
+    selected = RunExecutionService._select_parent_checkpoint([record(5, "a"), record(20, "b"), record(10, "c")])
+    assert selected == {"step": 20, "model": {"weight": 0.0}}
+    assert RunExecutionService._select_parent_checkpoint([record(7, "a"), record(7, "a")])["step"] == 7
+    with pytest.raises(ConflictError, match="Conflicting checkpoints"):
+        RunExecutionService._select_parent_checkpoint([record(7, "a"), record(7, "b")])
+    with pytest.raises(ConflictError, match="no verified training checkpoint"):
+        RunExecutionService._select_parent_checkpoint([])
+
+
+def test_proposal_resume_refuses_ineligible_parents_without_new_intent(platform):
+    # A completed attempt has nothing to continue.
+    done = _prepare_training_proposal(platform)
+    with _client(platform) as client:
+        approved = _approve(client, done.workspace.id, done.request_id, "training-resume-done")
+        assert approved.status_code == 202, approved.text
+    done_run = _run_queued(platform, done.runtime, approved.json()["id"])
+    assert done_run.status == RunStatus.SUCCEEDED, done_run.error_message
+    with _client(platform) as client:
+        refused = _resume(client, done.workspace.id, done_run.id, steps=5, key="training-resume-done-child")
+    assert refused.status_code == 409 and "FAILED or CANCELLED" in refused.json()["error"], refused.json()
+    assert len(done.runtime.runs.list(workspace_id=done.workspace.id)) == 1
+    assert done.runtime.jobs.counts_by_state().get("pending", 0) == 0
+
+    # A live attempt must stop before any resume, and an acknowledged cancellation
+    # that never produced a promoted checkpoint is not resumable either.
+    live = _prepare_training_proposal(
+        platform, source=_training_source(),
+        experiment_config={"run_config": {"steps": 40, "seed": 17, "step_delay_seconds": 0.4}})
+    with _client(platform) as client:
+        approved = _approve(client, live.workspace.id, live.request_id, "training-resume-running")
+        assert approved.status_code == 202, approved.text
+        running_id = approved.json()["id"]
+        job = live.runtime.jobs.dequeue(kind="run.submit", require_execution=True)
+        assert job and job.payload["run_id"] == running_id
+        worker = threading.Thread(target=platform._process_submission, args=(live.runtime, job), daemon=True)
+        worker.start()
+        cancel_worker = None
+        try:
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and live.runtime.runs.require(running_id).status != RunStatus.RUNNING:
+                time.sleep(0.02)
+            assert live.runtime.runs.require(running_id).status == RunStatus.RUNNING
+            refused = _resume(client, live.workspace.id, running_id, steps=5, key="training-resume-running-child")
+            assert refused.status_code == 409 and "FAILED or CANCELLED" in refused.json()["error"], refused.json()
+            assert live.runtime.workbench.execution(running_id) is not None
+            assert client.post(f"/v1/workspaces/{live.workspace.id}/runs/{running_id}/cancel").status_code == 202
+            # The coordinator runs cancellation on its own lane: drain it here.
+            cancel_job = live.runtime.jobs.dequeue(kind="run.cancel")
+            assert cancel_job and cancel_job.payload["run_id"] == running_id
+            cancel_worker = threading.Thread(target=live.runtime.execution.process_cancel,
+                                             args=(cancel_job,), daemon=True)
+            cancel_worker.start()
+        finally:
+            worker.join(timeout=60)
+            if cancel_worker is not None:
+                cancel_worker.join(timeout=60)
+    assert live.runtime.runs.require(running_id).status == RunStatus.CANCELLED
+    assert len(live.runtime.runs.list(workspace_id=live.workspace.id)) == 1
+
+    acked = _prepare_training_proposal(platform)
+    with _client(platform) as client:
+        approved = _approve(client, acked.workspace.id, acked.request_id, "training-resume-acked")
+        assert approved.status_code == 202, approved.text
+        acked_id = approved.json()["id"]
+        assert client.post(f"/v1/workspaces/{acked.workspace.id}/runs/{acked_id}/cancel").status_code == 202
+    acked_run = _run_queued(platform, acked.runtime, acked_id)
+    assert acked_run.status == RunStatus.CANCELLED and acked_run.metrics == {}
+    assert not [item for item in acked.runtime.workbench.artifacts(acked_id) if item["kind"] == "checkpoint"]
+    with _client(platform) as client:
+        refused = _resume(client, acked.workspace.id, acked_id, steps=5, key="training-resume-acked-child")
+    # An acknowledged cancellation that never reached the environment has no
+    # bundle at all, so it is refused even earlier than a missing checkpoint.
+    assert refused.status_code == 409 and "Source run has no" in refused.json()["error"], refused.json()
+    assert len(acked.runtime.runs.list(workspace_id=acked.workspace.id)) == 1
+
+    # Only the owner of the source attempt may resume it: the workspace role alone
+    # is not enough, and the refusal creates no intent.
+    prepared, parent_id, parent = _stopped_failed_proposal(platform, key="training-resume-owner")
+    with pytest.raises(PermissionDeniedError, match="owner of the source attempt"):
+        prepared.runtime.execution.prepare_proposal_resume(parent, actor_id="other-member", additional_steps=5)
+    assert len(prepared.runtime.runs.list(workspace_id=prepared.workspace.id)) == 1
+
+    # Labelled boundary fixtures: a non-training proposal contract and a remote
+    # provider are refused before any checkpoint or bundle read.
+    for name, provider, mutation in (("etc", "local", {"notebook_type": "ETC"}),
+                                     ("remote", "kaggle", {})):
+        spec = dict(parent.spec_snapshot["execution_spec"])
+        spec.update(mutation)
+        fixture = prepared.runtime.runs.launch(prepared.experiment.id, provider=provider,
+                                              account_ref="acct-fixture" if provider == "kaggle" else None,
+                                              actor_id="local-user", request_key=f"training-resume-boundary-{name}",
+                                              execution_spec=spec)
+        fixture.transition(RunStatus.FAILED, error="boundary fixture")
+        prepared.runtime.run_repository.save(fixture)
+        with pytest.raises(ConflictError, match="training contract|local provider"):
+            prepared.runtime.execution.prepare_proposal_resume(fixture, actor_id="local-user", additional_steps=5)
+
+
+def test_queued_proposal_resume_revalidates_its_frozen_parent_before_any_environment_work(platform, tmp_path):
+    """A queued resume re-derives its parent before a bundle or process exists."""
+    prepared, parent_id, parent = _stopped_failed_proposal(platform, key="training-resume-queued")
+    workspace, runtime = prepared.workspace, prepared.runtime
+    execution = runtime.workbench.execution(parent_id)
+    with _client(platform) as client:
+        resumed = _resume(client, workspace.id, parent_id, steps=5, key="training-resume-queued-child")
+        assert resumed.status_code == 202, resumed.text
+    child_id = resumed.json()["id"]
+    assert runtime.runs.require(child_id).status == RunStatus.QUEUED
+    assert runtime.jobs.counts_by_state().get("pending", 0) == 1
+
+    # The frozen parent changes after admission: the queued attempt must be refused
+    # before any bundle, environment or process work.
+    row = _promoted_checkpoint(runtime, parent_id)
+    (Path(execution.bundle_ref) / row["relative_path"]).write_bytes(_checkpoint_bytes(execution.bundle_ref, row) + b"\n")
+    child = _run_queued(platform, runtime, child_id)
+    assert child.status == RunStatus.FAILED, child.error_message
+    assert "stored hash or size" in (child.error_message or ""), child.error_message
+    assert runtime.workbench.execution(child_id) is None
+    assert not list(Path(execution.bundle_ref).parent.glob(f"{child_id}*"))
+    assert runtime.jobs.counts_by_state().get("pending", 0) == 0
+    assert runtime.runs.require(parent_id).status == RunStatus.FAILED
+
+
+def test_queued_proposal_resume_denies_a_revoked_launch_permission(platform):
+    """Permission revoked between admission and drain denies the actual start."""
+    prepared, parent_id, parent = _stopped_failed_proposal(platform, key="training-resume-revoked")
+    workspace, runtime = prepared.workspace, prepared.runtime
+    with _client(platform) as client:
+        resumed = _resume(client, workspace.id, parent_id, steps=5, key="training-resume-revoked-child")
+        assert resumed.status_code == 202, resumed.text
+    child_id = resumed.json()["id"]
+
+    class Revoked:
+        def require_launch(self, *args, **kwargs):
+            raise PermissionDeniedError("launch permission was revoked before the queue was drained")
+
+    runtime.execution.launch_access = Revoked()
+    child = _run_queued(platform, runtime, child_id)
+    assert child.status != RunStatus.SUCCEEDED, child.error_message
+    assert runtime.workbench.execution(child_id) is None
+    assert runtime.runs.require(parent_id).status == RunStatus.FAILED
+
+
+def test_promoted_checkpoint_tamper_is_still_refused_at_collection(platform):
+    """Promotion keeps refusing a stale or forged record even after the stop."""
+    prepared, parent_id, parent = _stopped_failed_proposal(platform, key="training-resume-collect")
+    runtime = prepared.runtime
+    execution = runtime.workbench.execution(parent_id)
+    bundle = Path(execution.bundle_ref)
+    row = _promoted_checkpoint(runtime, parent_id)
+    raw = _checkpoint_bytes(bundle, row)
+    record = json.loads(raw.decode("utf-8"))
+    assert record["sha256"] == hashlib.sha256(json.dumps(record["state"], sort_keys=True, separators=(",", ":"),
+                                                       allow_nan=False).encode()).hexdigest()
     stale = json.loads(raw.decode("utf-8"))
     stale["state"]["code_sha256"] = "0" * 64
-    (bundle / "output" / "checkpoint.json").write_text(json.dumps(stale, sort_keys=True), encoding="utf-8")
+    (bundle / row["relative_path"]).write_text(json.dumps(stale, sort_keys=True), encoding="utf-8")
     with pytest.raises(RuntimeError, match="state hash is invalid"):
         runtime.execution.notebook_env.collect_checkpoint(execution.handle)
 
     forged = json.loads(raw.decode("utf-8"))
     forged["state"]["code_sha256"] = "1" * 64
-    forged["sha256"] = hashlib.sha256(json.dumps(forged["state"], sort_keys=True, separators=(",", ":"),
-                                                 allow_nan=False).encode()).hexdigest()
-    (bundle / "output" / "checkpoint.json").write_text(json.dumps(forged, sort_keys=True), encoding="utf-8")
+    (bundle / row["relative_path"]).write_bytes(_record_bytes(forged["state"]))
     with pytest.raises(RuntimeError, match="differs from its pinned"):
         runtime.execution.notebook_env.collect_checkpoint(execution.handle)
-    (bundle / "output" / "checkpoint.json").write_bytes(raw)
+    (bundle / row["relative_path"]).write_bytes(raw)
+
+
+def test_proposal_resume_step_budget_stays_bounded_and_integral(platform):
+    prepared, parent_id, parent = _stopped_failed_proposal(platform, key="training-resume-budget")
+    workspace, runtime = prepared.workspace, prepared.runtime
+    with _client(platform) as client:
+        for body in ({"additional_steps": True}, {"additional_steps": 0}, {"additional_steps": -1},
+                     {"additional_steps": "5"}):
+            invalid = client.post(f"/v1/workspaces/{workspace.id}/runs/{parent_id}/resume",
+                                  json=body, headers={"Idempotency-Key": f"training-resume-budget-{body}"})
+            assert invalid.status_code == 422, (body, invalid.status_code, invalid.text)
+        beyond = _resume(client, workspace.id, parent_id, steps=200, key="training-resume-budget-beyond")
+        assert beyond.status_code == 400 and "bounded local CPU limit of 200" in beyond.json()["error"], beyond.json()
+    assert len(runtime.runs.list(workspace_id=workspace.id)) == 1
+    assert runtime.jobs.counts_by_state().get("pending", 0) == 0
+
+    # The declared bound itself is still usable: progress is bounded in total, not per request.
+    with _client(platform) as client:
+        resumed = _resume(client, workspace.id, parent_id, steps=195, key="training-resume-budget-edge")
+        assert resumed.status_code == 202, resumed.text
+    child = _run_queued(platform, runtime, resumed.json()["id"])
+    assert child.status == RunStatus.SUCCEEDED, child.error_message
+    assert child.spec_snapshot["execution_spec"]["config"]["steps"] == 200
 
 
 @pytest.mark.parametrize("variant,expected", [

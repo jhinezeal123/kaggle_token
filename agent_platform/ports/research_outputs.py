@@ -84,6 +84,7 @@ TRAINING_WORKLOAD_RUNNER_REFERENCE: dict[str, Any] = {
                          "code_sha256", "data_sha256", "evaluation_sha256", "compatibility_sha256", "environment"],
         "pin_rule": "state.code_sha256, state.data_sha256, state.evaluation_sha256 and state.compatibility_sha256 must be copied from context['source_sha256'], context['data_sha256'], context['evaluation_sha256'] and context['compatibility_sha256']; a checkpoint that disagrees with those pins is refused and can never be resumed.",
         "frequency": "write the checkpoint at least every 5 steps and at the final step",
+        "resume_contract": "An owner-approved attempt that stopped FAILED or CANCELLED may be resumed only inside this same bounded local CPU contract: read context['resume_state'], verify its pins, continue from exactly state['step'] keeping the same state shape, and stay within the same total step limit. Saved source is not resume-compatible by itself and no other recipe may be mixed in; the resumed attempt runs the parent's frozen source and pinned inputs, never a later edit of research-proposals/ or of current resources.",
     },
     "proposal_validation": "The research proposal path performs Python syntax and AST structure checks only; it does not execute proposed source or establish runtime acceptance. A measured metric exists only after the owner-approved run actually executes.",
 }

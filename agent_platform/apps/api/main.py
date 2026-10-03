@@ -651,12 +651,16 @@ def create_app(*, platform=None, settings=None, github_identity=None):
             else:
                 require_shared_credential_owner(platform, who)
         source_spec=source.spec_snapshot.get("execution_spec") if isinstance(source.spec_snapshot,dict) else None
-        if (isinstance(source_spec,dict) and source_spec.get("research_proposal") is not None
-                and source_spec.get("notebook_type")=="TRAINING"):
-            # A proposal-sourced training attempt is bound to mutable saved proposal
-            # bytes, so reviving it here could not preserve its approved pins. Refuse
-            # before any checkpoint read and before creating a new intent or job.
-            raise ConflictError("A proposal-sourced training attempt is not resumable in this checkpoint; re-approve the proposal to start a fresh attempt from its pinned source")
+        if isinstance(source_spec,dict) and source_spec.get("research_proposal") is not None:
+            # Proposal-sourced attempt: the child specification is derived from the
+            # frozen parent bundle by the application service, which refuses any
+            # stopped-but-unverified, tampered, conflicting or out-of-budget source.
+            if source_spec.get("notebook_type")!="TRAINING":
+                raise ConflictError("Only a training proposal attempt can resume in this checkpoint")
+            execution_spec=rt.execution.prepare_proposal_resume(source,actor_id=who.id,additional_steps=body.additional_steps)
+            return jsonable_encoder(rt.runs.launch(source.experiment_id,actor_id=who.id,provider=source.provider,
+                account_ref=source.account_ref if source.provider=="kaggle" else None,accelerator=None,notes="Resumed from "+run_id,request_key=idempotency_key,
+                execution_spec=execution_spec))
         if source.status not in {RunStatus.FAILED,RunStatus.CANCELLED}:
             raise ConflictError("Resume requires a stopped FAILED or CANCELLED source run")
         saved=rt.workbench.execution(run_id)
