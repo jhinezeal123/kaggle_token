@@ -1,7 +1,10 @@
 # Workspace account access (CP2 backend wiring)
 
-Status: backend wiring implemented, uncommitted, focused tests green. Frontend is a
-separate later task. Global account inventory is unchanged.
+Status: CP2 is implemented, committed and accepted for this checkpoint — backend grant storage and
+scoped capabilities plus the desktop panel (8 GUI scenarios, 315 checks, 0 failed). Acceptance
+evidence, the run history and the recorded evidence limitations are appended to
+`IMPLEMENTATION_PLAN.md` in the CP2 section dated 2026-10-03. Global account inventory behaviour is
+unchanged, and the shared (Tailscale) mode still has no real two-device proof.
 
 ## What this slice is
 

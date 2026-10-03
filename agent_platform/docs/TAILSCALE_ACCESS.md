@@ -248,3 +248,14 @@ coordinator's OS user.
   path that spends a private resource still applies.
 - GitHub transitional login is retained until Tailscale parity is verified on real devices.
 - Overall gates remain **OPEN**.
+
+## CP2 status note (2026-10-03)
+
+Workspace account grants are now stored (catalog schema 4) and read per workspace; the member-facing
+panel reflects the caller's role-derived capabilities for that workspace only, and an error from one
+workspace cannot disable another workspace's capabilities or show that workspace's grant notice.
+
+Honest limits for this document: the shared mode was NOT validated with a real Tailscale Serve run or
+two devices - identity is exercised through the injected `tailscale-user-login` header in
+fixture-based tests. No historical state migration is claimed. Acceptance evidence for the slice is
+appended to `IMPLEMENTATION_PLAN.md` in the CP2 section dated 2026-10-03.

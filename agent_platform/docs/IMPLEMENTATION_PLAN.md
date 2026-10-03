@@ -956,3 +956,63 @@ Full platform suite record (pinned interpreter, unbuffered, one child process pe
   the backup Windows symlink privilege (WinError 1314), the optional exact-pinned W&B SDK contract,
   and the POSIX-only workbench process-group containment.
 - No N1 source file changed between the two runs; only this documentation was appended.
+
+## CP2 - workspace account access: committed slice, acceptance evidence, honest limits (2026-10-03)
+
+Slice: workspace-scoped account access. Catalog schema 4 holds workspace grant rows; the capability
+set is derived from the caller's role in that workspace; the desktop panel reads one scoped payload
+and grants/revokes against the same scope key (owner, workspace_id, account_ref).
+
+Commits: core "Add workspace launch authorization core with injected grant policy" (6e9515bc),
+snapshot "CP2: workspace account access, scoped capabilities and desktop GUI" (0104c3f4),
+tracking-test repair "Fix tracking restart test lifecycle" (a9fa03dc, the frozen tested revision).
+
+Acceptance evidence on a9fa03dc (blob hashes in the root-visible report):
+- Desktop GUI QA: 8 scenarios, 315 checks, 0 failed (api 74, owner 34, member 37, viewer 37,
+  wsowner 24, ts401 16, switch 35, mutation 58); all 7 browser profiles removed by exact path; the
+  earlier incident directory was preserved.
+- Focused backend: workspace account access and launch authorization tests green (23 + 20).
+- Combined suite, guarded harness, pinned venv Python 3.12.3 / pytest 8.4.2, `agent_platform/tests
+  -q -rs`: 437 passed, 4 skipped, 1 warning in 434.59s; pytest return code file exactly 0.
+- Baseline skips (counted unpassed): Windows symlink in test_accounts, WinError 1314 symlink in
+  test_backup, optional exact-pinned W&B SDK contract, POSIX process-group containment in
+  test_workbench.
+- Desktop build: vite build exit 0 -> dist/assets/index-Cl39VqU3.js (229.02 kB) and
+  dist/assets/index-KdwlgRm_.css (26.81 kB).
+
+Evidence limitation, recorded as a fact: the OS exit code of the pytest child for that final run is
+UNAVAILABLE. The detached wrapper's timeout path ended before it appended its `child_os_exit` line,
+so no OS-level receipt exists; the child process was observed absent afterwards, no worker killed it,
+and the pytest return code file independently reads 0. No claim is made here about proven interpreter
+teardown, and the empty faulthandler stack file is NOT treated as proof that nothing crashed, because
+the watchdog is cancelled as soon as pytest returns.
+
+Run history, recorded because these runs are explicitly NOT acceptance:
+- N1 revision 845a22cf (prior slice): 394 passed, 4 skipped, exit 0.
+- CP2 attempt A used an unguarded helper that ran pytest at module top level. Under Windows spawn the
+  SDK child re-imports __main__ as __mp_main__, so the child re-ran pytest (nested progress inside
+  captured stdout; a 2s bound observed as ~20s) and could overwrite parent receipts. Root diagnosed
+  this from the log and the helper; the helper now keeps all operational work in main() behind
+  `if __name__ == "__main__"`, and the focused re-check of the two affected node ids through it was
+  2 passed with OS exit 0. No product code, test deadline or assertion was changed for this, and
+  attempt A is not evidence of product flakiness.
+- CP2 attempt B ran the guarded helper and was interrupted at 65% + 11 items with no exit file and no
+  summary: unknown outcome, not acceptance, not repeated as a failing-test retry.
+- CP2 attempt C is the accepted run recorded above.
+- The first CP2 combined run (unguarded, 1 failed / 436 passed / 4 skipped) legitimately failed on the
+  tracking restart test, which is why that test was repaired.
+
+Tracking-test repair: test_refresh_restart_quarantines_intent_without_clearing_cache now stops the
+coordinator immediately after initialize(), asserts it is not running before any workspace, run or
+job is created, and closes each app in a finally block. The coordinator ticks every 0.5s and
+dispatches tracking.refresh jobs itself, so the test was racing a second consumer of the queue it
+dequeues by hand. This is a deterministic test-lifecycle correction; it is not claimed as the
+confirmed cause of any earlier full-suite failure, and production queue, scheduler and reader were
+not modified.
+
+Open gates (not claimed complete): no real Tailscale Serve run and no two-device proof; identity is
+exercised through the injected tailscale-user-login header in fixture-based tests only. The live
+Kaggle checkpoint remains cancelled/not re-run. No historical state migration is claimed. Desktop QA
+is browser automation against a fixture app, not a production deployment. Macro milestones M3, M4 and
+M5 remain unchecked. No credentials were read or printed, no vendor API was called, no native agent
+CLI ran and no Kaggle session operation was used for this evidence.
