@@ -584,7 +584,10 @@ def test_kaggle_sdk_hard_deadline_interrupts_slow_headers_and_body():
     server=ThreadingHTTPServer(("127.0.0.1",0),Handler);thread=Thread(target=server.serve_forever,daemon=True);thread.start()
     try:
         url=f"http://127.0.0.1:{server.server_port}/"
-        assert _bounded_child_call("agent_platform.tests.sdk_child_fixtures:slow_local_http_request",(url,),4)==(True,"ok")
+        # Positive control only: the whole-operation cap here also covers the
+        # Windows cold spawn plus the child's requests import, so it uses the
+        # production client's 20s default instead of the interrupt caps below.
+        assert _bounded_child_call("agent_platform.tests.sdk_child_fixtures:slow_local_http_request",(url,),20)==(True,"ok")
         for mode in ("headers","body"):
             Handler.mode=mode;reached.clear();started=time.monotonic()
             try:_bounded_child_call("agent_platform.tests.sdk_child_fixtures:slow_local_http_request",(url,),6)
