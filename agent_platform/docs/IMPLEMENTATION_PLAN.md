@@ -1019,3 +1019,69 @@ used=1, remaining=0. No historical state migration is claimed. Desktop QA
 is browser automation against a fixture app, not a production deployment. Macro milestones M3, M4 and
 M5 remain unchecked. No credentials were read or printed, no vendor API was called, no native agent
 CLI ran and no Kaggle session operation was used for this evidence.
+
+## CP2 follow-up - empty-bootstrap / global-refresh connection state (2026-10-03)
+
+Slice: an App-only follow-up on the CP2 workspace-account surface. A successful identity plus
+workspace-list read now reports a healthy connection even with zero workspaces; the global Refresh
+carries its own single flight and pending state (immediate on click, `aria-busy`, disabled button,
+neutral "Checking connection..." instead of a false Offline); and the selected workspace is read after
+the awaits, so a selection made while the list was in flight stays selected. Scoped account access,
+catalog schema, grant storage, backup/export, the MCP tools and the existing tests are unchanged.
+
+Source commit: "Report a healthy connection for an empty workspace list during global refresh"
+(0b5f5e3). Files: `agent_platform/frontend/src/App.tsx` (+27/-8) and the new
+`agent_platform/tests/desktop_qa_connection_state.py`. Working-tree App.tsx sha256 FE2BCB8A...; the
+committed blob is the repository's ordinary LF-normalized form (009C32C7..., 63021 bytes), and the new
+QA file is committed byte-identical to its reviewed form (77766806...).
+
+Evidence, fixture-based on this PC (temporary SQLite catalogs, fake inventory installed before
+Platform.initialize, no scheduler tick, no provider, credential or network peer):
+
+- Build (isolated outDir; the served dist is never written by QA):
+  `npm.cmd run build -- --outDir %TEMP%\cp2-qa-connection-state\dist --emptyOutDir`
+  -> exit 0, 9.8 s, tsc -b + vite 8.3.1, index.html 57E10A99..., assets/index-YjdfqJ_f.js
+  D59E6448....
+- QA: `python agent_platform/tests/desktop_qa_connection_state.py --shots
+  %TEMP%\cp2-qa-connection-state\shots --dist %TEMP%\cp2-qa-connection-state\dist`
+  -> nine browser scenarios, 304 named checks, zero failures, 114.0 s; the invoking background job
+  reported completion as exit code 0, and the harness records its own PID 13640 and duration in the
+  report. No OS-level exit receipt beyond that reported completion is claimed.
+- Scenario/check breakdown: bootstrap-empty-owner, bootstrap-empty-member and bootstrap-empty-viewer
+  (25 each: a healthy empty list reports Connected with no Offline or API-unavailable text, the owner
+  create form stays enabled, member/viewer keep the existing no-create prompt, and no workspace or
+  account row is invented); hold-startup (28: an actually issued `/v1/workspaces` response held in
+  flight, pending observed while that exact request is still unfinished, no second bootstrap from
+  duplicate dispatches, release -> HTTP 200 and a healthy shell); duplicate-click (22); hold-selection
+  (24: global Refresh held open on A, B selected while it is still held, B stays selected with B's own
+  scoped accounts/capabilities unchanged after release); failure-recovery (60: 503 on `/v1/me`, 401 on
+  `/v1/me` and 403 on `/v1/workspaces`, each readable, pending cleared and capabilities failed closed
+  with no invented owner fallback, then one explicit Refresh recovers the shell); switch (36 = the
+  prior 35 plus one served-build check) and mutation (59 = the prior 58 plus one).
+- Falsification: the same empty-list scenario against a copy of the pre-fix bundle fails 4 checks and
+  reproduces "Offline - retrying" / "API unavailable" for a healthy empty list, so the new checks are
+  not vacuous.
+
+Local receipts (this PC, not repository artifacts): `%TEMP%\cp2-qa-connection-state\` holds
+connection-state-report.json, final-run.log, build.log, 16 desktop screenshots under `shots\` and the
+pre-fix falsification receipt under `shots-prefix\`. The previously preserved incident directory was
+not touched.
+
+Honest limits: the automatic full backend suite was NOT rerun for this App-only change, and the
+earlier 437 passed / 4 skipped evidence belongs to its own recorded backend source - it is not
+re-claimed here. Direct duplicate invocation of the internal singleflight callback was not DOM-proven
+(React suppresses clicks on a disabled button: four dispatched duplicates were each observed with
+disabled=true); the disabled-button and no-duplicate-network behavior was proven, and the single
+flight remains defense in depth for programmatic callers. QA served the isolated build through a
+QA-only ASGI overlay because the app resolves its frontend directory from `__file__` and exposes no
+settings seam, so the bundle the local preview served was not replaced while testing.
+
+Open gates (unchanged, not claimed complete): no real Tailscale Serve run and no two-device proof -
+identity is exercised through the injected header in fixture-based tests only, and the second-device
+gate is deferred by the owner. Live Kaggle cancellation and checkpoint acceptance remain OPEN: both
+frozen run attempts stay SUBMISSION_UNCERTAIN, no provider operation, cancellation, status query or
+reconciliation was performed and none is permitted, there is no terminal checkpoint proof, and the
+native run budget stands at max_runs=1, used=1, remaining=0. No historical state migration is claimed.
+Desktop QA is browser automation against a fixture app, not a production deployment. Macro milestones
+M3, M4 and M5 remain unchecked. No credentials were read or printed, no vendor API was called, no
+native agent CLI ran and no Kaggle session operation was used for this evidence.

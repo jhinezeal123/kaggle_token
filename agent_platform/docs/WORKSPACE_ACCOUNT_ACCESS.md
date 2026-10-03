@@ -170,3 +170,14 @@ coordinator, no grants versus not-ready grants) is asserted against the real API
 with the bounded-read counts and the canonical/legacy/malformed quota shapes. See
 `agent_platform/tests/test_workspace_account_access.py`. A live Kaggle resume is **not** claimed:
 resume keeps its pinned-account read guard and is covered without live proof.
+
+## Connection-state follow-up (CP2, 2026-10-03)
+
+An App-only follow-up after the CP2 acceptance above: a successful identity plus workspace-list read
+now reports a healthy connection with zero workspaces, the global Refresh has immediate pending
+feedback and its own single flight, and the workspace selection is read after the awaits. Scoped
+account access, grant storage, catalog schema and the resource panels are unchanged. Evidence, exact
+commands and limits are recorded in `IMPLEMENTATION_PLAN.md` under "CP2 follow-up - empty-bootstrap /
+global-refresh connection state (2026-10-03)": nine browser scenarios, 304 named checks, zero failures,
+114.0 s on temporary SQLite/API fixtures, with the full backend suite explicitly not rerun for this
+App-only change.
