@@ -382,5 +382,3 @@ this slice only gives them a lane, a tick and a scoped surface.
   this document; the isolated 32-check component QA was **not** repeated because the panel blob
   is unchanged. Still not covered: multi-device Tailscale G3, narrow/mobile/touch layout, live
   Notion or Kaggle round trips, and any production load or latency claim.
-
-

@@ -645,7 +645,7 @@ def scenario_owner(shots: Path) -> Receipt:
             receipt.equal("owner.mismatched_origin_still_refused", mismatched, 403)
             row = fx.log_status("shared", "ack")
             receipt.check("owner.sqlite_row_is_pending_with_the_job",
-                          row.get("state") == "PENDING" and bool(row.get("job_id")), 
+                          row.get("state") == "PENDING" and bool(row.get("job_id")),
                           {key: row.get(key) for key in ("state", "job_id", "acknowledged_through")})
 
             # The post-write read must recover the *new* cached state from SQLite, not a
