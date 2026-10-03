@@ -74,7 +74,7 @@ def _connect(path: Path) -> sqlite3.Connection:
 
 
 def _make_source(tmp_path: Path, *, workspace_version=9, catalog_version=4, log_sync=None,
-                 name="released-data"):
+                 notes=False, name="released-data"):
     data_dir = tmp_path / name
     (data_dir / "workspaces").mkdir(parents=True)
     workspace_path = data_dir / "workspaces" / f"{WS}.sqlite3"
@@ -126,6 +126,33 @@ def _make_source(tmp_path: Path, *, workspace_version=9, catalog_version=4, log_
                  log_sync.get("pending_sha256"), log_sync.get("pending_marker"),
                  json.dumps(log_sync.get("pending_payload"), sort_keys=True), log_sync["required_action"], NOW),
             )
+        if notes:
+            # A released v11 workspace carries observed team-notes state: an
+            # accepted revision, a second accepted revision and one labelled
+            # bounded diagnostic observation, plus a recorded conflict.
+            db.execute(
+                "INSERT INTO notion_run_notes(binding_version,local_run_id,remote_page_id,state,current_revision,"
+                "current_digest,current_complete,current_truncated,partial_revision,baseline_revision,"
+                "baseline_platform_revision,conflict,conflict_refs,observed_at,page_last_edited_time,page_editor_id,"
+                "job_id,error_category,required_action,updated_at) VALUES(1,?,?,'STALE',2,?,1,0,3,2,?,1,?,?,?,?,"
+                "NULL,'NOTION_NOTES_OVERSIZED',?,?)",
+                (RUN, PAGE, "c" * 64, "b" * 64,
+                 json.dumps({"kind": "edited_in_both_places", "remote_before": 1, "remote_after": 2,
+                             "platform_before": "a" * 64, "platform_after": "b" * 64, "observed_at": NOW}),
+                 NOW, NOW, "user-page-editor", "The Notes value is longer than the platform bound", NOW),
+            )
+            for revision, source, complete, truncated, text, reason in (
+                (1, "text", 1, 0, "human edit one", None),
+                (2, "text", 1, 0, "human edit two", None),
+                (3, "diagnostic", 0, 1, "x" * 40, "NOTION_NOTES_OVERSIZED"),
+            ):
+                db.execute(
+                    "INSERT INTO notion_run_note_revisions(binding_version,local_run_id,revision,digest,source,"
+                    "complete,truncated,text,text_chars,mentions,partial_reason,observed_at,page_last_edited_time,"
+                    "page_editor_id,platform_revision,created_at) VALUES(1,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?)",
+                    (RUN, revision, hashlib.sha256(f"{revision}:{text}".encode()).hexdigest(), source, complete,
+                     truncated, text, len(text), reason, NOW, NOW, "user-page-editor", "a" * 64, NOW),
+                )
         db.commit()
 
     artifact_root = data_dir / "artifacts" / RUN
@@ -189,10 +216,10 @@ def test_a_released_v9_source_exports_without_mutating_the_original(tmp_path):
     assert [item["id"] for item in report["experiments"]] == [EXP]
     assert [item["id"] for item in report["runs"]] == [RUN]
     assert _tree_digest(source["data_dir"]) == before
-    assert schema.WORKSPACE_VERSION == 10, "the released source stays readable at 9 while the app is at 10"
+    assert schema.WORKSPACE_VERSION == 11, "the released source stays readable at 9 while the app is at 11"
 
 
-def test_a_released_v9_archive_restores_into_a_fresh_v10_destination(tmp_path):
+def test_a_released_v9_archive_restores_into_a_fresh_v11_destination(tmp_path):
     source = _make_source(tmp_path, catalog_version=3, workspace_version=9)
     source_digest = _tree_digest(source["data_dir"])
     adapter, backup_dir = _snapshot(tmp_path, source)
@@ -205,12 +232,14 @@ def test_a_released_v9_archive_restores_into_a_fresh_v10_destination(tmp_path):
     with closing(_connect(destination / "catalog.sqlite3")) as catalog:
         assert catalog.execute("PRAGMA user_version").fetchone()[0] == schema.CATALOG_VERSION
         row = catalog.execute("SELECT provisioning_state,schema_version,database_name FROM workspaces").fetchone()
-        assert tuple(row) == ("READY", 10, f"workspaces/{WS}.sqlite3")
+        assert tuple(row) == ("READY", 11, f"workspaces/{WS}.sqlite3")
         assert catalog.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
         assert catalog.execute("SELECT COUNT(*) FROM oauth_flows").fetchone()[0] == 0
     with closing(_connect(destination / "workspaces" / f"{WS}.sqlite3")) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 11
         assert db.execute("SELECT COUNT(*) FROM notion_log_syncs").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM notion_run_notes").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM notion_run_note_revisions").fetchone()[0] == 0
         assert db.execute("SELECT COUNT(*) FROM run_logs WHERE run_id=?", (RUN,)).fetchone()[0] == 2
         assert json.loads(db.execute("SELECT payload FROM runs WHERE id=?", (RUN,)).fetchone()[0]) == RUN_PAYLOAD
         mirror = db.execute("SELECT data_source_id,collection_state FROM notion_mirror").fetchone()
@@ -241,7 +270,8 @@ def test_a_v10_archive_restore_preserves_durable_log_sync_state(tmp_path):
     destination = tmp_path / "restored-v10"
     adapter.restore(backup_dir, destination)
     with closing(_connect(destination / "workspaces" / f"{WS}.sqlite3")) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 11
+        assert db.execute("SELECT COUNT(*) FROM notion_run_notes").fetchone()[0] == 0
         row = db.execute(
             "SELECT toggle_block_id,toggle_marker,toggle_phase,acknowledged_through,pending_first_sequence,"
             "pending_last_sequence,pending_sha256,pending_marker,pending_payload,pending_phase,state,"
@@ -255,7 +285,7 @@ def test_a_v10_archive_restore_preserves_durable_log_sync_state(tmp_path):
     assert _tree_digest(backup_dir) == archive_digest
 
 
-@pytest.mark.parametrize("value", [8, 11, 0, -1, True, False, 9.0, "9", "9 ", None, [9]])
+@pytest.mark.parametrize("value", [8, 12, 0, -1, True, False, 9.0, "9", "9 ", None, [9]])
 def test_unknown_or_future_workspace_versions_are_refused(tmp_path, value):
     source = _make_source(tmp_path, workspace_version=9)
     adapter, backup_dir = _snapshot(tmp_path, source)
@@ -314,15 +344,17 @@ def test_a_failed_staged_workspace_migration_leaves_no_destination_or_stage(tmp_
 def test_version_constants_keep_catalog_parity_and_add_only_the_workspace_step():
     assert schema.CATALOG_VERSION == 4
     assert schema.SUPPORTED_CATALOG_VERSIONS == (3, 4)
-    assert schema.WORKSPACE_VERSION == 10
-    assert schema.SUPPORTED_WORKSPACE_VERSIONS == (9, 10)
+    assert schema.WORKSPACE_VERSION == 11
+    assert schema.SUPPORTED_WORKSPACE_VERSIONS == (9, 10, 11)
     assert isinstance(schema.SUPPORTED_WORKSPACE_VERSIONS, tuple)
     assert all(type(item) is int for item in schema.SUPPORTED_WORKSPACE_VERSIONS)
     assert schema.known_workspace_version(9) == 9 and schema.known_workspace_version(10) == 10
-    for refused in (8, 11, 0, -1, True, False, 9.0, "9", None, [9], {"9": 9}):
+    assert schema.known_workspace_version(11) == 11
+    for refused in (8, 12, 0, -1, True, False, 9.0, "9", None, [9], {"9": 9}):
         with pytest.raises(ValueError):
             schema.known_workspace_version(refused)
-    # The released 9 -> 10 step is additive: it only adds the empty log-sync table.
+    # Every released step is additive: 9 -> 10 adds the empty log-sync table, and
+    # 10 -> 11 adds only the two empty imported-notes tables.
     with closing(_connect(Path(":memory:"))) as memory:
         memory.execute("PRAGMA foreign_keys=ON")
         schema.migrate_workspace(memory, target_version=9)
@@ -333,6 +365,44 @@ def test_version_constants_keep_catalog_parity_and_add_only_the_workspace_step()
             "SELECT name FROM sqlite_master WHERE type='table'")}
         assert after - before == {"notion_log_syncs"}
         assert memory.execute("SELECT COUNT(*) FROM notion_log_syncs").fetchone()[0] == 0
+        schema.migrate_workspace(memory, target_version=11)
+        final = {row[0] for row in memory.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        assert final - after == {"notion_run_notes", "notion_run_note_revisions"}
+        assert memory.execute("SELECT COUNT(*) FROM notion_run_notes").fetchone()[0] == 0
+        assert memory.execute("SELECT COUNT(*) FROM notion_run_note_revisions").fetchone()[0] == 0
+
+
+def test_a_v11_archive_restore_preserves_the_imported_notes_history(tmp_path):
+    """The observed human-notes history survives backup and restore unchanged."""
+    source = _make_source(tmp_path, workspace_version=11, notes=True)
+    adapter, backup_dir = _snapshot(tmp_path, source, name="released-v11")
+    archive_digest = _tree_digest(backup_dir)
+    assert _manifest(backup_dir)["workspace_schema_version"] == 11
+
+    destination = tmp_path / "restored-v11"
+    adapter.restore(backup_dir, destination)
+    with closing(_connect(destination / "workspaces" / f"{WS}.sqlite3")) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 11
+        state = db.execute(
+            "SELECT binding_version,remote_page_id,state,current_revision,current_complete,current_truncated,"
+            "partial_revision,baseline_revision,baseline_platform_revision,conflict,conflict_refs,observed_at,"
+            "page_editor_id,error_category,required_action FROM notion_run_notes").fetchone()
+        assert tuple(state[0:6]) == (1, PAGE, "STALE", 2, 1, 0)
+        assert state[6] == 3 and state[7] == 2 and state[8] == "b" * 64
+        assert state[9] == 1 and json.loads(state[10])["kind"] == "edited_in_both_places"
+        assert state[11] == NOW and state[12] == "user-page-editor"
+        assert state[13] == "NOTION_NOTES_OVERSIZED" and state[14]
+        revisions = db.execute(
+            "SELECT revision,source,complete,truncated,text,text_chars,mentions,partial_reason,platform_revision "
+            "FROM notion_run_note_revisions ORDER BY revision").fetchall()
+        assert [(row[0], row[1], row[2]) for row in revisions] == [
+            (1, "text", 1), (2, "text", 1), (3, "diagnostic", 0)]
+        assert [row[4] for row in revisions] == ["human edit one", "human edit two", "x" * 40]
+        assert revisions[2][3] == 1 and revisions[2][7] == "NOTION_NOTES_OVERSIZED"
+        assert all(row[8] in ("a" * 64, "b" * 64) for row in revisions)
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert _tree_digest(backup_dir) == archive_digest
 
 
 def test_a_staged_v9_copy_is_migrated_without_touching_the_archive(tmp_path):
@@ -345,7 +415,9 @@ def test_a_staged_v9_copy_is_migrated_without_touching_the_archive(tmp_path):
     shutil.copyfile(archived, staged)
     adapter._migrate_staged_workspace(staged, 9)
     with closing(_connect(staged)) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 11
         assert db.execute("SELECT COUNT(*) FROM notion_log_syncs").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM notion_run_notes").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM notion_run_note_revisions").fetchone()[0] == 0
         assert db.execute("SELECT COUNT(*) FROM run_logs WHERE run_id=?", (RUN,)).fetchone()[0] == 2
     assert archived.read_bytes() == archive_bytes

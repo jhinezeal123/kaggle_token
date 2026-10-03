@@ -26,6 +26,7 @@ from agent_platform.application.markdown_report import MarkdownReportExporter
 from agent_platform.application.tracking_service import TrackingService
 from agent_platform.application.notion_mirror import NotionMirrorService
 from agent_platform.application.notion_logs import NotionLogService
+from agent_platform.application.notion_notes import NotionNotesService
 from agent_platform.infrastructure.agent_runtime import CodexCliRuntime
 from agent_platform.domain.events import DomainEvent
 from agent_platform.domain.enums import RunStatus
@@ -52,6 +53,7 @@ from agent_platform.infrastructure.persistence.workbench import WorkbenchStore
 from agent_platform.infrastructure.persistence.tracking_cache import SQLiteTrackingCache
 from agent_platform.infrastructure.persistence.notion_mirror import SQLiteNotionMirrorStore
 from agent_platform.infrastructure.persistence.notion_logs import SQLiteNotionLogStore
+from agent_platform.infrastructure.persistence.notion_notes import SQLiteNotionNotesStore
 from agent_platform.infrastructure.notion_transport import NotionHttpTransport
 from agent_platform.infrastructure.wandb_reader import WandbSdkProcessReader
 from agent_platform.apps.settings import tailscale_actor_id
@@ -61,8 +63,10 @@ _NOTION_JOB_MAX_SECONDS = 50.0
 _NOTION_JOB_FINALIZATION_MARGIN_SECONDS = 10.0
 # The one Notion lane serves exactly these durable kinds; anything else fails
 # closed without a service call. The order here is only the rotation's seed.
-_NOTION_JOB_KINDS = ("notion.collection.initialize", "notion.runs.sync", "notion.logs.sync")
+_NOTION_JOB_KINDS = ("notion.collection.initialize", "notion.runs.sync", "notion.logs.sync",
+                     "notion.notes.sync")
 _NOTION_LOG_KIND = "notion.logs.sync"
+_NOTION_NOTES_KIND = "notion.notes.sync"
 # One automatic log-delta pass per workspace at most this often; the pass itself
 # is a short local SQLite read/queue with no HTTP and no job scope.
 _NOTION_LOG_QUEUE_SECONDS = 10.0
@@ -225,6 +229,7 @@ class WorkspaceRuntime:
     tracking: TrackingService
     notion: NotionMirrorService
     notion_logs: NotionLogService
+    notion_notes: NotionNotesService
 
 
 class _WorkspaceEvents:
@@ -376,7 +381,33 @@ class Platform:
         # Same lane, same token, same workspace file: the log mirror is composed
         # from the workspace's own session, job queue and local log reader.
         notion_logs = NotionLogService(workspace_id, SQLiteNotionLogStore(session, jobs), self.notion_transport, workbench)
-        return WorkspaceRuntime(session, experiments, runs, collaboration, events, jobs, run_repo, workbench, execution, research, tracking, notion, notion_logs)
+        # The same adapter also serves the read-only notes import; the notes port
+        # declares no write method, so this composition adds no new capability.
+        notion_notes = NotionNotesService(workspace_id, SQLiteNotionNotesStore(session, jobs),
+                                          self.notion_transport,
+                                          owner_probe=self._notion_owner_probe(workspace_id))
+        return WorkspaceRuntime(session, experiments, runs, collaboration, events, jobs, run_repo, workbench, execution, research, tracking, notion, notion_logs, notion_notes)
+
+    def _notion_owner_probe(self, workspace_id):
+        """Read-only permission probe for one workspace: `actor_id -> bool`.
+
+        It answers exactly the question the API asked when the import was queued:
+        this actor is still an owner of this workspace and, in shared mode, is still
+        the configured coordinator owner whose credential would be spent. It reads
+        the catalog role only; it writes nothing, starts nothing and takes no lease.
+        """
+        def probe(actor_id):
+            if not isinstance(actor_id, str) or not actor_id:
+                return False
+            try:
+                if self.catalog.role(workspace_id, actor_id) != "owner":
+                    return False
+            except Exception:
+                return False
+            if self.settings.auth_mode == "tailscale":
+                return bool(self.coordinator_actor_id) and actor_id == self.coordinator_actor_id
+            return True
+        return probe
 
     def close(self):
         self._stopping = True
@@ -699,6 +730,8 @@ class Platform:
         """
         if kind == _NOTION_LOG_KIND:
             return runtime.notion_logs
+        if kind == _NOTION_NOTES_KIND:
+            return runtime.notion_notes
         if kind in _NOTION_JOB_KINDS:
             return runtime.notion
         return None

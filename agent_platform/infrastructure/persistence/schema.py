@@ -1,7 +1,7 @@
 """Small, app-managed SQLite migrations using only Python's sqlite3 module."""
 
 CATALOG_VERSION = 4
-WORKSPACE_VERSION = 10
+WORKSPACE_VERSION = 11
 
 # Catalog schema versions this application can verify or restore: the current
 # version plus the immediately previous released one, whose archives stay
@@ -14,7 +14,9 @@ if SUPPORTED_CATALOG_VERSIONS[-1] != CATALOG_VERSION:
 # Workspace schema versions this application can verify or restore, under the
 # same rule: a released workspace archive stays readable because every
 # workspace step is additive, and a restore advances only its own staged copy.
-SUPPORTED_WORKSPACE_VERSIONS = (9, 10)
+# Both previously released versions stay listed, so a v9 or v10 archive is still
+# verifiable and restorable instead of being cut off by the new v11 step.
+SUPPORTED_WORKSPACE_VERSIONS = (9, 10, 11)
 if SUPPORTED_WORKSPACE_VERSIONS[-1] != WORKSPACE_VERSION:
     raise RuntimeError("Supported workspace versions must end at the current workspace version")
 
@@ -338,6 +340,63 @@ WORKSPACE_MIGRATIONS = [
             UNIQUE(binding_version,remote_page_id)
         )""",
         "CREATE INDEX notion_log_syncs_state ON notion_log_syncs(binding_version,state,updated_at)",
+    ],
+    [
+        # Additive only: two empty tables for the read-only import of the
+        # team-owned `Notes` property of an already mapped run page. No existing
+        # row, column or index is rewritten, and no import is implied by the
+        # migration. `notion_run_notes` is the narrow per-run/binding refresh
+        # state (one row per run per binding revision); `notion_run_note_revisions`
+        # is the append-only observed history, so a third remote edit can never
+        # erase an earlier human revision the way a single previous-text column
+        # would. `complete=1` marks a revision the platform accepts as
+        # authoritative; a bounded diagnostic observation is stored with
+        # complete=0 and never replaces the current accepted revision.
+        """CREATE TABLE notion_run_notes (
+            binding_version INTEGER NOT NULL CHECK(binding_version>=1),
+            local_run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+            remote_page_id TEXT,
+            state TEXT NOT NULL CHECK(state IN ('PENDING','RUNNING','IMPORTED','STALE','WAITING_USER','ERROR')),
+            current_revision INTEGER,
+            current_digest TEXT,
+            current_complete INTEGER CHECK(current_complete IS NULL OR current_complete IN (0,1)),
+            current_truncated INTEGER NOT NULL DEFAULT 0 CHECK(current_truncated IN (0,1)),
+            partial_revision INTEGER,
+            baseline_revision INTEGER,
+            baseline_platform_revision TEXT,
+            conflict INTEGER NOT NULL DEFAULT 0 CHECK(conflict IN (0,1)),
+            conflict_refs TEXT CHECK(conflict_refs IS NULL OR json_valid(conflict_refs)),
+            observed_at TEXT,
+            page_last_edited_time TEXT,
+            page_editor_id TEXT,
+            job_id TEXT,
+            error_category TEXT,
+            required_action TEXT,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(binding_version, local_run_id),
+            UNIQUE(binding_version, remote_page_id)
+        )""",
+        "CREATE INDEX notion_run_notes_state ON notion_run_notes(binding_version,state,updated_at)",
+        """CREATE TABLE notion_run_note_revisions (
+            binding_version INTEGER NOT NULL,
+            local_run_id TEXT NOT NULL,
+            revision INTEGER NOT NULL CHECK(revision>=1),
+            digest TEXT NOT NULL,
+            source TEXT NOT NULL CHECK(source IN ('text','empty','diagnostic')),
+            complete INTEGER NOT NULL CHECK(complete IN (0,1)),
+            truncated INTEGER NOT NULL CHECK(truncated IN (0,1)),
+            text TEXT NOT NULL,
+            text_chars INTEGER NOT NULL CHECK(text_chars>=0),
+            mentions INTEGER NOT NULL DEFAULT 0 CHECK(mentions>=0),
+            partial_reason TEXT,
+            observed_at TEXT NOT NULL,
+            page_last_edited_time TEXT,
+            page_editor_id TEXT,
+            platform_revision TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY(binding_version, local_run_id, revision)
+        )""",
+        "CREATE INDEX notion_run_note_revisions_page ON notion_run_note_revisions(binding_version, local_run_id, revision)",
     ],
 ]
 

@@ -16,6 +16,9 @@ from agent_platform.ports.notion_logs import (
     RemoteBlock, RemoteBlockPage, RemoteLogPart, RemoteRunPageRef, log_part_caption, notion_len,
     notion_slices,
 )
+from agent_platform.ports.notion_notes import (
+    MENTION_LIMIT, NOTES_PROPERTY, NotesIdentity, RemoteNotes,
+)
 
 
 NOTION_VERSION = "2026-03-11"
@@ -115,6 +118,46 @@ def _page_values(page):
         else:
             values[key] = _rich_text(prop.get("rich_text", []))
     return values
+
+
+def _notes_value(page):
+    """Read one page's team-owned notes value without trusting its shape.
+
+    Returns `(present, property_type, text, mentions, incomplete_reason)`. A rich
+    text array is joined in order from `plain_text` (with `text.content` as the
+    documented fallback) and every mention item is counted: the provider can omit
+    rich-text entries at the documented inline-mention limit, and over-counting
+    only makes the caller more conservative. A structure this reader cannot
+    account for is reported as unusable rather than silently flattened.
+    """
+    properties = page.get("properties") if isinstance(page, dict) else None
+    prop = properties.get(NOTES_PROPERTY) if isinstance(properties, dict) else None
+    if prop is None:
+        return False, None, "", 0, None
+    if not isinstance(prop, dict):
+        return True, None, "", 0, "NOTION_NOTES_MALFORMED"
+    declared = prop.get("type") if isinstance(prop.get("type"), str) else None
+    if declared != "rich_text":
+        return True, declared, "", 0, None
+    items = prop.get("rich_text")
+    if not isinstance(items, list):
+        return True, "rich_text", "", 0, "NOTION_NOTES_MALFORMED"
+    texts, mentions = [], 0
+    for item in items:
+        if not isinstance(item, dict):
+            return True, "rich_text", "", mentions, "NOTION_NOTES_MALFORMED"
+        if item.get("type") == "mention":
+            mentions += 1
+        plain = item.get("plain_text")
+        if isinstance(plain, str):
+            texts.append(plain)
+            continue
+        content = item.get("text")
+        if isinstance(content, dict) and isinstance(content.get("content"), str):
+            texts.append(content["content"])
+            continue
+        return True, "rich_text", "", mentions, "NOTION_NOTES_MALFORMED"
+    return True, "rich_text", "".join(texts), mentions, None
 
 
 class NotionHttpTransport:
@@ -474,6 +517,61 @@ class NotionHttpTransport:
         return RemoteRunPageRef(
             str(page["id"]), str(page.get("url", "")),
             parent_id if parent_type == "data_source_id" else None, _page_values(page),
+        )
+
+    def get_run_notes(self, page_id, *, expected):
+        """Read only the team-owned notes of one already-mapped run page.
+
+        This is the single read behind the imported human-notes history, and it is
+        deliberately strict about identity: the page must be the requested page,
+        must still sit under the bound data source, and must still carry this run's
+        own ID and create marker. A detached, archived, trashed, re-parented or
+        re-marked page is refused instead of being read, and the machine fields the
+        outbound mirror owns are never required to match a local hash here — an
+        outbound sync that is still pending must not block a human read.
+        """
+        page = self._request("GET", f"/pages/{page_id}")
+        if not isinstance(page, dict) or not page.get("id"):
+            raise NotionTransportError("NOTION_NOTES_PAGE_UNVERIFIED")
+        if str(page["id"]).replace("-", "").lower() != str(page_id).replace("-", "").lower():
+            raise NotionTransportError("NOTION_NOTES_PAGE_IDENTITY")
+        if page.get("object") not in (None, "page"):
+            raise NotionTransportError("NOTION_NOTES_PAGE_IDENTITY")
+        if page.get("in_trash") or page.get("is_archived") or page.get("archived"):
+            raise NotionTransportError("NOTION_NOTES_PAGE_UNREADABLE")
+        parent_type, parent_id = _parent_identifier(page.get("parent"))
+        if not parent_id:
+            # A response that does not even declare a parent cannot be verified.
+            raise NotionTransportError("NOTION_NOTES_PAGE_UNVERIFIED")
+        if parent_type != "data_source_id":
+            raise NotionTransportError("NOTION_NOTES_PAGE_UNREADABLE")
+        if str(parent_id).replace("-", "").lower() != str(expected.data_source_id).replace("-", "").lower():
+            raise NotionTransportError("NOTION_NOTES_PAGE_IDENTITY")
+        values = _page_values(page)
+        if values.get("AI Lab Run ID") != expected.run_id or \
+                values.get("AI Lab Create Marker") != expected.marker:
+            raise NotionTransportError("NOTION_NOTES_PAGE_IDENTITY")
+        present, declared, text, mentions, malformed = _notes_value(page)
+        status = page.get("request_status")
+        incomplete = isinstance(status, dict) and status.get("type") == "incomplete"
+        reason = malformed or ("NOTION_NOTES_INCOMPLETE" if incomplete else None)
+        if reason is None and mentions >= MENTION_LIMIT:
+            reason = "NOTION_NOTES_MENTION_LIMIT"
+        editor = page.get("last_edited_by")
+        edited_at = page.get("last_edited_time")
+        return RemoteNotes(
+            page_id=str(page["id"]),
+            parent_data_source_id=str(parent_id),
+            present=present,
+            property_type=declared,
+            text=text,
+            mentions=mentions,
+            provider_complete=reason is None,
+            provider_incomplete_reason=reason,
+            # The page editor is not the notes author: it is cached with that
+            # explicit label and is never presented as who wrote the value.
+            page_editor_id=str(editor.get("id")) if isinstance(editor, dict) and editor.get("id") else None,
+            page_last_edited_time=str(edited_at) if isinstance(edited_at, str) and edited_at else None,
         )
 
     def get_block(self, block_id):

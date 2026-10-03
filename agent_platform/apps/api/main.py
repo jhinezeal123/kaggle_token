@@ -40,6 +40,38 @@ def _notion_log_projection(status: dict) -> dict:
     return {field: status.get(field) for field in _NOTION_LOG_STATUS_FIELDS}
 
 
+# The only imported team-notes fields any response may carry. The durable row also
+# holds the observation digest, the platform-revision baseline and the raw conflict
+# references: those stay inside the workspace file, so no projection can echo them.
+_NOTION_NOTES_STATUS_FIELDS = (
+    "run_id", "state", "enabled", "binding_version", "remote_page_id", "current_revision",
+    "current_source", "current_complete", "current_truncated", "current_text", "current_chars",
+    "partial_revision", "partial_reason", "partial_text", "observed_at", "page_last_edited_time",
+    "page_editor_id", "notes_author", "platform_changed_since_observation", "conflict",
+    "error_category", "required_action", "updated_at", "job_id",
+)
+_NOTION_NOTES_REVISION_FIELDS = (
+    "revision", "source", "complete", "truncated", "text", "text_chars", "mentions",
+    "partial_reason", "observed_at", "page_last_edited_time", "page_editor_id",
+)
+
+
+def _notion_notes_projection(status: dict) -> dict:
+    """Allowlisted view of one cached team-notes status; never a stored digest."""
+    return {field: status.get(field) for field in _NOTION_NOTES_STATUS_FIELDS}
+
+
+def _notion_notes_history(history: dict) -> dict:
+    """Allowlisted view of one bounded page of observed team-notes revisions."""
+    return {
+        "run_id": history.get("run_id"),
+        "after_revision": history.get("after_revision"),
+        "limit": history.get("limit"),
+        "revisions": [{field: item.get(field) for field in _NOTION_NOTES_REVISION_FIELDS}
+                      for item in history.get("revisions", [])],
+    }
+
+
 # The log-mirror commands carry no fields: a sync is empty, a confirmation is one
 # bounded reason. Both are read here through one small bounded reader so no route
 # can be made to buffer an unbounded body, and so no validation error can echo a
@@ -748,6 +780,43 @@ def create_app(*, platform=None, settings=None, github_identity=None):
         rt.runs.require(run_id)
         result = rt.notion_logs.confirm_absent(run_id, reason=await _notion_log_reason(request))
         return jsonable_encoder({**_notion_log_projection(result), "job_id": result.get("job_id")})
+
+    @app.get("/v1/workspaces/{workspace_id}/runs/{run_id}/notion/notes")
+    def notion_notes_status(workspace_id: str, run_id: str, request: Request, who: Actor = Depends(actor)):
+        """Cached team-notes state for one run: membership and run first, then a local read.
+
+        No provider call, no job write and no state change: any authorized member,
+        viewer or owner sees exactly the same cached projection.
+        """
+        rt, _ = scoped(request, workspace_id, who)
+        rt.runs.require(run_id)
+        return jsonable_encoder(_notion_notes_projection(rt.notion_notes.status(run_id)))
+
+    @app.get("/v1/workspaces/{workspace_id}/runs/{run_id}/notion/notes/history")
+    def notion_notes_history(workspace_id: str, run_id: str, request: Request, who: Actor = Depends(actor),
+                             after_revision: int = Query(0, ge=0, le=1_000_000_000),
+                             limit: int = Query(20, ge=1, le=100)):
+        """One bounded cached page of observed human revisions; oldest revision first."""
+        rt, _ = scoped(request, workspace_id, who)
+        rt.runs.require(run_id)
+        return jsonable_encoder(_notion_notes_history(
+            rt.notion_notes.history(run_id, after_revision=after_revision, limit=limit)))
+
+    @app.post("/v1/workspaces/{workspace_id}/runs/{run_id}/notion/notes/refresh", status_code=202)
+    async def refresh_notion_notes(workspace_id: str, run_id: str, request: Request,
+                                   who: Actor = Depends(actor)):
+        """Owner-queued bounded team-notes import for exactly this run; a second click coalesces.
+
+        Authorisation and the exact run resolve before the body is read, so an
+        unauthorised or cross-workspace caller cannot reach the parser at all, and
+        the empty-command contract is enforced before anything is queued.
+        """
+        rt, _ = scoped(request, workspace_id, who, owner=True)
+        require_shared_credential_owner(request.app.state.platform, who)
+        rt.runs.require(run_id)
+        await _notion_log_empty_command(request)
+        result = rt.notion_notes.refresh(run_id=run_id, actor_id=who.id)
+        return jsonable_encoder({**_notion_notes_projection(result), "job_id": result.get("job_id")})
 
     @app.get("/v1/workspaces/{workspace_id}/runs/{run_id}/tracking/history")
     def tracking_history_page(workspace_id: str, run_id: str, request: Request,

@@ -21,7 +21,7 @@ from agent_platform.infrastructure.notion_transport import NotionHttpTransport, 
 from agent_platform.infrastructure.persistence.notion_logs import SQLiteNotionLogStore
 from agent_platform.infrastructure.persistence.queue import JobQueue
 from agent_platform.infrastructure.persistence.session import SQLiteSession, connect
-from agent_platform.infrastructure.persistence.schema import migrate_workspace
+from agent_platform.infrastructure.persistence.schema import WORKSPACE_VERSION, migrate_workspace
 from agent_platform.infrastructure.persistence.workbench import WorkbenchStore
 from agent_platform.ports.errors import ConflictError
 from agent_platform.ports.notion import NotionTransportError
@@ -354,7 +354,7 @@ def test_workspace_v9_to_v10_migration_is_additive_and_survives_restart(tmp_path
                    "VALUES(1,1,1,'READY')")
         db.execute("INSERT INTO jobs(id,kind,payload,state,attempts,available_at,last_error) VALUES(?,?,?,?,?,?,?)",
                    ("job_before_v10", "inspect", json.dumps({"run_id": "run_before_v10"}), "pending", 1, NOW, "keep"))
-        migrate_workspace(db)
+        migrate_workspace(db, target_version=10)
         assert db.execute("PRAGMA user_version").fetchone()[0] == 10
         assert db.execute("SELECT COUNT(*) FROM notion_log_syncs").fetchone()[0] == 0
         assert json.loads(db.execute("SELECT payload FROM runs WHERE id='run_before_v10'").fetchone()[0]) == run_payload
@@ -363,12 +363,23 @@ def test_workspace_v9_to_v10_migration_is_additive_and_survives_restart(tmp_path
         assert tuple(db.execute("SELECT state,attempts,last_error FROM jobs WHERE id='job_before_v10'").fetchone()) == ("pending", 1, "keep")
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
         assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        # The released 10 -> 11 step is additive too: two empty notes tables and
+        # not one byte of the rows above is rewritten by it.
         migrate_workspace(db)
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert db.execute("PRAGMA user_version").fetchone()[0] == WORKSPACE_VERSION == 11
+        assert db.execute("SELECT COUNT(*) FROM notion_run_notes").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM notion_run_note_revisions").fetchone()[0] == 0
+        assert json.loads(db.execute("SELECT payload FROM runs WHERE id='run_before_v10'").fetchone()[0]) == run_payload
+        assert tuple(db.execute("SELECT state,attempts,last_error FROM jobs WHERE id='job_before_v10'").fetchone()) == ("pending", 1, "keep")
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        migrate_workspace(db)
+        assert db.execute("PRAGMA user_version").fetchone()[0] == WORKSPACE_VERSION
     # A restart opens the same file and finds the advanced, unchanged schema.
     with closing(connect(path)) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert db.execute("PRAGMA user_version").fetchone()[0] == WORKSPACE_VERSION
         assert db.execute("SELECT COUNT(*) FROM notion_log_syncs").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM notion_run_notes").fetchone()[0] == 0
         assert db.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 1
 
 

@@ -93,6 +93,14 @@ def parser():
     notion_logs_absent=notion.add_parser("logs-confirm-absent", help="scoped owner: confirm an ambiguous log batch is absent")
     notion_logs_absent.add_argument("run_id")
     notion_logs_absent.add_argument("--reason", required=True, help="bounded, single-line, non-sensitive recovery reason")
+    notion_notes_status=notion.add_parser("notes-status", help="scoped: cached imported team-notes state for one run")
+    notion_notes_status.add_argument("run_id")
+    notion_notes_history=notion.add_parser("notes-history", help="scoped: cached observed team-notes revisions for one run")
+    notion_notes_history.add_argument("run_id")
+    notion_notes_history.add_argument("--after",type=int,default=0,help="highest revision already seen (0 for the oldest page)")
+    notion_notes_history.add_argument("--limit",type=int,default=20,help="page size, 1-100")
+    notion_notes_refresh=notion.add_parser("notes-refresh", help="scoped owner: queue one bounded team-notes import for this run")
+    notion_notes_refresh.add_argument("run_id")
     serve=sub.add_parser("serve"); serve.add_argument("--host", default="127.0.0.1"); serve.add_argument("--port", type=int, default=8780)
     return p
 
@@ -229,6 +237,14 @@ def main(argv=None):
                     if not 1<=len(args.reason)<=200:
                         raise RuntimeError("logs-confirm-absent requires a recovery reason of 1-200 characters")
                     result=client.call("POST",logs+"/confirm-absent",{"reason":args.reason})
+            elif args.action.startswith("notes-"):
+                notes=client.scope(workspace)+"/runs/"+quote(args.run_id,safe="")+"/notion/notes"
+                if args.action == "notes-status": result=client.call("GET",notes)
+                elif args.action == "notes-refresh": result=client.call("POST",notes+"/refresh")
+                else:
+                    if not 0<=args.after<=1_000_000_000 or not 1<=args.limit<=100:
+                        raise RuntimeError("notes-history requires --after 0-1000000000 and --limit 1-100")
+                    result=client.call("GET",notes+f"/history?after_revision={args.after}&limit={args.limit}")
             else: result=client.call("POST",path+"/sync",{"confirm_absent_run_id":args.confirm_absent_run})
         elif args.group == "workspace":
             if args.action == "list": result=client.call("GET", "/v1/workspaces")
