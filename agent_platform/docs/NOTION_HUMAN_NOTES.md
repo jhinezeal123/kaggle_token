@@ -162,8 +162,10 @@ provider, token or live Notion call:
 
 The durable run receipts — including the pre-fix falsification log, the PID,
 process creation time, the 900 s deadline, UTF-8 stdout/stderr and the per-file
-SHA-256 pins before and after each run — live under `.receipts/logs/` in the
-development worktree.
+SHA-256 pins before and after each run — are private verification evidence kept
+outside this repository checkout (under
+`%USERPROFILE%\.codex\worktrees\notion-human-notes\.receipts`); they are not part
+of the distributed repository.
 
 The v11 workspace step is additive: version 9 and 10 workspaces still open and
 migrate forward (`SUPPORTED_WORKSPACE_VERSIONS = (9, 10, 11)`), a v11 archive

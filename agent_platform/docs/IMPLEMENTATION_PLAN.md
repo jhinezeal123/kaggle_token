@@ -1322,3 +1322,64 @@ N2 bounded Notion log-delta checkpoint, 2026-10-03 (temporary SQLite, real local
   recorded (the N2 live log-delta diagnostic remains **PARTIAL**, with no retroactive full pass), the
   native run budget stays max_runs=1 / used=1 / remaining=0, paid compute stays off, and the live
   preview, its database and its ports were not touched by this checkpoint.
+
+## Notion human Notes import - read-only backend, API and CLI checkpoint (2026-10-04)
+
+- **Reviewed source.** This checkpoint publishes the independently reviewed imported-Notes slice at
+  commit `4cbf0a2767e11f96fa2889ebe71e5fc27a63f982` (tree `75ae2d906bc33f7f7a843f345633f5bfbaf1d09b`,
+  parent `0d1bad6d55a5e3ae106a0ceb186bc7e28ded8138`) on base `6fca18f59d2ea7fb4486e98bf469ab6b4c8de5e2`
+  (= `origin/main` at publication time). Thirteen files change against that base and no production or
+  test file outside those thirteen is touched by this documentation-only append. The accepted blob
+  hashes of the changed production and test files are recorded in the private verification receipts
+  kept outside this repository checkout; the reviewed blobs are preserved byte-identically here.
+- **Delivered path.** One mapped run page's team-owned rich-text `Notes` property is imported as
+  **data** only. An owner-triggered manual refresh queues exactly one durable `notion.notes.sync` job
+  which is bounded to 50 s of provider work with 3 attempts and bounded backoff; the cached projection
+  (`GET /v1/workspaces/{ws}/runs/{id}/notion/notes`), the bounded append-only revision history
+  (`.../notes/history`, `after_revision` 0..1e9, `limit` 1..100, default 20) and the CLI parity
+  (`notion notes-status|notes-history|notes-refresh`) serve every read with no provider call, no job
+  and no write. The platform's own `runs.notes` and the append-only `comments` are never overwritten,
+  imported text is never executed or treated as an instruction, metric, status or tool output,
+  `page_editor_id` stays the page editor and never the notes author (`notes_author` is always
+  `unknown`, no provider user is mapped to a team identity), and the provider port declares only
+  `assert_job_active` and `get_run_notes`, so no code path in this slice can write to Notion.
+- **Six corrected findings.** An independent review produced six material findings, each fixed minimally
+  inside the same thirteen-file write set and each with its own regression test: (1) a repeated
+  identical partial read appended a duplicate diagnostic, now deduplicated against the latest
+  **observed** revision while a genuine revert still appends; (2) a missing, empty or wrong-typed
+  captured actor bypassed the production owner probe, now refused with an explicit category and zero
+  HTTP before any transport call; (3) `begin` accepted any live claim and could overwrite the row's
+  `job_id`, now fenced on the claim's durable kind, its own stored payload binding/run and row
+  ownership; (4) only a page-level `request_status` plus the mention limit were honoured, now
+  including a page-level or property-level `incomplete` status, a `has_more` value and unaccounted
+  rich-text item types; (5) every cached status read loaded and hashed all comment bodies, now a cheap
+  indexed watermark (count, insertion order, latest timestamp) with a SQLite-authorizer test proving
+  `comments.payload` is never read; (6) page handles were unvalidated, now validated as provider UUIDs
+  before any provider path and when the cached handle is projected. The twenty new tests were falsified
+  against the previously committed code first (**18 failures, 2 passes** there, the 2 guarding
+  behaviour that already existed) and all 20 pass at the accepted commit.
+- **Last-good preservation.** A complete empty value clears the current text with a recorded `empty`
+  revision, while a missing property, a wrong property type, an explicit partial declaration, the
+  documented 25-mention limit, an oversized value and any unrecognized shape are labelled refusals or
+  diagnostic revisions that never replace or delete the last complete value, so a provider-side
+  truncation can never read as a human deletion. A two-sided edit is reported once with both durable
+  baselines and is never re-derived after the baseline moves.
+- **SQLite v11 compatibility.** The workspace step stays `WORKSPACE_VERSION = 11` and additive:
+  `SUPPORTED_WORKSPACE_VERSIONS = (9, 10, 11)`, a version 9 or 10 workspace still opens and migrates
+  forward, a v11 archive restores with its imported notes history intact, and a future version is
+  refused. The catalog version is unchanged at 4.
+- **Verified evidence, real OS exit codes on frozen source.** Focused Notes suite
+  `python -m pytest agent_platform/tests/test_notion_notes.py -q -rf`: **63 passed** (37.9 s wall). Ten
+  related suites (mirror, logs, log queue, log wiring, workspace backup compatibility, backup, sqlite,
+  API, Tailscale access, launch access): **270 passed, 1 skipped**, 206.9 s, actual OS exit **0**. The
+  standard full suite `python -m pytest agent_platform/tests -q -rf`: **640 passed, 4 skipped**, pytest
+  608.38 s, wall 611.6 s, actual OS exit **0**, PID 10536, the 900 s deadline honoured, and the changed
+  file SHA-256 pins identical before and after the run. The four skips are the pre-existing environment
+  limits and remain **unpassed**: POSIX attempt process-group containment, the optional exact-pinned W&B
+  SDK contract, and two Windows symlink-privilege tests. No live Notion read or write was performed and
+  the provider allowance used by this slice is 0.
+- **Still open (unchanged, and not claimed).** The **GUI** handoff, a **live** Notion edit followed by a
+  real provider read, two-way **export**, **comment import**, provider-user-to-team **author mapping** and
+  **automatic polling** are all OPEN; macro milestone **M5 stays unchecked**, as do M3, M4 and every
+  other unpassed checklist item. No runtime performance, latency or ETA figure is claimed, and the live
+  preview, the user's database and its ports were not touched by this checkpoint.
