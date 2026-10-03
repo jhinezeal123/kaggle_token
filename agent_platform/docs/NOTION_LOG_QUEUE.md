@@ -319,4 +319,68 @@ this slice only gives them a lane, a tick and a scoped surface.
   this is not live Notion traffic and **not G3 multi-device evidence**. Windows-only local
   auth smoke, desktop layout only, no mobile/touch claim, no production load claim, no
   full-suite claim (the wiring and regression receipts stand separately).
+- **Correction to that composition bullet, then the final acceptance run.** The bullet above
+  compressed two different refusals into one claim: it said the member, viewer and
+  capability-less owner were each refused *"with the configured origin too"*, but only the
+  `sync` POST actually carried an `Origin` header. `confirm-absent` was refused **without** an
+  origin, so its 403 could have come from the origin guard instead of the authorization check
+  it was meant to prove. The earlier text is left as written; the gap is closed by three added
+  checks — each identity now sends the same bounded `confirm-absent` write **with**
+  `Origin: <configured public URL>` and must still get 403, with the durable job table and both
+  cached rows unchanged — so `roles` is 45 checks and the integration smoke is 94, not 91.
+- Local `codex/notion-log-queue` now sits on the published main `0bca0715` (tree
+  `1edb5c9039612e0fcba9e5c56a20fd9b09f2f2bf`) plus the replayed `96dce51` (core) / `f06db08`
+  (wiring) / `ff3dd78` (integration QA) and local QA/doc commits. All **15** files those commits
+  own are byte-identical to their pre-rebase versions — compared by git blob id, 15 identical
+  and 0 different, including the panel (`1cf2524c2c92…`), the two N2 persistence modules, the
+  ports file and the wiring. On disk, four of them differ only in line endings because
+  `core.autocrlf=true` re-checked them out during the rebase, so their *working-tree* sha256
+  moved from the LF values quoted earlier (`NotionLogMirrorPanel.tsx` `5c495d0c…` →
+  `a5f97bd3…`, `notion-logs.css` `9c37c992…` → `c6f65a79…`): same blobs, no content change.
+  `App.tsx` is now main's version (`fe2bcb8a…`), whose change is the global-bootstrap
+  single-flight and the "Checking connection…" rail text; it does not touch the panel
+  invocation, and the panel keeps its `key`, `workspaceId`, `runId`, `workspaceRole` and
+  `canAdminIntegrations` props.
+- **Full platform suite, run once on that frozen source:**
+  `.venv\Scripts\python.exe -m pytest agent_platform/tests -q -rf -p no:cacheprovider` →
+  `516 passed, 4 skipped, 1 warning in 382.13s`. The real OS exit code is **0**, read through
+  kernel handles opened while the run was live (the venv launcher pid 11464 *and* the pytest
+  process pid 20540, both exiting together), not inferred from an empty dump. The four skips are
+  named, not assumed: `test_accounts.py::test_kaggle_collector_output_path_rejects_symlink_escape`
+  (Windows symlink creation unavailable),
+  `test_backup.py::test_backup_and_restore_reject_symlinked_managed_artifact_paths`
+  (WinError 1314),
+  `test_tracking.py::test_pinned_wandb_0300_private_scan_and_artifact_page_contract_without_network`
+  (optional exact-pinned W&B SDK absent) and
+  `test_workbench.py::test_posix_cancel_contains_runner_and_redirected_descendant`
+  (POSIX-only, `skipif os.name == "nt"`). Two neighbouring tests that could have been mistaken
+  for skips actually **passed** here: the Windows-junction rejection and the Job-Object
+  exact-child-tree exit. All four skips remain unpassed, none is reported as a pass, and nothing
+  above claims more than this host verified.
+- Legacy self-checks, mock/internal coverage only: `python test_sessions.py` → `OK (0 fail)`,
+  `python test_proxy_pool.py` → `PASS: lan thu lai dung ket noi MOI, ca chong chet da bi don`,
+  both with real OS exit code **0**; neither script's `--live`/network path is reachable without
+  an explicit flag, and neither was given one. `npm run build` on the combined source → exit 0,
+  `dist/assets/index-BIjFOm34.js`
+  `24703b06b4bc3b8de983ebb399ffb6a3c88aa4388a6ec001fa5e84fbfee0cca3` (240.14 kB),
+  `dist/assets/index-PeKKBnG4.css`
+  `9ac0c8546ce9174d5fe9a5c0f13aabf6b833dfba230e86e7fdd772523e0de8f4` (unchanged from the
+  pre-rebase build, as expected for a TypeScript-only App change) and `dist/index.html`
+  `41e2b58477436c06a913cce83e64f6ed7131bf625ddcb422d22d5d542b215a1d`.
+- **Final full-app smoke on that build: 94 checks, 0 failed** — owner 30, roles 45, switch 19 —
+  OS exit 0, 52.51 s, runner pid 19064, source HEAD `ff3dd78c53e1ba644f958f3d1b9f316cd76a5570`
+  (tree `37277e7f1e14612c921bea2f7fcbb113b04ef33f`), harness sha256
+  `fa4d1fb09b44011b8f00db1a55f37ae7be1219a75579855b4e9d8db98f5bbda2`, report
+  `_n2_receipts/n2-integration-qa-report.json`, raw console `_n2_receipts/final_integration_smoke.txt`,
+  five screenshots at 1440×1000 and 1366×900. Nesting is asserted from the live DOM
+  (`mirror_panels: 1, log_panels: 1, document_log_panels: 1, inside_mirror: true, open: false`),
+  the three browser profiles were removed, and no temp directory of this run survived. The
+  fixture-versus-real split, the offline adapter (0 calls), the unstarted coordinator loop and
+  the loopback-origin rewrite are unchanged from the bullet above. Honest bookkeeping: the final
+  run overwrote the earlier report JSON and screenshots at the same paths, so the pre-rebase
+  totals (91 checks, 39.8 s, exit 0) survive only in `_n2_receipts/integration_all.txt` and in
+  this document; the isolated 32-check component QA was **not** repeated because the panel blob
+  is unchanged. Still not covered: multi-device Tailscale G3, narrow/mobile/touch layout, live
+  Notion or Kaggle round trips, and any production load or latency claim.
+
 
