@@ -558,7 +558,7 @@ class Platform:
             remaining_lease = (job.leased_until - datetime.now(timezone.utc)).total_seconds()
         budget = min(_NOTION_JOB_MAX_SECONDS,
                      max(0.0, remaining_lease - _NOTION_JOB_FINALIZATION_MARGIN_SECONDS))
-        scope_factory = getattr(runtime.notion_transport, "job_scope", None)
+        scope_factory = getattr(runtime.notion.transport, "job_scope", None)
         scope = scope_factory(budget) if scope_factory else nullcontext()
         with scope:
             outcome = runtime.notion.process_job(job)

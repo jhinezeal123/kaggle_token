@@ -1,4 +1,4 @@
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 import asyncio
 import json
@@ -12,7 +12,7 @@ import pytest
 
 from agent_platform.apps.api.auth import SESSION_COOKIE
 from agent_platform.apps.api.main import create_app
-from agent_platform.apps.bootstrap import build_report_exporter
+from agent_platform.apps.bootstrap import Platform, build_report_exporter
 from agent_platform.apps.settings import Settings
 from agent_platform.application.notion_mirror import NotionMirrorService
 from agent_platform.domain.entities import utcnow
@@ -151,6 +151,39 @@ def _initialize(runtime):
     assert not outcome.retry and not outcome.category
     assert runtime.notion.status()["collection_state"] == "READY"
     return job
+
+
+def test_platform_notion_job_dispatch_uses_transport_scope_and_settles_sqlite_job(platform):
+    platform._stopping = True
+    workspace = platform.workspaces.create(name="Dispatch", slug="dispatch", actor_id="local-user")
+    runtime = platform.workspace(workspace.id)
+    runtime, transport = _install_fixture(platform, runtime)
+    budgets = []
+    scope_events = []
+
+    @contextmanager
+    def job_scope(budget_seconds=None):
+        budgets.append(budget_seconds)
+        scope_events.append("entered")
+        try:
+            yield
+        finally:
+            scope_events.append("exited")
+
+    transport.job_scope = job_scope
+    _configured(runtime)
+    queued = runtime.notion.initialize()
+    job = runtime.jobs.dequeue(kind="notion.collection.initialize")
+    assert job is not None and job.id == queued["job_id"]
+
+    Platform._process_notion_job(runtime, job)
+
+    assert len(budgets) == 1 and budgets[0] > 0
+    assert scope_events == ["entered", "exited"]
+    with runtime.session.connection() as db:
+        settled = db.execute("SELECT state,attempts FROM jobs WHERE id=?", (job.id,)).fetchone()
+    assert settled["state"] == "done" and settled["attempts"] == 1
+    assert runtime.notion.status()["collection_state"] == "READY"
 
 
 def _new_run(runtime, experiment, *, metric=2.0, eta=31):
@@ -588,12 +621,14 @@ def test_async_drip_expires_aggregate_job_budget_and_cancels_create_body(platfor
         def __init__(self):
             self.chunks = 0
             self.closed = False
+            self.iter_started = False
 
         async def __aiter__(self):
+            self.iter_started = True
             for chunk in (b'{"id":', b'"page_fixture",', b'"url":"fixture","properties":{}}'):
                 self.chunks += 1
                 yield chunk
-                await asyncio.sleep(0.08)
+                await asyncio.sleep(3.0)
 
         async def aclose(self):
             self.closed = True
@@ -614,21 +649,21 @@ def test_async_drip_expires_aggregate_job_budget_and_cancels_create_body(platfor
 
     wire = DrippingTransport()
     adapter = NotionHttpTransport("fixture-only-token", timeout_seconds=3,
-                                  job_budget_seconds=0.15, transport=wire)
+                                  job_budget_seconds=2.0, transport=wire)
     platform.notion_transport = adapter
     runtime.notion.transport = adapter
     started = time.monotonic()
-    with adapter.job_scope(0.15):
+    with adapter.job_scope(2.0):
         outcome = runtime.notion.process_job(job)
     elapsed = time.monotonic() - started
     runtime.jobs.fail(job, outcome.category or "fixture", retry=outcome.retry,
                       retry_after_seconds=outcome.retry_after_seconds)
-    assert elapsed < 1.0
+    assert elapsed < 3.0
     assert outcome.category == "NOTION_JOB_DEADLINE" and not outcome.retry
     assert wire.requests == [
         ("POST", "/v1/data_sources/ds_1/query"), ("POST", "/v1/pages"),
     ]
-    assert wire.body is not None and wire.body.closed and 1 <= wire.body.chunks <= 2
+    assert wire.body is not None and wire.body.iter_started and wire.body.closed and wire.body.chunks == 1
     written_chunks = wire.body.chunks
     time.sleep(0.1)
     assert wire.body.chunks == written_chunks  # the cancelled response has no orphan reader/writer
