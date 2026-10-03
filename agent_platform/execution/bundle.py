@@ -11,6 +11,10 @@ _SAFE_ID = re.compile(r"run_[a-f0-9]{32}$")
 _PACKAGE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+!-]{0,127}$")
 _RECIPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+# Opt-in structural checkpoint acceptance for a proposal-declared Training
+# result schema. The requirement is pinned in the manifest and enforced by
+# execution/runner.py; built-in declared workloads do not opt in.
+CHECKPOINT_VALIDATION_STRUCTURED = "structured-record-v1"
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -193,6 +197,8 @@ def create_bundle(root:Path,run_id:str,spec:dict,*,project_root:Path|None=None,
     if notebook_type=="TRAINING":
         if result_schema.get("kind")!="registered-training-metric" or result_schema.get("metric")!=eval_spec.get("metric") or result_schema.get("version")!=eval_spec.get("version") or result_schema.get("direction")!=eval_spec.get("direction"):
             raise ValueError("Training result schema must match its pinned metric/version/direction")
+        if result_schema.get("checkpoint_validation") not in (None,CHECKPOINT_VALIDATION_STRUCTURED):
+            raise ValueError("Training result schema declares an unsupported checkpoint validation requirement")
     elif result_schema.get("kind")!="etc-task-output" or result_schema.get("task_subtype")!=task_subtype or result_schema.get("metrics_allowed") is not False or not isinstance(result_schema.get("required_artifact_kinds"),list) or not result_schema["required_artifact_kinds"] or not isinstance(result_schema.get("required_payload_fields"),list) or not result_schema["required_payload_fields"]:
         raise ValueError("ETC result schema must declare this subtype's required payload/artifacts and prohibit invented metrics")
     elif (not isinstance(result_schema.get("required_payload_types"),dict)

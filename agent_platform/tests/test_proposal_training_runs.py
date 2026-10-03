@@ -23,6 +23,7 @@ from agent_platform.apps.settings import Settings
 from agent_platform.application.comparison import compare_runs
 from agent_platform.application.research_service import ResearchService
 from agent_platform.domain.enums import RunStatus
+from agent_platform.execution import bundle as execution_bundle
 from agent_platform.execution.bundle import verify_notebook
 from agent_platform.ports.agent_runtime import RuntimeProgress, RuntimeResult
 from agent_platform.ports.errors import PermissionDeniedError
@@ -93,6 +94,14 @@ _TRAINING_WORKLOAD_TEMPLATE = textwrap.dedent(r'''
         return {"passed": passed, "scope": {"steps": step + 1, "device": "cpu", "data": "explicitly synthetic"}}
 
 
+    def _write_checkpoint(context, config, step, weight, rate):
+        state = _state(context, config, step, weight, rate)
+        __CHECKPOINT_MUTATION__
+        raw = json.dumps(state, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        record = json.dumps(__CHECKPOINT_RECORD__, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        _atomic(Path(context["output_dir"]) / "checkpoint.json", record)
+
+
     def run(context):
         __MAIN_MARKER__
         config = context["config"]
@@ -109,11 +118,7 @@ _TRAINING_WORKLOAD_TEMPLATE = textwrap.dedent(r'''
             if (step + 1) % max(1, steps // 10) == 0 or step + 1 == steps:
                 _telemetry(context, (step + 1) / steps, {"mse": (weight - target) ** 2})
             if (step + 1) % 5 == 0 or step + 1 == steps:
-                state = _state(context, config, step + 1, weight, rate)
-                raw = json.dumps(state, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-                record = json.dumps({"state": state, "sha256": hashlib.sha256(raw).hexdigest()},
-                                    sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-                _atomic(output / "checkpoint.json", record)
+                _write_checkpoint(context, config, step + 1, weight, rate)
             if FAIL_AFTER is not None and step + 1 >= FAIL_AFTER:
                 raise RuntimeError("synthetic proposal training failed after a verified checkpoint")
         mse = (weight - target) ** 2
@@ -125,13 +130,24 @@ _TRAINING_WORKLOAD_TEMPLATE = textwrap.dedent(r'''
 
 def _training_source(*, fail_after=None, preflight_passed=None, measurements='{"mse": mse}',
                      artifacts='[{"kind": "checkpoint", "path": "checkpoint.json"}, {"kind": "report", "path": "report.json"}]',
-                     main_marker=False):
+                     main_marker=False, checkpoint_mode="valid"):
+    mutation, record = "", '{"state": state, "sha256": hashlib.sha256(raw).hexdigest()}'
+    if checkpoint_mode == "forged_pins":
+        mutation = 'state["code_sha256"] = "0" * 64'
+    elif checkpoint_mode == "runtime_mismatch":
+        mutation = 'state["environment"] = {"python": "3.0.0", "device": "cpu", "amp": "not applicable"}'
+    elif checkpoint_mode == "missing_state":
+        record = '{"schema_version": 1, "sha256": "0" * 64}'
+    else:
+        assert checkpoint_mode == "valid", checkpoint_mode
     return (_TRAINING_WORKLOAD_TEMPLATE
             .replace("__FAIL_AFTER__", repr(fail_after))
             .replace("__PREFLIGHT_PASSED__", preflight_passed or
                      '(restored["sampler_position"] == step + 1 and restored["optimizer"]["name"] == "SyntheticMomentum")')
             .replace("__MEASUREMENTS__", measurements)
             .replace("__ARTIFACTS__", artifacts)
+            .replace("__CHECKPOINT_MUTATION__", mutation or "pass")
+            .replace("__CHECKPOINT_RECORD__", record)
             .replace("__MAIN_MARKER__", 'Path(context["output_dir"], "main-started.marker").write_text("started", encoding="utf-8")'
                      if main_marker else "pass"))
 
@@ -169,7 +185,7 @@ def _approve(client, workspace_id, request_id, key):
 
 
 def _prepare_training_proposal(platform, *, source=None, workspace=None, experiment=None, evaluation=None, data=None,
-                               experiment_config=None, task_kind="TRAINING", steps=40, seed=17):
+                               experiment_config=None, task_kind="TRAINING", steps=40, seed=17, expect_pending=True):
     """Submit a genuine Training request, run the deterministic proposal pipeline, return the pins."""
     platform.scheduler.stop()
     if workspace is None:
@@ -195,6 +211,10 @@ def _prepare_training_proposal(platform, *, source=None, workspace=None, experim
                              runtime_kind="cli", budget={"max_minutes": 5, "max_repair_attempts": 0},
                              autonomy="propose_only", baseline_id=experiment.id,
                              idempotency_key=f"training-request-{uuid4().hex}")
+    if not expect_pending:
+        assert request["status"] == "WAITING_USER" and "evaluation" in request["missing_items"], request
+        return SimpleNamespace(workspace=workspace, runtime=runtime, experiment=experiment, request_id=request["id"],
+                               service=service, agent=agent, evaluation=SYNTHETIC_EVALUATION)
     assert request["status"] == "PENDING" and request["missing_items"] == [], request
     done = service.run_fixture_or_authorized(request["id"])
     assert done["status"] == "SUCCEEDED" and done["report"]["evidence"]["source_executed"] is False, done
@@ -231,7 +251,9 @@ def test_owner_approved_training_proposal_runs_real_local_cpu_training(platform)
         assert spec["source_files"] == [] and spec["source_hashes"] == {} and spec["dependencies"] == []
         assert spec["source_path"] == f"research-proposals/{request_id}/workload.py"
         assert spec["result_schema"] == {"kind": "registered-training-metric", "metric": "mse", "version": "1",
-                                         "direction": "minimize", "required_artifact_kinds": ["checkpoint", "report"]}
+                                         "direction": "minimize", "required_artifact_kinds": ["checkpoint", "report"],
+                                         "checkpoint_validation": "structured-record-v1"}
+        assert execution_bundle.CHECKPOINT_VALIDATION_STRUCTURED == "structured-record-v1"
         assert spec["research_proposal"]["request_id"] == request_id
         assert spec["research_proposal"]["approved_by"] == "local-user"
         assert spec["research_proposal"]["data_sha256"] is None
@@ -258,6 +280,7 @@ def test_owner_approved_training_proposal_runs_real_local_cpu_training(platform)
     assert manifest["research_proposal"]["request_id"] == request_id
     assert manifest["research_proposal"]["data_sha256"] is None
     assert manifest["research_proposal"]["source_sha256"] == manifest["source"]["sha256"]
+    assert manifest["result_schema"]["checkpoint_validation"] == "structured-record-v1"
     preflight = json.loads((bundle / "output" / "preflight.json").read_text(encoding="utf-8"))
     assert preflight["status"] == "PASSED" and preflight["scope"] == "5 training steps or 3-row ETC check"
     assert preflight["measurements"]["scope"]["data"] == "explicitly synthetic"
@@ -367,6 +390,78 @@ def test_training_proposal_approval_rejects_real_data_score_and_unsupported_pins
     assert expected in response.json()["error"]
     assert prepared.runtime.runs.list(workspace_id=prepared.workspace.id) == []
     assert prepared.runtime.jobs.counts_by_state().get("pending", 0) == 0
+
+
+@pytest.mark.parametrize("mutation,expected", [
+    ("schema_list", "Training evaluation schema is incomplete: schema"),
+    ("version_boolean", "Training evaluation schema is incomplete: version"),
+    ("dataset_boolean", "Training evaluation schema is incomplete: dataset"),
+    ("split_number", "Training evaluation schema is incomplete: split"),
+    ("metric_whitespace", "Training evaluation schema is incomplete: metric"),
+    ("policy_whitespace", "Training evaluation schema is incomplete: synthetic_data_policy"),
+    ("policy_boolean", "Training evaluation schema is incomplete: synthetic_data_policy"),
+    ("metrics_text", "metric list must be a non-empty list of strings"),
+    ("metrics_empty", "metric list must be a non-empty list of strings"),
+    ("metrics_non_string", "metric list must be a non-empty list of strings"),
+    ("metrics_without_primary", "metric list must be a non-empty list of strings"),
+    ("data_notebook_type_etc", "must not declare another notebook type"),
+    ("data_notebook_type_unknown", "must not declare another notebook type"),
+])
+def test_training_contract_fields_are_rejected_before_enqueue(platform, mutation, expected):
+    kwargs = {}
+    if mutation == "schema_list":
+        kwargs["evaluation"] = {**SYNTHETIC_EVALUATION, "schema": ["synthetic_mse"]}
+    elif mutation == "version_boolean":
+        kwargs["evaluation"] = {**SYNTHETIC_EVALUATION, "version": True}
+    elif mutation == "dataset_boolean":
+        kwargs["evaluation"] = {**SYNTHETIC_EVALUATION, "dataset": True}
+    elif mutation == "split_number":
+        kwargs["evaluation"] = {**SYNTHETIC_EVALUATION, "split": 7}
+    elif mutation == "metric_whitespace":
+        kwargs["evaluation"] = {**SYNTHETIC_EVALUATION, "metric": "  "}
+    elif mutation == "policy_whitespace":
+        kwargs["evaluation"] = {**SYNTHETIC_EVALUATION, "synthetic_data_policy": "   "}
+    elif mutation == "policy_boolean":
+        kwargs["evaluation"] = {**SYNTHETIC_EVALUATION, "synthetic_data_policy": True}
+    elif mutation == "metrics_text":
+        kwargs["evaluation"] = {**SYNTHETIC_EVALUATION, "metrics": "mse"}
+    elif mutation == "metrics_empty":
+        kwargs["evaluation"] = {**SYNTHETIC_EVALUATION, "metrics": []}
+    elif mutation == "metrics_non_string":
+        kwargs["evaluation"] = {**SYNTHETIC_EVALUATION, "metrics": ["mse", 7]}
+    elif mutation == "metrics_without_primary":
+        kwargs["evaluation"] = {**SYNTHETIC_EVALUATION, "metrics": ["rmse"]}
+    elif mutation == "data_notebook_type_etc":
+        kwargs["data"] = {**SYNTHETIC_DATA, "notebook_type": "ETC"}
+    else:
+        kwargs["data"] = {**SYNTHETIC_DATA, "notebook_type": "Regression"}
+    prepared = _prepare_training_proposal(platform, **kwargs)
+    with _client(platform) as client:
+        response = _approve(client, prepared.workspace.id, prepared.request_id, f"training-contract-{mutation}")
+    assert response.status_code == 400, response.text
+    assert expected in response.json()["error"]
+    assert prepared.runtime.runs.list(workspace_id=prepared.workspace.id) == []
+    assert prepared.runtime.jobs.counts_by_state().get("pending", 0) == 0
+
+
+@pytest.mark.parametrize("mutation", ["metric_list", "scope_number", "direction_number"])
+def test_training_contract_wrong_types_are_refused_at_admission(platform, mutation):
+    evaluation = {**SYNTHETIC_EVALUATION, **{
+        "metric_list": {"metric": ["mse"]}, "scope_number": {"scope": 17}, "direction_number": {"direction": 5},
+    }[mutation]}
+    prepared = _prepare_training_proposal(platform, evaluation=evaluation, expect_pending=False)
+    request = prepared.service.workbench.get_request(prepared.workspace.id, prepared.request_id)
+    assert request["status"] == "WAITING_USER" and request["evaluation"] == evaluation
+    assert "evaluation" in request["missing_items"]
+    assert prepared.runtime.runs.list(workspace_id=prepared.workspace.id) == []
+    assert prepared.runtime.jobs.counts_by_state().get("pending", 0) == 0
+
+
+def test_training_data_may_declare_its_own_notebook_type(platform):
+    prepared = _prepare_training_proposal(platform, data={**SYNTHETIC_DATA, "notebook_type": "TRAINING"})
+    with _client(platform) as client:
+        response = _approve(client, prepared.workspace.id, prepared.request_id, "training-notebook-type-own")
+    assert response.status_code == 202, response.text
 
 
 def test_training_proposal_idempotency_and_restart_keep_one_durable_intent(platform, monkeypatch):
@@ -483,6 +578,30 @@ def test_training_proposal_result_cannot_fabricate_success(platform, variant, ex
     assert not (bundle / "output" / "result.json").exists()
     logged = " ".join(item["text"] for item in prepared.runtime.workbench.logs(run_id, limit=2000)["items"])
     assert expected in (run.error_message or "") or expected in logged
+
+
+@pytest.mark.parametrize("mode,expected", [
+    ("missing_state", "Training checkpoint record is malformed"),
+    ("forged_pins", "Training checkpoint differs from its pinned source, data or evaluation"),
+    ("runtime_mismatch", "Training checkpoint Python environment differs from its pinned runtime"),
+])
+def test_success_checkpoint_record_must_be_structurally_valid(platform, mode, expected):
+    # The workload genuinely returns a finite registered metric and declares a
+    # checkpoint artifact, so only structural checkpoint acceptance can refuse it.
+    prepared = _prepare_training_proposal(platform, source=_training_source(checkpoint_mode=mode))
+    with _client(platform) as client:
+        response = _approve(client, prepared.workspace.id, prepared.request_id, f"training-checkpoint-{mode}")
+        assert response.status_code == 202, response.text
+    run_id = response.json()["id"]
+    run = _run_queued(platform, prepared.runtime, run_id)
+    assert run.status == RunStatus.FAILED, f"{mode} checkpoint was accepted with status {run.status}"
+    execution = prepared.runtime.workbench.execution(run_id)
+    assert execution.state == "FAILED"
+    bundle = Path(execution.bundle_ref)
+    assert not (bundle / "output" / "result.json").exists()
+    logged = " ".join(item["text"] for item in prepared.runtime.workbench.logs(run_id, limit=2000)["items"])
+    assert expected in (run.error_message or "") or expected in logged
+    assert not any(item["kind"] == "result" for item in prepared.runtime.workbench.artifacts(run_id))
 
 
 def test_training_proposal_prompt_carries_training_contract_and_processing_reference_is_unchanged(platform):

@@ -23,6 +23,12 @@ the Processing contract:
 - Owner-only, completed, `propose_only` TRAINING request pinned to the same workspace/baseline, with
   `metrics_allowed true` and a pinned evaluation that equals the current workspace evaluation contract
   (all nine keys: `schema/version/metric/direction/dataset/split/scope/seed/synthetic_data_policy`).
+- Every declared text field of that evaluation (`schema/version/metric/dataset/split/scope/
+  synthetic_data_policy`, and `direction`) must be a string with real non-whitespace content; the seed
+  stays a bounded integer. An optional `metrics` list must be a non-empty list of strings that contains
+  the registered `metric`. A `data` declaration that explicitly names `notebook_type` must name
+  `TRAINING`; omission stays valid because the existing admission-required synthetic identity derives
+  the type from the request task kind. All of these are refused before any run or job row exists.
 - Stored report must still be static-only (`source_executed false`, `runtime_verified false`,
   `measured_run_id null`); a proposal never gains runtime evidence before it actually runs.
 - Refused: dataset `path` or Processing-style `expected_outputs`, `official_score true`, baseline
@@ -38,6 +44,21 @@ the Processing contract:
 - A result is accepted only when the registered metric is finite and no unregistered measurement is
   present, every declared artifact exists with a matching hash, and preflight passed; failure never
   produces `output/result.json`.
+- The Training **proposal** result schema pins `checkpoint_validation: structured-record-v1` in the
+  manifest, so a declared `checkpoint` artifact must also be a real checkpoint record, not merely a
+  file labelled with that kind. `execution/runner.py` resolves and reads the bounded artifact bytes and
+  accepts the record only when the JSON carries a structured `state` object, the canonical
+  `json.dumps(state, sort_keys=True, separators=(",", ":"))` hash matches its recorded `sha256`, the
+  `code/data/evaluation/compatibility` pins equal the manifest pins, the recorded Python environment is
+  compatible with the pinned runtime under the existing rules, and `step` is a bounded integer inside
+  the pinned step budget. This is enforced **before** any success result exists, and again by the
+  shared `validate_result` path that output collection re-runs, so a malformed or forged success
+  checkpoint cannot be recorded as `SUCCEEDED`. This is structural checkpoint acceptance only: it makes
+  no claim about the mathematical correctness of the generated model state, and built-in declared
+  workloads and ETC output rules are untouched.
+- Checkpoint promotion on cancellation/failure/timeout keeps its existing proven-termination and
+  receipt rules unchanged; success acceptance is not inferred from that failure-only path, and
+  resuming a checkpoint still re-checks runtime compatibility through the existing resume rules.
 - Checkpoint promotion is unchanged: it requires proven process-tree termination plus a verified
   cancellation/failure/timeout receipt, a well-formed state hash and matching
   `code/data/evaluation/compatibility` pins.
@@ -64,19 +85,31 @@ differ, while remaining comparable with a matching synthetic baseline.
 ## Evidence
 
 Focused verified runs (Python 3.12.3, pytest 8.4.2, temporary SQLite, real `LocalNotebookEnv`/
-supervisor subprocess, deterministic offline fixture runtime for the three research roles):
+supervisor subprocess, deterministic offline fixture runtime for the three research roles). Durable
+receipts, including the pre-fix falsification and the exact commands, are under
+`%TEMP%\training-proposal-checkpoint-review\`:
 
-- `python -m pytest agent_platform/tests/test_proposal_training_runs.py agent_platform/tests/test_proposal_runs.py agent_platform/tests/test_research.py agent_platform/tests/test_architecture.py -q` -> 48 passed
-- `python -m pytest agent_platform/tests/test_workbench.py -q -k "training or checkpoint or resume or preflight or subtype or legacy"` -> 16 passed, 56 deselected
-- `python -m pytest agent_platform/tests/test_api.py agent_platform/tests/test_launch_access.py agent_platform/tests/test_services.py agent_platform/tests/test_domain.py agent_platform/tests/test_sqlite.py -q` -> 54 passed
+- `baseline-falsification.txt` — against the reviewed pre-fix source, a genuinely admitted Training
+  proposal whose main returned a finite `mse` and declared a checkpoint artifact with a missing
+  `state`, a forged-but-rehashed `code_sha256` pin, or a `3.0.0` runtime was accepted with
+  `RunStatus.SUCCEEDED`, and the loose contract-field cases were accepted instead of refused.
+- `final-acceptance.txt` — after the fix: `test_proposal_training_runs.py` 37 passed;
+  `test_proposal_runs.py` + `test_research.py` + `test_architecture.py` 31 passed;
+  `test_workbench.py -k "training or checkpoint or resume or preflight or subtype or legacy"`
+  16 passed, 56 deselected. Exit code 0 for every command.
 
-The Processing proposal path is unchanged: `test_proposal_runs.py` and `test_research.py` stay green
-unedited, the label-only `task_kind="TRAINING"` request is still refused with `400` and zero runs/jobs,
-and the reviewed Processing runner reference serializes to the same bytes
+The three malformed/forged checkpoint variants now fail with no `output/result.json`, and the
+contract-field cases are refused with zero runs and zero pending jobs. The Processing proposal path is
+unchanged: `test_proposal_runs.py` and `test_research.py` stay green unedited, the label-only
+`task_kind="TRAINING"` request is still refused with `400` and zero runs/jobs, and the reviewed
+Processing runner reference serializes to the same bytes
 (`sha256 4F6EA8D387ABFEB9D5F1C7E2BFED72C25912D23A9220A962D7F5BB3964BADEDF`).
 
 ## Files
 
 `application/research_service.py`, `application/run_execution_service.py`, `apps/api/main.py`,
 `execution/bundle.py`, `execution/runner.py`, `infrastructure/persistence/bundle_store.py`,
-`ports/research_outputs.py`, plus the new `tests/test_proposal_training_runs.py`.
+`ports/research_outputs.py`, plus the new `tests/test_proposal_training_runs.py`. The source-review
+follow-up adds the opt-in checkpoint requirement in `execution/bundle.py` + `execution/runner.py` and
+the contract-field validation in `application/research_service.py`, with its cases in the same test
+module.

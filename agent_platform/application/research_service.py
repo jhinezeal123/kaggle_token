@@ -28,6 +28,15 @@ _TRAINING_CONFIG_KEYS={"steps","seed","learning_rate","step_delay_seconds"}
 # contract; the admission-required synthetic identity name/hash stays allowed
 # because it can never supply dataset bytes.
 _TRAINING_DATA_REJECT_KEYS=("path","expected_outputs")
+# Opt-in structural checkpoint validation required by the Training proposal
+# result schema; the manifest pins it and execution/runner.py enforces it.
+# Must match agent_platform.execution.bundle.CHECKPOINT_VALIDATION_STRUCTURED.
+_TRAINING_CHECKPOINT_VALIDATION="structured-record-v1"
+
+def _contract_text(value:Any)->bool:
+    """A declared text contract field: a string with real (non-whitespace) content."""
+    return isinstance(value,str) and bool(value.strip())
+
 _SECRET_TEXT=re.compile(r"(?i)(?:bearer\s+[A-Za-z0-9._~+/=-]{16,}|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|secret)\s*[:=]\s*[^\s,;]+|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)")
 _CREDENTIAL_URL=re.compile(r"(?i)\b(?:https?|ftp)://[^\s\"'<>]+")
 _SENSITIVE_URL_PARAMETER={"key","apikey","token","accesstoken","refreshtoken","password","secret","credential","authorization","cookie"}
@@ -249,6 +258,8 @@ class ResearchService:
             raise ValueError("Training proposal data scope is invalid")
         if data_spec.get("official_score") not in (None, False):
             raise ValueError("Training proposal cannot claim an official score")
+        if data_spec.get("notebook_type") not in (None, "TRAINING"):
+            raise ValueError("Training proposal data declaration must not declare another notebook type: " + repr(data_spec.get("notebook_type")))
         requested_pins = sorted(key for key in _TRAINING_DATA_REJECT_KEYS if data_spec.get(key) not in (None, "", [], {}))
         if requested_pins:
             raise ValueError("Training proposal execution is explicitly synthetic and cannot pin a dataset path or expected outputs: " + ", ".join(requested_pins))
@@ -262,18 +273,26 @@ class ResearchService:
         current_evaluation = current.get("evaluation")
         if not isinstance(current_evaluation, dict) or not current_evaluation:
             raise ValueError("Training proposal requires a pinned workspace evaluation contract")
-        missing = [key for key in _TRAINING_EVALUATION_KEYS if current_evaluation.get(key) in (None, "")]
+        missing = [key for key in _TRAINING_EVALUATION_KEYS
+                   if current_evaluation.get(key) is None or (key != "seed" and not _contract_text(current_evaluation.get(key)))]
         if missing:
             raise ValueError("Training evaluation schema is incomplete: " + ", ".join(missing))
-        if not isinstance(current_evaluation.get("metric"), str) or current_evaluation.get("direction") not in {"minimize", "maximize"}:
-            raise ValueError("Training evaluation must declare a registered metric and minimize/maximize direction")
+        if current_evaluation["direction"] not in {"minimize", "maximize"}:
+            raise ValueError("Training evaluation must declare a minimize/maximize direction")
         if type(current_evaluation.get("seed")) is not int or not 0 <= current_evaluation["seed"] <= 2_147_483_647:
             raise ValueError("Training evaluation seed must be a bounded integer")
+        registered_metrics = current_evaluation.get("metrics")
+        if registered_metrics is not None and (not isinstance(registered_metrics, list) or not registered_metrics
+                or any(not _contract_text(name) for name in registered_metrics)
+                or current_evaluation["metric"] not in registered_metrics):
+            raise ValueError("Training evaluation metric list must be a non-empty list of strings containing its registered metric")
         if current_evaluation != evaluation:
             raise ValueError("Workspace evaluation contract changed after the Training proposal was pinned")
         current_data = current.get("data")
         if not isinstance(current_data, dict):
             raise ValueError("Workspace data scope is invalid")
+        if current_data.get("notebook_type") not in (None, "TRAINING"):
+            raise ValueError("Workspace data declaration must not declare another notebook type: " + repr(current_data.get("notebook_type")))
         current_pins = sorted(key for key in _TRAINING_DATA_REJECT_KEYS if current_data.get(key) not in (None, "", [], {}))
         if current_pins:
             raise ValueError("Training proposal execution is explicitly synthetic; the workspace cannot pin a dataset path or expected outputs: " + ", ".join(current_pins))
@@ -335,7 +354,8 @@ class ResearchService:
             "data_spec": data_spec, "data_path": None, "data_path_sha256": None,
             "result_schema": {"kind": "registered-training-metric", "metric": current_evaluation["metric"],
                               "version": current_evaluation["version"], "direction": current_evaluation["direction"],
-                              "required_artifact_kinds": ["checkpoint", "report"]},
+                              "required_artifact_kinds": ["checkpoint", "report"],
+                              "checkpoint_validation": _TRAINING_CHECKPOINT_VALIDATION},
             "preflight": True, "timeout_seconds": 60, "max_output_bytes": 262_144,
             "target_runtime": None,
             "baseline_experiment_config_sha256": hashlib.sha256(
