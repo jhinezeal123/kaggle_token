@@ -16,7 +16,7 @@ source or dataset files.
 |---|---|---|---|
 | `reference_run_id` | string, 120 chars max | none | optional persisted run id to compare each successful attempt against; unknown or cross-workspace ids are `404` before any detail is returned |
 | `after` | string, 200 chars max | none | opaque page cursor; pass `page.next_after` from the previous response; malformed values are `422` |
-| `limit` | integer 1..100 | `25` | attempts per page |
+| `limit` | integer 1..100 | `25` | scanned run rows per page; fewer valid attempts may be returned |
 
 Access is the same workspace access as every other read route. No URL parameter carries a
 credential, and nothing here changes roles, grants or accounts.
@@ -53,8 +53,8 @@ execution record whose receipt metadata is well formed; every required artifact 
 well-formed digest and size metadata; and a finite registered metric in the persisted metric map
 whose name is exactly the frozen evaluation metric and whose value equals that map entry.
 
-Training runs are measured this way. Processing runs are `outputs_only`: their required outputs are
-validated but they carry no registered score, so they stay unmeasured.
+Training runs are measured this way. Processing runs are `outputs_only`: their persisted output
+metadata is reported but they carry no registered score, so they stay unmeasured.
 
 Otherwise `measured` is `false`, `metric` is `null`, and `reasons[]` names the exact fact, for
 example `no_collected_execution_record`, `required_artifact_metadata_invalid`,
@@ -89,11 +89,13 @@ asserted and no success, score, verdict or silent pass is claimed from that list
 ```bash
 # API base URL your local CLI already uses: python -m agent_platform.apps.cli config --set-api <url>
 curl -s "$API/v1/workspaces/<workspace_id>/requests/<request_id>/executions?limit=25"
-curl -s "$API/v1/workspaces/<workspace_id>/requests/<request_id>/executions?reference_run_id=<run_id>"
-curl -s "$API/v1/workspaces/<workspace_id>/requests/<request_id>/executions?after=<page.next_after>"
+curl -s --get "$API/v1/workspaces/<workspace_id>/requests/<request_id>/executions" --data-urlencode "reference_run_id=<run_id>"
+curl -s --get "$API/v1/workspaces/<workspace_id>/requests/<request_id>/executions" --data-urlencode "after=<page.next_after>"
 ```
 
-There is no dedicated CLI subcommand for this route yet; the CLI already exposes `requests list`,
+These examples assume the coordinator's local loopback/local mode or an already authorized team
+session; the cursor is passed with `--data-urlencode` because it contains `+` and `|`. There is no
+dedicated CLI subcommand for this route yet; the CLI already exposes `requests list`,
 `request show`, `runs list`, `run show` and `run artifacts` for the same workspace.
 
 ## Tested source and limits
