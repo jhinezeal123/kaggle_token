@@ -4,13 +4,79 @@ from __future__ import annotations
 import time
 import multiprocessing
 import importlib
+import re
 from typing import Any
 
 KAGGLE_LOGS_BASE_URL = "https://www.kaggle.com/api/v1"
+# The platform pins one reviewed distribution; the vendor package is never
+# trusted from whatever happens to be importable in the current environment.
+KAGGLESDK_REQUIRED_VERSION = "0.1.37"
+_SDK_VERSION_PIN_MESSAGE = (
+    "The pinned Kaggle SDK is required: install requirements-platform.txt "
+    f"(kagglesdk=={KAGGLESDK_REQUIRED_VERSION}) in this project environment before any Kaggle attempt"
+)
+_SDK_MISMATCH_CATEGORY = "sdk_version_mismatch"
+_VERSION_PATTERN = re.compile(r"[0-9]+(?:\.[0-9]+)*(?:[abrc][0-9]+|\.post[0-9]+|\.dev[0-9]+)?", re.ASCII)
+_SAVE_FAILURE_STAGE = "save_kernel"
+_SAVE_FAILURE_CATEGORIES = frozenset({"save_request_rejected", "save_response_unverified"})
+_SAVE_FAILURE_FIELDS = frozenset({
+    "error", "invalid_tags", "invalid_arguments", "invalid_competition_sources",
+    "invalid_dataset_sources", "invalid_kernel_sources", "invalid_model_sources",
+})
 
 
 class KaggleResponseLimitError(RuntimeError):
     """Safe rejection for oversized, redirected or overdue SDK responses."""
+
+
+class KaggleSdkVersionError(RuntimeError):
+    """The installed kagglesdk distribution is not the pinned platform SDK."""
+
+
+class KaggleSaveFailure(RuntimeError):
+    """A save outcome whose safe provenance is a fixed allowlisted projection.
+
+    Only a bounded category, the stage name and field names are retained;
+    upstream text, response values, refs, notebook content, headers and
+    arbitrary exception attributes are never carried.
+    """
+
+    def __init__(self, category: str, fields: tuple[str, ...] = ()) -> None:
+        self.category = category if category in _SAVE_FAILURE_CATEGORIES else "save_failed_unclassified"
+        self.fields = tuple(name for name in fields if name in _SAVE_FAILURE_FIELDS)
+        super().__init__(f"Kaggle kernel save failed at a bounded stage ({self.category})")
+
+
+def _installed_sdk_version() -> str:
+    """Read a bounded version string from local metadata without importing the vendor package.
+
+    Distribution metadata is filesystem text, so it is length-bounded first and
+    then matched against a plain version shape; anything else is reported as
+    unreadable rather than echoed.
+    """
+    import importlib.metadata
+    try:
+        value = importlib.metadata.version("kagglesdk")
+    except importlib.metadata.PackageNotFoundError:
+        return "not installed"
+    if not isinstance(value, str) or len(value) > 64:
+        return "unreadable version metadata"
+    match = _VERSION_PATTERN.fullmatch(value)
+    return match.group(0) if match else "unreadable version metadata"
+
+
+def _assert_pinned_sdk() -> None:
+    """Reject an unpinned vendor SDK before credentials, launch policy or any request.
+
+    Only local distribution metadata is read: the vendor package is never
+    imported here, so a missing or mismatched SDK fails as a static actionable
+    error instead of surfacing later as an ambiguous attempt outcome.
+    """
+    installed = _installed_sdk_version()
+    if installed == KAGGLESDK_REQUIRED_VERSION:
+        return
+    raise KaggleSdkVersionError(
+        f"{_SDK_VERSION_PIN_MESSAGE}; installed kagglesdk distribution: {installed}")
 
 
 class KaggleSdkAccountClient:
@@ -44,6 +110,13 @@ class KaggleSdkAccountClient:
         # path: the child process, or an explicitly injected offline seam.
         self._http = None
         self._raw_send = None
+        if client is None:
+            # The ordinary client and the request child both own the real
+            # vendor transport, so the pinned distribution is verified here:
+            # before any credential use, upstream request or launch-policy
+            # reservation. The injected offline seam is exempt because it
+            # never reaches the vendor package.
+            _assert_pinned_sdk()
         if client is not None:
             # Test seam for offline request-contract tests.
             self._api = client
@@ -178,10 +251,12 @@ class KaggleSdkAccountClient:
                                     "invalid_dataset_sources", "invalid_kernel_sources",
                                     "invalid_model_sources"))
         if result.get("error") or any(result.get(key) for key in result if key.startswith("invalid_")):
-            raise RuntimeError("Kaggle rejected the saved kernel request; inspect the pinned request configuration")
+            raise KaggleSaveFailure("save_request_rejected",
+                                    tuple(name for name in result
+                                          if name == "error" or name.startswith("invalid_")))
         if (result.get("ref") != body.slug or type(result.get("version_number")) is not int
                 or result["version_number"] < 1):
-            raise RuntimeError("Kaggle save response lacks an exact kernel ref and version; reconcile this attempt")
+            raise KaggleSaveFailure("save_response_unverified")
         return result
 
     def status(self, username: str, slug: str, version: int) -> dict[str, Any]:
@@ -355,6 +430,18 @@ class KaggleSdkAccountClient:
                         f"Kaggle {method} request returned HTTP {status} ({category}); "
                         "the exact attempt outcome may be ambiguous and must be reconciled before retrying"
                     )
+                if category == _SDK_MISMATCH_CATEGORY:
+                    raise RuntimeError(_SDK_VERSION_PIN_MESSAGE)
+                if isinstance(category, str) and category in _SAVE_FAILURE_CATEGORIES \
+                        and value.get("stage") == _SAVE_FAILURE_STAGE:
+                    # Only fixed allowlisted names cross back: the child never
+                    # returns upstream text, refs, notebooks or headers.
+                    fields = [name for name in value.get("fields") or [] if name in _SAVE_FAILURE_FIELDS]
+                    raise RuntimeError(
+                        f"Kaggle {method} request failed at {_SAVE_FAILURE_STAGE} ({category}"
+                        + (f"; fields: {', '.join(fields)}" if fields else "")
+                        + "); no replay was attempted and this exact attempt must be reconciled before any retry"
+                    )
             raise RuntimeError(f"Kaggle {method} request failed ({value}); reconcile this exact attempt before retrying")
         return value
 
@@ -487,6 +574,12 @@ def _child_entry(connection, target, args):
 
 
 def _safe_failure(exc: BaseException) -> str | dict[str, Any]:
+    if isinstance(exc, KaggleSaveFailure):
+        # Fixed allowlisted projection across the process boundary: category,
+        # stage and field names only, never values or upstream text.
+        return {"category": exc.category, "stage": _SAVE_FAILURE_STAGE, "fields": sorted(exc.fields)}
+    if isinstance(exc, KaggleSdkVersionError):
+        return {"category": _SDK_MISMATCH_CATEGORY, "stage": "sdk_boundary"}
     response = getattr(exc, "response", None)
     candidates = (getattr(response, "status_code", None),
                   getattr(exc, "status_code", None), getattr(exc, "code", None))

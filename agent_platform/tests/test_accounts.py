@@ -531,6 +531,231 @@ def test_ordinary_parent_client_stays_inert_in_a_cold_process_under_concurrent_c
     assert payload["vendor_modules_loaded"]==[]
 
 
+def test_kaggle_sdk_boundary_rejects_missing_or_unpinned_sdk_before_any_vendor_import_or_request():
+    """The pin is enforced from distribution metadata before credentials or I/O.
+
+    Runs in a cold child interpreter: an audit hook records vendor imports,
+    sockets fail hard, and the request router is replaced with a recorder.
+    """
+    import os
+    import subprocess
+    import sys
+    import textwrap
+
+    root=Path(__file__).resolve().parents[2]
+    script=textwrap.dedent("""
+        import importlib.metadata,json,socket,sys
+        attempts=[]
+        def audit(event,args):
+            if event=="import" and isinstance(args[0],str) and args[0].split(".")[0]=="kagglesdk":
+                attempts.append(args[0])
+        sys.addaudithook(audit)
+        def refuse(*args,**kwargs):
+            raise AssertionError("the pinned-SDK check must not open a socket")
+        socket.socket=refuse
+        socket.create_connection=refuse
+        original=importlib.metadata.version
+        import agent_platform.infrastructure.kaggle_sdk_client as sdk
+        routed=[]
+        sdk._bounded_child_call=lambda *args,**kwargs: routed.append(args) or (True,{})
+        report={}
+        def fake_version(outcome):
+            def version(distribution):
+                if distribution!="kagglesdk":return original(distribution)
+                if isinstance(outcome,BaseException):raise outcome
+                return outcome
+            return version
+        for label,outcome in (("missing",importlib.metadata.PackageNotFoundError("kagglesdk")),
+                              ("mismatch","0.1.30"),("unclean","0.1.30\\nKGAT_fixture"),
+                              ("overlong","7"*4096)):
+            importlib.metadata.version=fake_version(outcome)
+            for direct in (False,True):
+                try:
+                    sdk.KaggleSdkAccountClient("verified-user","secret-token",_direct=direct)
+                except sdk.KaggleSdkVersionError as exc:
+                    report[label+"|direct="+str(direct)]=str(exc)
+                else:
+                    report[label+"|direct="+str(direct)]="ACCEPTED"
+        importlib.metadata.version=original
+        # The injected offline seam never reaches the vendor package, so it is exempt.
+        seam=sdk.KaggleSdkAccountClient("verified-user","secret-token",client=object())
+        seam.close()
+        report["seam"]="accepted"
+        report["routed_calls"]=routed
+        report["vendor_import_attempts"]=attempts
+        report["vendor_modules_loaded"]=sorted(m for m in sys.modules if m.split(".")[0]=="kagglesdk")
+        print(json.dumps(report))
+    """)
+    completed=subprocess.run([sys.executable,"-c",script],cwd=root,capture_output=True,text=True,
+                             timeout=180,env={**os.environ,"PYTHONPATH":str(root)})
+    assert completed.returncode==0,completed.stderr
+    payload=json.loads(completed.stdout.strip().splitlines()[-1])
+    for label in ("missing","mismatch","unclean","overlong"):
+        for direct in (False,True):
+            message=payload[f"{label}|direct={direct}"]
+            assert "requirements-platform.txt" in message and "kagglesdk==0.1.37" in message
+            assert "\n" not in message and "\r" not in message and "KGAT_fixture" not in message
+            assert "7777" not in message
+    # The observed distribution is reported for a mismatch, and absence is stated plainly.
+    assert "0.1.30" in payload["mismatch|direct=True"]
+    assert "not installed" in payload["missing|direct=False"]
+    assert "unreadable version metadata" in payload["unclean|direct=True"]
+    assert "unreadable version metadata" in payload["overlong|direct=False"]
+    assert payload["seam"]=="accepted"
+    assert payload["routed_calls"]==[] and payload["vendor_import_attempts"]==[]
+    assert payload["vendor_modules_loaded"]==[]
+
+
+def test_unpinned_sdk_blocks_submission_before_the_launch_policy_reservation(tmp_path,monkeypatch):
+    import importlib.metadata
+    import pytest
+    import agent_platform.infrastructure.kaggle_sdk_client as sdk
+    from agent_platform.infrastructure import kaggle_notebook_env as adapter
+    from agent_platform.infrastructure.kaggle_notebook_env import KaggleNotebookEnv
+
+    original=importlib.metadata.version
+    def version(distribution):
+        return "0.1.30" if distribution=="kagglesdk" else original(distribution)
+    routed=[]
+    def route(*args,**kwargs):
+        routed.append(args)
+        return (True,{"username":"alice","active":True})
+    # Both request routers are replaced: this test must make no vendor request.
+    real_router=sdk._bounded_child_call
+    monkeypatch.setattr(adapter,"_bounded_child_call",route)
+    monkeypatch.setattr(sdk,"_bounded_child_call",route)
+    # A fail-hard external transport guard backs those stubs in this parent
+    # process: a real HTTP transport here would fail offline instead of
+    # contacting Kaggle. The patched send is proven sensitive first.
+    import requests
+    def refuse_send(*args,**kwargs):
+        raise AssertionError("this test must not open a real external HTTP transport")
+    monkeypatch.setattr(requests.Session,"send",refuse_send)
+    with pytest.raises(AssertionError,match="real external HTTP transport"):
+        requests.Session().send(requests.Request("GET","https://www.kaggle.com/api/v1/health").prepare())
+    # A spawned request child starts a fresh interpreter, so the parent guard
+    # above does not exist there -- that is the path the recorded incident took.
+    # Guard the real child-creation boundary too, without creating any process.
+    real_get_context=sdk.multiprocessing.get_context
+    assert hasattr(real_get_context("spawn"),"Process")
+    spawned=[]
+    def refuse_spawn(*args,**kwargs):
+        spawned.append(args)
+        raise AssertionError("this test must not create a real Kaggle request child process")
+    monkeypatch.setattr(sdk.multiprocessing,"get_context",refuse_spawn)
+    # The captured real router is intercepted at process creation, so the exact
+    # path the incident took now fails offline instead of spawning a child.
+    with pytest.raises(AssertionError,match="real Kaggle request child"):
+        real_router("agent_platform.infrastructure.kaggle_sdk_client:_direct_probe",
+                    ("alice","KGAT_fixture","identity"),5.0)
+    spawned.clear()  # the real-router probe is not an attempt by the tested paths
+    class Gate:
+        def __init__(self):self.authorized=[];self.released=[]
+        def status(self):return {"enabled":True}
+        def authorize(self,*args,**kwargs):self.authorized.append((args,kwargs));return {"max_runtime_seconds":60}
+        def release_proven_unsent(self,*args):self.released.append(args)
+    gate=Gate()
+    env=KaggleNotebookEnv(tmp_path,lambda ref:None,lambda ref:{"api_token":"KGAT_fixture"},
+                          remote_launch_enabled=True,launch_gate=gate)
+    env._handle=lambda handle:{"adapter":"kaggle-v1","run_id":"run_"+"a"*32,"account_ref":"alice.txt",
+        "username":"alice","slug":"alice/ailab-"+"a"*32,"version":None}
+    monkeypatch.setattr(importlib.metadata,"version",version)
+    with pytest.raises(RuntimeError) as refused:
+        env.submit("opaque")
+    assert "kagglesdk==0.1.37" in str(refused.value)
+    # No policy reservation, no allowance release and no upstream request happened.
+    assert gate.authorized==[] and gate.released==[] and routed==[]
+    # With the pinned distribution back, the same path routes its first request:
+    # the pin blocks an unsupported environment, it is not an over-block.
+    monkeypatch.setattr(importlib.metadata,"version",original)
+    pinned=sdk.KaggleSdkAccountClient("alice","KGAT_fixture")
+    try:assert pinned.identity()=={"username":"alice","active":True}
+    finally:pinned.close()
+    assert [entry[0] for entry in routed]==["agent_platform.infrastructure.kaggle_sdk_client:_sdk_child_call"]
+    assert [entry[1][2] for entry in routed]==["identity"]
+    # No real child process was created by either tested path; the only entry the
+    # spawn guard ever saw was the deliberate sensitivity probe, already reset.
+    assert spawned==[]
+
+
+def test_kaggle_save_failure_provenance_carries_only_allowlisted_names(monkeypatch):
+    from types import SimpleNamespace
+    import pytest
+    import agent_platform.infrastructure.kaggle_sdk_client as sdk
+
+    secret="KGAT_save-secret-notebook-body"
+    marker="upstream-rejection-marker"
+    class Api:
+        response=None
+        def save_kernel(self,request):return self.response
+    api=Api();client=sdk.KaggleSdkAccountClient("verified-user","secret-token",client=api)
+    try:
+        api.response=SimpleNamespace(ref="verified-user/attempt",version_number=4,
+            error=f"{marker} {secret}",invalid_tags=[f"private {secret}"])
+        with pytest.raises(sdk.KaggleSaveFailure) as rejected:
+            client.save_kernel({"slug":"verified-user/attempt"})
+        assert rejected.value.category=="save_request_rejected"
+        assert rejected.value.fields==("error","invalid_tags")
+        assert secret not in str(rejected.value) and marker not in str(rejected.value)
+        api.response=SimpleNamespace(ref="verified-user/other",version_number=4,error="")
+        with pytest.raises(sdk.KaggleSaveFailure) as unverified:
+            client.save_kernel({"slug":"verified-user/attempt"})
+        assert (unverified.value.category,unverified.value.fields)==("save_response_unverified",())
+        # A forged category or a smuggled field name cannot widen the projection.
+        forged=sdk.KaggleSaveFailure("made_up",(secret,"invalid_tags"))
+        assert (forged.category,forged.fields)==("save_failed_unclassified",("invalid_tags",))
+        assert sdk._safe_failure(rejected.value)=={"category":"save_request_rejected","stage":"save_kernel",
+                                                  "fields":["error","invalid_tags"]}
+        assert sdk._safe_failure(sdk.KaggleSdkVersionError(secret))=={"category":"sdk_version_mismatch",
+                                                                     "stage":"sdk_boundary"}
+        assert sdk._safe_failure(RuntimeError(secret))=="RuntimeError"
+        monkeypatch.setattr(sdk,"_bounded_child_call",lambda *args:(False,sdk._safe_failure(rejected.value)))
+        with pytest.raises(RuntimeError) as relayed:
+            client._in_child("save_kernel",({},))
+        text=str(relayed.value)
+        assert "save_kernel (save_request_rejected; fields: error, invalid_tags)" in text
+        assert secret not in text and "no replay was attempted" in text
+        # An unknown stage or category stays generic instead of inventing provenance.
+        monkeypatch.setattr(sdk,"_bounded_child_call",
+            lambda *args:(False,{"category":"save_request_rejected","stage":"not_save","fields":["invalid_tags"]}))
+        with pytest.raises(RuntimeError) as generic:
+            client._in_child("save_kernel",({},))
+        assert "fields:" not in str(generic.value) and "HTTP" not in str(generic.value)
+        monkeypatch.setattr(sdk,"_bounded_child_call",
+            lambda *args:(False,{"category":"save_response_unverified","stage":"save_kernel",
+                                 "fields":[secret,"invalid_tags"]}))
+        with pytest.raises(RuntimeError) as filtered:
+            client._in_child("save_kernel",({},))
+        assert secret not in str(filtered.value) and "invalid_tags" in str(filtered.value)
+    finally:client.close()
+
+
+def test_missing_sdk_does_not_block_local_startup_or_cached_account_reads(tmp_path,monkeypatch):
+    """Only the real vendor boundary is gated; local/cached paths never need the SDK."""
+    import importlib.metadata
+    from agent_platform.apps.bootstrap import Platform
+    from agent_platform.apps.settings import Settings
+
+    original=importlib.metadata.version
+    def version(distribution):
+        if distribution=="kagglesdk":raise importlib.metadata.PackageNotFoundError(distribution)
+        return original(distribution)
+    class EmptyInventory:
+        def discover(self):return []
+        def refresh(self,account_ref):raise AssertionError("cached reads must not refresh accounts")
+    monkeypatch.setattr("agent_platform.apps.bootstrap.LocalKaggleAccountInventory",
+                        lambda *args,**kwargs:EmptyInventory())
+    monkeypatch.setattr(importlib.metadata,"version",version)
+    app=Platform(Settings(catalog_path=tmp_path/"catalog.sqlite3"))
+    app.initialize()
+    try:
+        assert app.accounts.discover_local()==[]
+        with TestClient(create_app(platform=app),base_url="http://127.0.0.1",client=("127.0.0.1",50000)) as client:
+            response=client.get("/v1/accounts")
+            assert response.status_code==200 and response.json()==[]
+    finally:app.close()
+
+
 def test_kaggle_sdk_http_response_byte_limit_is_enforced_before_json_parse():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from threading import Thread
