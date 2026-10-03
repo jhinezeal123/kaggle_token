@@ -45,8 +45,8 @@ const errorMessage = (error:unknown) => error instanceof Error ? error.message :
 type CachedPage = {metricKey:string;cursor:number|null;page:TrackingHistoryPage};
 type BindingResult = {entity:string;project:string;remote_run_id:string};
 
-export function WandbTrackingPanel({workspaceId,runId,workspaceRole,preferredMetric,isEtc}:{
-  workspaceId:string;runId:string;workspaceRole?:Workspace["role"];preferredMetric?:string|null;isEtc:boolean;
+export function WandbTrackingPanel({workspaceId,runId,workspaceRole,canAdminIntegrations,preferredMetric,isEtc}:{
+  workspaceId:string;runId:string;workspaceRole?:Workspace["role"];canAdminIntegrations?:boolean;preferredMetric?:string|null;isEtc:boolean;
 }) {
   const [snapshot,setSnapshot]=useState<TrackingSnapshot|null>(null);
   const [loadError,setLoadError]=useState("");
@@ -71,7 +71,8 @@ export function WandbTrackingPanel({workspaceId,runId,workspaceRole,preferredMet
   const [actionNotice,setActionNotice]=useState("");
   const [acceptedJob,setAcceptedJob]=useState<TrackingRefreshJob|null>(null);
   const endpoint=`${workspacePath(workspaceId)}/runs/${encodeURIComponent(runId)}/tracking`;
-  const owner=workspaceRole==="owner";
+  // Server capability wins: a workspace owner who is not the coordinator cannot bind shared credentials.
+  const owner=canAdminIntegrations??(workspaceRole==="owner");
 
   useEffect(()=>{
     if(!workspaceId||!runId)return;

@@ -13,6 +13,8 @@ from threading import Lock, Thread, current_thread
 import time
 
 from agent_platform.application.account_service import AccountService
+from agent_platform.application.account_access_service import WorkspaceAccountAccessService
+from agent_platform.application.workspace_account_access import LaunchAccessPolicy
 from agent_platform.application.collaboration_service import CollaborationService
 from agent_platform.application.coordinator_scheduler import CoordinatorScheduler
 from agent_platform.application.experiment_service import ExperimentService
@@ -38,6 +40,7 @@ from agent_platform.infrastructure.persistence.research_proposal_inputs import L
 from agent_platform.infrastructure.persistence.backup import LocalBackup
 from agent_platform.infrastructure.persistence.markdown_export import LocalMarkdownExporter
 from agent_platform.infrastructure.persistence.catalog import Catalog
+from agent_platform.infrastructure.persistence.grants import WorkspaceAccountGrantStore
 from agent_platform.infrastructure.persistence.coordinator_lock import CoordinatorLock
 from agent_platform.infrastructure.persistence.queue import JobQueue
 from agent_platform.infrastructure.persistence.repositories import (
@@ -54,6 +57,13 @@ from agent_platform.apps.settings import tailscale_actor_id
 logger = logging.getLogger(__name__)
 _NOTION_JOB_MAX_SECONDS = 50.0
 _NOTION_JOB_FINALIZATION_MARGIN_SECONDS = 10.0
+
+
+def coordinator_actor_id(settings) -> str:
+    """One explicit configured coordinator actor; never inferred from a workspace role."""
+    if settings.auth_mode == "tailscale" and settings.tailscale_owner_login:
+        return tailscale_actor_id(settings.tailscale_owner_login)
+    return settings.local_user
 
 
 def build_backup_adapter() -> LocalBackup:
@@ -254,6 +264,22 @@ class Platform:
             self.kaggle_account_root,identity_proof=self.kaggle_gate.identity_verified,
             quota_refresh=refresh_account_quota,
             launch_readiness=lambda account_ref: self.kaggle_gate.status(account_ref).get("ready") is True))
+        # Durable per-workspace account grants plus the launch checker. Shared
+        # (tailscale) mode authorizes every launch from the persisted run intent;
+        # local and GitHub modes keep the existing no-checker seam.
+        self.workspace_account_grants = WorkspaceAccountGrantStore(settings.catalog_path)
+        self.coordinator_actor_id = coordinator_actor_id(settings)
+        self.launch_access = (
+            LaunchAccessPolicy(self.workspace_account_grants,
+                               lambda workspace_id, actor_id: self.catalog.role(workspace_id, actor_id),
+                               coordinator_actor_id=self.coordinator_actor_id)
+            if settings.auth_mode == "tailscale" else None)
+        self.workspace_accounts = WorkspaceAccountAccessService(
+            self.workspace_account_grants,
+            lambda workspace_id, actor_id: self.catalog.role(workspace_id, actor_id),
+            self.catalog.account_snapshots,
+            coordinator_actor_id=self.coordinator_actor_id,
+            launch_readiness=lambda account_ref: self.kaggle_gate.status(account_ref).get("ready") is True)
         # Construction is inert. The SDK is only launched by an explicit
         # owner-created tracking.refresh job when this default-off flag is on.
         self.tracking_reader = WandbSdkProcessReader(enabled=settings.wandb_reader_enabled)
@@ -312,7 +338,7 @@ class Platform:
         events, jobs = EventStore(session), JobQueue(session)
         experiment_repo, run_repo = ExperimentRepository(session), RunRepository(session)
         experiments = ExperimentService(experiment_repo, events, session)
-        runs = RunService(run_repo, experiments, jobs, events, session)
+        runs = RunService(run_repo, experiments, jobs, events, session, launch_access=self.launch_access)
         collaboration = CollaborationService(CommentRepository(session), runs, events, session)
         workbench = WorkbenchStore(session)
         proposal_inputs=LocalResearchProposalInputs(self.catalog.data_dir/"research",
@@ -323,7 +349,7 @@ class Platform:
                                    max_repair_cap=self.settings.codex_max_repairs,proposal_inputs=proposal_inputs)
         bundles = LocalBundleStore(self.project_root, self.catalog.data_dir / "artifacts",proposal_inputs)
         execution = RunExecutionService(run_repo, jobs, events, session, workbench, bundles, self.notebook_env,
-                                        proposal_validator=research)
+                                        proposal_validator=research, launch_access=self.launch_access)
         tracking = TrackingService(SQLiteTrackingCache(session), self.tracking_reader, self.tracking_readiness)
         notion = NotionMirrorService(workspace_id, SQLiteNotionMirrorStore(session, jobs), self.notion_transport, run_repo)
         return WorkspaceRuntime(session, experiments, runs, collaboration, events, jobs, run_repo, workbench, execution, research, tracking, notion)

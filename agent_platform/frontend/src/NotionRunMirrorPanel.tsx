@@ -27,8 +27,8 @@ function safeNotionUrl(value?:string|null) {
 
 type OwnerAction = ""|"binding"|"collection"|"sync";
 
-export function NotionRunMirrorPanel({workspaceId,runId,workspaceRole}:{
-  workspaceId:string;runId:string;workspaceRole?:Workspace["role"];
+export function NotionRunMirrorPanel({workspaceId,runId,workspaceRole,canAdminIntegrations}:{
+  workspaceId:string;runId:string;workspaceRole?:Workspace["role"];canAdminIntegrations?:boolean;
 }) {
   const [binding,setBinding]=useState<NotionWorkspaceStatus|null>(null);
   const [mirror,setMirror]=useState<NotionRunStatus|null>(null);
@@ -48,7 +48,8 @@ export function NotionRunMirrorPanel({workspaceId,runId,workspaceRole}:{
   const titleId=`notion-mirror-title-${runId}`;
   const endpoint=`${workspacePath(workspaceId)}/notion`;
   const runEndpoint=`${workspacePath(workspaceId)}/runs/${encodeURIComponent(runId)}/notion`;
-  const owner=workspaceRole==="owner";
+  // Server capability wins: workspace ownership alone never authorises shared private credentials.
+  const owner=canAdminIntegrations??(workspaceRole==="owner");
   const actionBusy=busyAction!=="";
   const actionBlocked=actionBusy||Boolean(binding?.pending);
 

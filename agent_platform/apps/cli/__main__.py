@@ -33,9 +33,14 @@ def parser():
     sub = p.add_subparsers(dest="group", required=True)
     sub.add_parser("status")
     accounts=sub.add_parser("accounts").add_subparsers(dest="action",required=True)
-    accounts.add_parser("list")
+    accounts.add_parser("list", help="operator-only global cached account inventory")
     account_refresh=accounts.add_parser("refresh");account_refresh.add_argument("account_ref")
     account_refresh_status=accounts.add_parser("refresh-status");account_refresh_status.add_argument("job_id")
+    accounts.add_parser("workspace", help="scoped: accounts granted to the selected workspace")
+    accounts_grant=accounts.add_parser("grant", help="scoped: coordinator owner grants one exact account")
+    accounts_grant.add_argument("account_ref")
+    accounts_revoke=accounts.add_parser("revoke", help="scoped: coordinator owner revokes one exact grant")
+    accounts_revoke.add_argument("account_ref")
     kgate=sub.add_parser("kaggle").add_subparsers(dest="action",required=True)
     kgate.add_parser("gate-status")
     verify=kgate.add_parser("verify");verify.add_argument("account_ref")
@@ -196,7 +201,12 @@ def main(argv=None):
             from urllib.parse import quote
             if args.action == "list": result=client.call("GET", "/v1/accounts")
             elif args.action == "refresh": result=client.call("POST", "/v1/accounts/refresh", {"account_ref":args.account_ref})
-            else: result=client.call("GET", "/v1/accounts/refresh/"+quote(args.job_id,safe=""))
+            elif args.action == "refresh-status": result=client.call("GET", "/v1/accounts/refresh/"+quote(args.job_id,safe=""))
+            else:
+                if not workspace: raise RuntimeError("Select a workspace with 'workspace use <id>' or --workspace")
+                path=client.scope(workspace)+"/accounts"
+                if args.action == "workspace": result=client.call("GET",path)
+                else: result=client.call("POST",path+"/"+quote(args.account_ref,safe="")+"/"+args.action)
         elif args.group == "notion":
             if not workspace: raise RuntimeError("Select a workspace with 'workspace use <id>' or --workspace")
             path=client.scope(workspace)+"/notion"

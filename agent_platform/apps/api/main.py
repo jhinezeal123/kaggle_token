@@ -22,6 +22,34 @@ from agent_platform.apps.settings import Settings, tailscale_actor_id
 from agent_platform.execution.bundle import RECIPES, load_verified, sha256
 from agent_platform.domain.enums import RunStatus
 from agent_platform.ports.errors import ApplicationError, ConflictError, NotFoundError, PermissionDeniedError
+
+
+def _same_launch_intent(prior, *, actor_id, experiment_id, body):
+    """Validate a replayed request against the stored run and its immutable snapshot.
+
+    Only persisted fields are trusted. ``notes`` are deliberately not compared here: the run
+    row's notes stay mutable through the append-note endpoint, so the original intent is
+    validated by the existing RunService intent hash over the request body instead. Knobs the
+    caller left unset (or sent as null) fall back to the stored immutable defaults, so an
+    identical retry is never turned into a conflict.
+    """
+    spec = prior.spec_snapshot if isinstance(prior.spec_snapshot, dict) else {}
+    execution = spec.get("execution_spec") if isinstance(spec.get("execution_spec"), dict) else {}
+    if (prior.experiment_id != experiment_id or prior.requested_by != actor_id
+            or prior.provider != body.provider or prior.account_ref != body.account_ref
+            or prior.accelerator != body.accelerator):
+        return False
+    provided = body.model_fields_set
+    if ("task_subtype" in provided and body.task_subtype is not None
+            and execution.get("task_subtype") != body.task_subtype):
+        return False
+    if ("preflight" in provided and body.preflight is not None
+            and execution.get("preflight") is not body.preflight):
+        return False
+    config = execution.get("config") if isinstance(execution.get("config"), dict) else {}
+    if "steps" in provided and body.steps is not None and config.get("steps") != body.steps:
+        return False
+    return not ("seed" in provided and body.seed is not None and config.get("seed") != body.seed)
 from .auth import Actor, GitHubIdentity, actor, router as auth_router
 from .schemas import AskCreate, AccountRefreshCreate, CommentCreate, ExperimentCreate, MemberGrant, NotionConfigure, NotionInitialize, NotionSync, ResearchProposalRunCreate, ResumeCreate, RunCreate, TrackingBindCreate, WorkspaceConfigUpdate, WorkspaceCreate
 
@@ -30,6 +58,27 @@ logger = logging.getLogger(__name__)
 
 def event_frame(event):
     return f"id: {event.sequence}\nevent: update\ndata: {json.dumps(jsonable_encoder(event), ensure_ascii=False)}\n\n"
+
+
+def _is_machine_owner(settings, actor_id: str) -> bool:
+    """Global (machine-level) ownership, resolved only from the configured identity.
+
+    Never inferred from a client-supplied actor prefix or request body: in shared mode it is the
+    configured coordinator owner, in local mode the configured local user, and GitHub keeps the
+    global inventory closed because its transitional session has no configured owner.
+    """
+    if settings.auth_mode == "local":
+        return actor_id == settings.local_user
+    if settings.auth_mode == "tailscale":
+        return bool(settings.tailscale_owner_login) and actor_id == tailscale_actor_id(settings.tailscale_owner_login)
+    return False
+
+
+def _can_create_workspace(settings, actor_id: str) -> bool:
+    """Mirror the real provisioning route: shared mode adds the coordinator check, others do not."""
+    if settings.auth_mode == "tailscale":
+        return _is_machine_owner(settings, actor_id)
+    return True
 
 
 def create_app(*, platform=None, settings=None, github_identity=None):
@@ -137,15 +186,13 @@ def create_app(*, platform=None, settings=None, github_identity=None):
         coordinator owner.
         """
         settings = current.settings
+        if _is_machine_owner(settings, who.id):
+            return
         if settings.auth_mode == "local":
-            if who.id != settings.local_user:
-                raise HTTPException(status_code=403, detail="Coordinator administration is local-owner-only")
-            return
+            raise HTTPException(status_code=403, detail="Coordinator administration is local-owner-only")
         if settings.auth_mode == "tailscale":
-            if not settings.tailscale_owner_login or who.id != tailscale_actor_id(settings.tailscale_owner_login):
-                raise HTTPException(status_code=403,
-                                    detail="Coordinator administration is limited to the configured coordinator owner")
-            return
+            raise HTTPException(status_code=403,
+                                detail="Coordinator administration is limited to the configured coordinator owner")
         raise HTTPException(status_code=403,detail="Kaggle account inventory is local-owner-only until workspace account grants are implemented")
 
     def require_workspace_provisioner(current, who):
@@ -177,6 +224,27 @@ def create_app(*, platform=None, settings=None, github_identity=None):
         # Cached SQLite snapshots only; never authenticates or calls Kaggle from a read path.
         return jsonable_encoder(current.accounts.list())
 
+    @app.get("/v1/workspaces/{workspace_id}/accounts")
+    def workspace_accounts(workspace_id: str, request: Request, who: Actor = Depends(actor)):
+        """Scoped read for members and viewers: granted accounts plus server capabilities."""
+        scoped(request, workspace_id, who)
+        return jsonable_encoder(request.app.state.platform.workspace_accounts.workspace_accounts(workspace_id, who.id))
+
+    @app.post("/v1/workspaces/{workspace_id}/accounts/{account_ref}/grant", status_code=201)
+    def grant_workspace_account(workspace_id: str, account_ref: str, request: Request, who: Actor = Depends(actor)):
+        """Coordinator owner and workspace owner only, checked before any snapshot read."""
+        current = request.app.state.platform
+        current.workspace_accounts.require_admin(workspace_id, who.id)
+        require_machine_owner(current, who)
+        return jsonable_encoder(current.workspace_accounts.grant(workspace_id, who.id, account_ref))
+
+    @app.post("/v1/workspaces/{workspace_id}/accounts/{account_ref}/revoke")
+    def revoke_workspace_account(workspace_id: str, account_ref: str, request: Request, who: Actor = Depends(actor)):
+        current = request.app.state.platform
+        current.workspace_accounts.require_admin(workspace_id, who.id)
+        require_machine_owner(current, who)
+        return jsonable_encoder(current.workspace_accounts.revoke(workspace_id, who.id, account_ref))
+
     @app.get("/v1/accounts/discovery")
     def account_discovery_status(request: Request, who: Actor = Depends(actor)):
         current=request.app.state.platform;require_machine_owner(current,who)
@@ -203,7 +271,10 @@ def create_app(*, platform=None, settings=None, github_identity=None):
 
     @app.get("/v1/me")
     def me(request: Request, who: Actor = Depends(actor)):
-        return {"id": who.id, "csrf_token": who.csrf_token, "mode": request.app.state.platform.settings.auth_mode}
+        platform = request.app.state.platform
+        return {"id": who.id, "csrf_token": who.csrf_token, "mode": platform.settings.auth_mode,
+                "capabilities": {"can_admin_accounts": _is_machine_owner(platform.settings, who.id),
+                                 "can_create_workspace": _can_create_workspace(platform.settings, who.id)}}
 
     @app.get("/v1/workspaces")
     def list_workspaces(request: Request, who: Actor = Depends(actor)):
@@ -350,7 +421,29 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     def launch_run(workspace_id: str, experiment_id: str, body: RunCreate, request: Request,
                    idempotency_key: str | None = Header(default=None, max_length=160), who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who, write=True)
-        require_shared_credential_owner(request.app.state.platform, who)
+        platform = request.app.state.platform
+        prior = rt.run_repository.find_by_request_key(idempotency_key) if idempotency_key else None
+        if prior is not None:
+            # Same key and same intent replays through the existing run-intent authority:
+            # no new launch, no provider policy read, no budget query and no write. The
+            # caller-visible intent is checked first against the stored run, and a run
+            # without an immutable snapshot is refused rather than guessed at.
+            if not _same_launch_intent(prior, actor_id=who.id, experiment_id=experiment_id, body=body):
+                raise ConflictError("Idempotency key reused for a different launch intent")
+            snapshot = prior.spec_snapshot if isinstance(prior.spec_snapshot, dict) else {}
+            saved = snapshot.get("execution_spec")
+            if not isinstance(saved, dict):
+                raise ConflictError("The stored run has no immutable intent snapshot to replay")
+            return jsonable_encoder(rt.runs.launch(
+                experiment_id, actor_id=who.id, request_key=idempotency_key, execution_spec=dict(saved),
+                **body.model_dump(exclude={"preflight", "task_subtype", "steps", "seed"})))
+        reporter = getattr(platform, "launch_access", None)
+        if body.provider in {"local", "kaggle"}:
+            # Authorize before any provider policy, account snapshot or source lookup.
+            if reporter is not None:
+                reporter.require_launch(workspace_id, who.id, body.provider, body.account_ref)
+            else:
+                require_shared_credential_owner(platform, who)
         experiment = rt.experiments.require(experiment_id)
         kaggle_policy=None;kaggle_username=None
         if body.provider=="local":
@@ -359,7 +452,6 @@ def create_app(*, platform=None, settings=None, github_identity=None):
         elif body.provider=="kaggle":
             if not body.account_ref or body.accelerator not in {None,"CPU"}:
                 raise HTTPException(status_code=422,detail="Kaggle launch requires one exact account_ref and supports CPU only in this gated checkpoint.")
-            platform=request.app.state.platform
             kaggle_policy=platform.kaggle_gate.status(body.account_ref)
             if (not kaggle_policy.get("ready") or kaggle_policy.get("account_ref")!=body.account_ref):
                 raise HTTPException(status_code=422,detail="Kaggle launch is unavailable: "+str(kaggle_policy.get("reason","local policy is not ready")))
@@ -475,8 +567,15 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     def resume_run(workspace_id: str, run_id: str, body: ResumeCreate, request: Request,
                    idempotency_key: str | None = Header(default=None, max_length=160), who: Actor = Depends(actor)):
         rt,_=scoped(request,workspace_id,who,write=True)
-        require_shared_credential_owner(request.app.state.platform, who)
         source=rt.runs.require(run_id)
+        platform=request.app.state.platform
+        reporter=getattr(platform,"launch_access",None)
+        if source.provider in {"local","kaggle"}:
+            # Authorize on the persisted source intent before any checkpoint or policy read.
+            if reporter is not None:
+                reporter.require_launch(workspace_id, who.id, source.provider, source.account_ref)
+            else:
+                require_shared_credential_owner(platform, who)
         if source.status not in {RunStatus.FAILED,RunStatus.CANCELLED}:
             raise ConflictError("Resume requires a stopped FAILED or CANCELLED source run")
         saved=rt.workbench.execution(run_id)
@@ -504,7 +603,7 @@ def create_app(*, platform=None, settings=None, github_identity=None):
         execution_spec.update(resume_state=state,parent_run_id=run_id,resume_bundle_ref=str(bundle),resume_manifest_sha256=saved.manifest_sha256,
             logical_run_id=original_manifest.get("logical_run_id") or original_manifest.get("parent_run_id") or run_id)
         return jsonable_encoder(rt.runs.launch(source.experiment_id,actor_id=who.id,provider=source.provider,
-            account_ref=None,accelerator=None,notes="Resumed from "+run_id,request_key=idempotency_key,
+            account_ref=source.account_ref if source.provider=="kaggle" else None,accelerator=None,notes="Resumed from "+run_id,request_key=idempotency_key,
             execution_spec=execution_spec))
 
     @app.get("/v1/workspaces/{workspace_id}/runs")

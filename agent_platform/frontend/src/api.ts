@@ -88,6 +88,48 @@ export class ApiError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
 }
 
+export type MeCapabilities = {can_admin_accounts:boolean; can_create_workspace:boolean};
+
+/** Server authorization for the selected workspace. Authorization only: never readiness. */
+export type WorkspaceCapabilities = {
+  can_admin_accounts:boolean; can_admin_integrations:boolean; can_run_local:boolean;
+  can_use_local_agent:boolean; can_create_workspace:boolean; can_launch_kaggle:boolean;
+  can_edit_workload:boolean; can_cancel_own_run:boolean;
+};
+
+/** Canonical cached hours, or an explicit "not hours" label. Never guessed or unit-converted. */
+export type SafeQuota =
+  | {used_h:number; remaining_h:number; total_h:number}
+  | {available:false; unit:"unknown"|"hours"; reason?:string};
+
+/** Allowlisted projection of one granted account. No credential path ever reaches this type. */
+export type WorkspaceAccountRow = {
+  account_ref:string; provider:string; state:"ready"|"stale"|"unavailable";
+  identity_verified:boolean; launch_ready:boolean; alias:string|null; username:string|null;
+  observed_at:string|null; stale:boolean; quota_stale:boolean; sessions_stale:boolean;
+  unavailable_reason:string|null; capabilities:string[]; quota?:Record<string,SafeQuota>;
+  active_sessions?:number;
+};
+
+export type WorkspaceAccountsPayload = {
+  workspace_id:string; role:"owner"|"member"|"viewer"; accounts:WorkspaceAccountRow[];
+  capabilities:WorkspaceCapabilities;
+};
+
+export type WorkspaceAccountGrant = {
+  workspace_id:string; account_ref:string; state:"granted"|"revoked";
+  granted_by:string|null; granted_at:string|null; revoked_by:string|null; revoked_at:string|null;
+  account:WorkspaceAccountRow;
+};
+
+export function workspaceAccounts(id:string) { return request<WorkspaceAccountsPayload>(`${workspacePath(id)}/accounts`); }
+export function grantWorkspaceAccount(id:string, accountRef:string) {
+  return request<WorkspaceAccountGrant>(`${workspacePath(id)}/accounts/${encodeURIComponent(accountRef)}/grant`, {method:"POST"});
+}
+export function revokeWorkspaceAccount(id:string, accountRef:string) {
+  return request<WorkspaceAccountGrant>(`${workspacePath(id)}/accounts/${encodeURIComponent(accountRef)}/revoke`, {method:"POST"});
+}
+
 export async function request<T>(path: string, init?: RequestInit, timeoutMs=30_000): Promise<T> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);

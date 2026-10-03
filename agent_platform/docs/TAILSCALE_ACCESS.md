@@ -131,7 +131,8 @@ to* any existing workspace-owner check:
 | Coordinator-owner-only in shared mode | Why |
 |---|---|
 | global Kaggle account inventory, discovery, refresh, refresh status | private account identities |
-| **every** provider run launch (`local` **and** `kaggle`) and run resume | spends the owner's accounts, budget and local machine |
+| **local** provider run launch and any run resume | spends the owner's local machine and re-reads managed inputs |
+| Kaggle run launch | coordinator owner, or a member the workspace has granted that **exact** account; the launch policy stays owner-configured |
 | proposal approval that launches a run | same, and reads pinned managed inputs |
 | requests/commands selecting the authorized local agent CLI | local code execution as the owner |
 | workspace config write, experiment creation / executable-code selection | selects the workload, recipe and pinned input the owner will later approve |
@@ -139,17 +140,20 @@ to* any existing workspace-owner check:
 
 These guards reject **before** any launch-policy lookup, upstream call, run row, job row or
 launch intent is created. A member who owns a pre-existing workspace is still not the coordinator
-owner, so that workspace's role never bypasses the restriction.
+owner, so that workspace's role never bypasses the restriction, and a workspace grant only ever
+authorizes the single account reference recorded for that workspace.
 
 Members keep the ordinary collaboration surface inside spaces granted to them: idea requests,
 comments, notes, viewing granted workspaces, and cancelling their **own** runs (launcher-or-owner,
 already enforced). Viewers stay read-only.
 
-> **Do not describe member remote-account grants as finished or enforced.** Grant *storage* exists
-> (catalog schema 4) but no authorization reads it: there is no grant API, no enforcement and no
-> GUI wiring. For now members simply cannot launch provider runs at all in shared mode. The CP2
-> slice wires that storage into authorization after review; this restriction is a temporary
-> fail-closed default, not a permanent missing feature.
+> **Grant storage is now enforced.** Catalog schema 4 grant rows are read by the CP2 access
+> checker: `GET /v1/workspaces/{id}/accounts` reports the granted accounts with server-derived
+> capabilities, the coordinator owner grants and revokes exact accounts per workspace, and the
+> launch route authorizes provider plus exact account through that checker before any provider
+> policy, catalog snapshot or source-input lookup. A member of a workspace that holds a ready
+> grant can therefore launch a reviewed Kaggle run on that account; local execution, workload
+> configuration and shared-integration credentials remain coordinator-owner-only.
 
 ## 6. Managed input paths (correcting an earlier claim)
 
