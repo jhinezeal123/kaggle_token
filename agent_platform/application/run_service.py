@@ -11,15 +11,17 @@ from agent_platform.domain.enums import RunStatus
 from agent_platform.domain.events import DomainEvent
 from agent_platform.ports.events import EventPublisher
 from agent_platform.ports.jobs import JobQueue
+from agent_platform.ports.launch_access import LaunchAccess
 from agent_platform.ports.repositories import RunRepository
 from agent_platform.ports.transactions import UnitOfWork
 
 
 class RunService:
     def __init__(self, runs: RunRepository, experiments, jobs: JobQueue, events: EventPublisher,
-                 uow: UnitOfWork | None = None):
+                 uow: UnitOfWork | None = None, launch_access: LaunchAccess | None = None):
         self._runs, self._experiments, self._jobs, self._events = runs, experiments, jobs, events
         self._transaction = uow.transaction if uow else nullcontext
+        self._launch_access = launch_access
 
     def launch(self, experiment_id, *, provider, actor_id, account_ref=None, accelerator=None,
                notes="", request_key=None, execution_spec=None):
@@ -41,6 +43,12 @@ class RunService:
                 if prior:
                     return prior
                 experiment = self._experiments.require(experiment_id)
+                if self._launch_access is not None:
+                    # Authorize before any new run, job, event or experiment
+                    # activation is persisted, using the persisted workspace and
+                    # the requested provider and account reference as given.
+                    self._launch_access.require_launch(
+                        experiment.workspace_id, actor_id, provider, account_ref)
                 if not experiment.code_ref and not experiment.notebook_path:
                     raise ConflictError("Prepare experiment code before launching")
                 snapshot = deepcopy({key: getattr(experiment, key) for key in (

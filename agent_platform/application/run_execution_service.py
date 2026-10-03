@@ -6,9 +6,10 @@ from datetime import datetime
 from typing import Callable
 from agent_platform.domain.enums import RunStatus
 from agent_platform.domain.events import DomainEvent
-from agent_platform.ports.errors import ConflictError
+from agent_platform.ports.errors import ConflictError, PermissionDeniedError
 from agent_platform.ports.events import EventPublisher
 from agent_platform.ports.jobs import Job, JobQueue
+from agent_platform.ports.launch_access import LaunchAccess
 from agent_platform.ports.notebook_env import MonitorPolicy, NotebookEnv
 from agent_platform.ports.repositories import RunRepository
 from agent_platform.ports.transactions import UnitOfWork
@@ -17,10 +18,55 @@ from agent_platform.ports.workbench import BundleStore, LogCursor, RunEvidenceSt
 class RunExecutionService:
     def __init__(self, runs: RunRepository, jobs: JobQueue, events: EventPublisher,
                  unit_of_work: UnitOfWork, evidence: RunEvidenceStore, bundles: BundleStore,
-                 notebook_env: NotebookEnv, proposal_validator=None) -> None:
+                 notebook_env: NotebookEnv, proposal_validator=None, launch_access: LaunchAccess | None = None) -> None:
         self.runs,self.jobs,self.events,self.uow=runs,jobs,events,unit_of_work
         self.evidence,self.bundles,self.notebook_env=evidence,bundles,notebook_env
         self.proposal_validator=proposal_validator
+        self.launch_access=launch_access
+
+    def _require_access(self,run):
+        """Authorize against the persisted run fields, never a fresh body claim."""
+        if self.launch_access is None:
+            return
+        self.launch_access.require_launch(run.workspace_id,run.requested_by,run.provider,run.account_ref)
+
+    def _finish_execution(self,run_id,state,prepared,handle):
+        """Keep the persisted execution row consistent with a terminal refusal."""
+        record=self.evidence.execution(run_id)
+        if prepared is not None:
+            self.evidence.save_execution(run_id,state,handle if handle is not None else "",manifest_sha256=prepared.manifest_sha256,bundle_ref=prepared.ref)
+        elif record is not None and record.state!=state:
+            self.evidence.save_execution(run_id,state,record.handle,manifest_sha256=record.manifest_sha256,bundle_ref=record.bundle_ref)
+
+    # Statuses this worker may still refuse as known-unsent: it holds the claim
+    # and has never crossed the provider submission boundary.
+    _UNSENT_STATUSES=frozenset({RunStatus.QUEUED,RunStatus.STARTING})
+
+    def _deny_access(self,run_id,job,prepared,handle,reason):
+        """Durable refusal under the claim fence; never overrides other outcomes."""
+        with self.uow.transaction():
+            self.jobs.renew(job)
+            current=self.runs.get(run_id)
+            if current is None:
+                raise ConflictError("Run disappeared while refusing an unauthorized launch")
+            if current.status==RunStatus.CANCEL_REQUESTED:
+                # Cancellation requested after this worker's earlier snapshot keeps
+                # precedence: record the exact proven-unsent cancellation instead
+                # of a permission failure.
+                current.transition(RunStatus.CANCELLED);self.runs.save(current)
+                self._finish_execution(run_id,"CANCELLED",prepared,handle)
+                self.jobs.ack(job);self._event(current,"run.cancelled",{"provider_launch":"not sent"})
+                return
+            if current.status not in self._UNSENT_STATUSES:
+                # Something durably advanced this run (accepted, running or
+                # ambiguous) after the snapshot: leave state and evidence intact
+                # and hand over to the existing conflict/recovery handling.
+                raise ConflictError("Run intent changed while refusing an unauthorized launch")
+            current.transition(RunStatus.FAILED,error=reason);self.runs.save(current)
+            self._finish_execution(run_id,"FAILED",prepared,handle)
+            self.evidence.append_log(run_id,reason,"ERROR")
+            self.jobs.fail(job,reason,retry=False)
+            self._event(current,"run.failed",{"provider_launch":"not sent"})
 
     def _monitor_policy(self,handle):
         policy=getattr(self.notebook_env,"monitor_policy",None)
@@ -103,6 +149,13 @@ class RunExecutionService:
                     spec, actor_id=run.requested_by, experiment_id=run.experiment_id,
                     workspace_id=run.workspace_id, experiment_snapshot=run.spec_snapshot,
                 )
+            # Authorization is checked before any bundle or environment work is
+            # started, using the durable run intent rather than this claim.
+            try:
+                self._require_access(run)
+            except PermissionDeniedError as exc:
+                self._deny_access(run_id,job,None,None,str(exc))
+                return
             bundle_spec={**spec,"provider":run.provider}
             prepared=self.bundles.create(run.id,bundle_spec)
             with self.uow.transaction():
@@ -145,21 +198,29 @@ class RunExecutionService:
             # a long time. Revalidate both the claim and durable run intent
             # after that work and immediately before crossing the process
             # boundary. A stale handler must never launch after cancellation.
-            with self.uow.transaction():
-                self.jobs.renew(job)
-                current=self.runs.get(run_id)
-                if current is None:
-                    raise ValueError("Queued run no longer exists")
-                if current.status==RunStatus.CANCEL_REQUESTED:
-                    current.transition(RunStatus.CANCELLED);self.runs.save(current)
-                    self.evidence.save_execution(run_id,"CANCELLED",handle,manifest_sha256=prepared.manifest_sha256,bundle_ref=prepared.ref)
-                    self.jobs.ack(job);self._event(current,"run.cancelled");return
-                if current.status!=RunStatus.STARTING:
-                    raise ConflictError("Run intent changed while preparing the local environment")
+            try:
+                with self.uow.transaction():
+                    self.jobs.renew(job)
+                    current=self.runs.get(run_id)
+                    if current is None:
+                        raise ValueError("Queued run no longer exists")
+                    if current.status==RunStatus.CANCEL_REQUESTED:
+                        current.transition(RunStatus.CANCELLED);self.runs.save(current)
+                        self.evidence.save_execution(run_id,"CANCELLED",handle,manifest_sha256=prepared.manifest_sha256,bundle_ref=prepared.ref)
+                        self.jobs.ack(job);self._event(current,"run.cancelled");return
+                    if current.status!=RunStatus.STARTING:
+                        raise ConflictError("Run intent changed while preparing the local environment")
+                    # The grant may have been revoked while this claim was
+                    # preparing; no submission has been attempted yet.
+                    self._require_access(current)
+            except PermissionDeniedError as exc:
+                self._deny_access(run_id,job,prepared,handle,str(exc))
+                return
             monitor_policy=self._monitor_policy(handle)
             def final_launch_guard():
                 nonlocal submission_started
                 cancelled_before_send=False
+                denied_before_send=False
                 with self.uow.transaction():
                     self.jobs.renew(job)
                     current=self.runs.get(run_id)
@@ -172,13 +233,31 @@ class RunExecutionService:
                     elif current.status!=RunStatus.STARTING:
                         raise ConflictError("Run intent changed before the provider launch boundary")
                     else:
-                        # Set before releasing the transaction lock so a
-                        # concurrent cancellation cannot race this boundary.
-                        submission_started=True
+                        try:
+                            self._require_access(current)
+                        except PermissionDeniedError as exc:
+                            # Revoked between preparation and the launch boundary:
+                            # nothing was sent, so this is a known-unsent refusal
+                            # and never an ambiguous submission.
+                            reason=str(exc)
+                            current.transition(RunStatus.FAILED,error=reason);self.runs.save(current)
+                            self._finish_execution(run_id,"FAILED",prepared,handle)
+                            self.evidence.append_log(run_id,reason,"ERROR")
+                            self.jobs.fail(job,reason,retry=False)
+                            self._event(current,"run.failed",{"provider_launch":"not sent"})
+                            denied_before_send=True
+                        else:
+                            # Set before releasing the transaction lock so a
+                            # concurrent cancellation cannot race this boundary.
+                            submission_started=True
                 if cancelled_before_send:
                     # Raise after commit: raising inside the transaction would
                     # roll back the durable cancellation and job acknowledgement.
                     raise ConflictError("Cancellation won before the provider launch boundary")
+                if denied_before_send:
+                    # Same reason: the durable refusal above is committed first,
+                    # and the provider submission below must not run.
+                    raise ConflictError("Account access was revoked before the provider launch boundary")
             receipt=self.notebook_env.submit(handle,before_submit=final_launch_guard);started=True;handle=receipt.handle
             with self.uow.transaction():
                 current=self.runs.get(run_id)
