@@ -1,0 +1,10 @@
+/* Log-mirror section nested in the Notion run mirror panel: collapsed by default. */
+.notion-logs{margin-top:9px;padding-top:8px;border-top:1px solid var(--line);min-width:0}
+.notion-logs summary{list-style:none;display:flex;gap:4px;align-items:baseline;flex-wrap:wrap;cursor:pointer}
+.notion-logs summary small{color:var(--soft)}
+.notion-logs summary::-webkit-details-marker{display:none}
+.notion-logs summary::before{content:"▸";color:var(--soft);margin-right:5px;font-size:9px}
+.notion-logs[open] summary::before{content:"▾"}
+.notion-logs-body{display:grid;gap:6px;margin-top:7px;min-width:0;overflow-wrap:anywhere}
+.notion-logs-body .notion-status-grid{grid-template-columns:repeat(auto-fit,minmax(160px,1fr))}
+.notion-logs-confirm{display:grid;gap:6px;min-width:0}

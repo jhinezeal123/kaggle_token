@@ -86,6 +86,13 @@ def parser():
     notion_configure=notion.add_parser("configure");notion_configure.add_argument("parent_page_id")
     notion_initialize=notion.add_parser("initialize");notion_initialize.add_argument("--confirm-absent",action="store_true")
     notion_sync=notion.add_parser("sync");notion_sync.add_argument("--confirm-absent-run")
+    notion_logs_status=notion.add_parser("logs-status", help="scoped: cached Notion log-mirror state for one run")
+    notion_logs_status.add_argument("run_id")
+    notion_logs_sync=notion.add_parser("logs-sync", help="scoped owner: queue this run's log delta for Notion")
+    notion_logs_sync.add_argument("run_id")
+    notion_logs_absent=notion.add_parser("logs-confirm-absent", help="scoped owner: confirm an ambiguous log batch is absent")
+    notion_logs_absent.add_argument("run_id")
+    notion_logs_absent.add_argument("--reason", required=True, help="bounded, single-line, non-sensitive recovery reason")
     serve=sub.add_parser("serve"); serve.add_argument("--host", default="127.0.0.1"); serve.add_argument("--port", type=int, default=8780)
     return p
 
@@ -209,10 +216,19 @@ def main(argv=None):
                 else: result=client.call("POST",path+"/"+quote(args.account_ref,safe="")+"/"+args.action)
         elif args.group == "notion":
             if not workspace: raise RuntimeError("Select a workspace with 'workspace use <id>' or --workspace")
+            from urllib.parse import quote
             path=client.scope(workspace)+"/notion"
             if args.action == "status": result=client.call("GET",path)
             elif args.action == "configure": result=client.call("PUT",path,{"parent_page_id":args.parent_page_id})
             elif args.action == "initialize": result=client.call("POST",path+"/initialize",{"confirm_absent":args.confirm_absent})
+            elif args.action.startswith("logs-"):
+                logs=client.scope(workspace)+"/runs/"+quote(args.run_id,safe="")+"/notion/logs"
+                if args.action == "logs-status": result=client.call("GET",logs)
+                elif args.action == "logs-sync": result=client.call("POST",logs+"/sync")
+                else:
+                    if not 1<=len(args.reason)<=200:
+                        raise RuntimeError("logs-confirm-absent requires a recovery reason of 1-200 characters")
+                    result=client.call("POST",logs+"/confirm-absent",{"reason":args.reason})
             else: result=client.call("POST",path+"/sync",{"confirm_absent_run_id":args.confirm_absent_run})
         elif args.group == "workspace":
             if args.action == "list": result=client.call("GET", "/v1/workspaces")

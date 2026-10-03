@@ -25,6 +25,7 @@ from agent_platform.application.research_service import ResearchService
 from agent_platform.application.markdown_report import MarkdownReportExporter
 from agent_platform.application.tracking_service import TrackingService
 from agent_platform.application.notion_mirror import NotionMirrorService
+from agent_platform.application.notion_logs import NotionLogService
 from agent_platform.infrastructure.agent_runtime import CodexCliRuntime
 from agent_platform.domain.events import DomainEvent
 from agent_platform.domain.enums import RunStatus
@@ -50,6 +51,7 @@ from agent_platform.infrastructure.persistence.session import SQLiteSession
 from agent_platform.infrastructure.persistence.workbench import WorkbenchStore
 from agent_platform.infrastructure.persistence.tracking_cache import SQLiteTrackingCache
 from agent_platform.infrastructure.persistence.notion_mirror import SQLiteNotionMirrorStore
+from agent_platform.infrastructure.persistence.notion_logs import SQLiteNotionLogStore
 from agent_platform.infrastructure.notion_transport import NotionHttpTransport
 from agent_platform.infrastructure.wandb_reader import WandbSdkProcessReader
 from agent_platform.apps.settings import tailscale_actor_id
@@ -57,6 +59,14 @@ from agent_platform.apps.settings import tailscale_actor_id
 logger = logging.getLogger(__name__)
 _NOTION_JOB_MAX_SECONDS = 50.0
 _NOTION_JOB_FINALIZATION_MARGIN_SECONDS = 10.0
+# The one Notion lane serves exactly these durable kinds; anything else fails
+# closed without a service call. The order here is only the rotation's seed.
+_NOTION_JOB_KINDS = ("notion.collection.initialize", "notion.runs.sync", "notion.logs.sync")
+_NOTION_LOG_KIND = "notion.logs.sync"
+# One automatic log-delta pass per workspace at most this often; the pass itself
+# is a short local SQLite read/queue with no HTTP and no job scope.
+_NOTION_LOG_QUEUE_SECONDS = 10.0
+_NOTION_LOG_QUEUE_LIMIT = 10
 
 
 def coordinator_actor_id(settings) -> str:
@@ -214,6 +224,7 @@ class WorkspaceRuntime:
     research: ResearchService
     tracking: TrackingService
     notion: NotionMirrorService
+    notion_logs: NotionLogService
 
 
 class _WorkspaceEvents:
@@ -287,8 +298,18 @@ class Platform:
         # The adapter holds only the process-memory token. It creates no HTTP
         # client until a durable Notion job enters its isolated worker lane.
         self.notion_transport = NotionHttpTransport(settings.notion_api_token)
+        # The automatic log-delta producer stays off until a token is configured:
+        # without one no integration job can succeed, so none is created.
+        self._notion_configured = bool(settings.notion_api_token)
         self._notion_worker: Thread | None = None
         self._notion_worker_lock = Lock()
+        # Rotation cursors and the per-workspace rate gate for the bounded
+        # producer and the single lane. Small in-process ints/ids only: no durable
+        # cursor, no new table and no new framework.
+        self._notion_lane_rotation = 0
+        self._notion_kind_cursor: dict[str, int] = {}
+        self._notion_queue_rotation = 0
+        self._notion_log_queue_at: dict[str, float] = {}
         self._tracking_worker: Thread | None = None
         self._tracking_worker_lock = Lock()
         self._account_workers: dict[str, Thread] = {}
@@ -352,7 +373,10 @@ class Platform:
                                         proposal_validator=research, launch_access=self.launch_access)
         tracking = TrackingService(SQLiteTrackingCache(session), self.tracking_reader, self.tracking_readiness)
         notion = NotionMirrorService(workspace_id, SQLiteNotionMirrorStore(session, jobs), self.notion_transport, run_repo)
-        return WorkspaceRuntime(session, experiments, runs, collaboration, events, jobs, run_repo, workbench, execution, research, tracking, notion)
+        # Same lane, same token, same workspace file: the log mirror is composed
+        # from the workspace's own session, job queue and local log reader.
+        notion_logs = NotionLogService(workspace_id, SQLiteNotionLogStore(session, jobs), self.notion_transport, workbench)
+        return WorkspaceRuntime(session, experiments, runs, collaboration, events, jobs, run_repo, workbench, execution, research, tracking, notion, notion_logs)
 
     def close(self):
         self._stopping = True
@@ -494,6 +518,10 @@ class Platform:
     def _dispatch_jobs(self):
         if self._stopping:return
         with self._remote_monitor_lock:self._fill_remote_monitor_slots_locked()
+        # The bounded log-delta producer is local and non-blocking: it queues a
+        # durable intent at most once per workspace per interval, never waits on
+        # the lane or on HTTP, and cannot stop submit/cancel from being dispatched.
+        self._queue_notion_log_deltas()
         # Tracking reads have one isolated lane so a slow optional SDK child
         # cannot consume submit/cancel worker capacity.
         with self._tracking_worker_lock:
@@ -524,21 +552,38 @@ class Platform:
                             pass
                     break
         # Notion calls use a separate single-worker lane so API status reads,
-        # local notebook submissions and cancellation never wait on HTTP.
+        # local notebook submissions and cancellation never wait on HTTP. The lane
+        # serves exactly the three known Notion kinds. The workspace it starts
+        # scanning from advances past the workspace that actually claimed a job,
+        # and each workspace keeps its own kind cursor that advances only when that
+        # workspace really claimed a kind. A single global kind cursor would alias:
+        # with three workspaces and three kinds every workspace would pin one fixed
+        # kind forever, so a workspace with continuous metadata would never serve
+        # its own log jobs. Both cursors are small ints under the existing lock.
         with self._notion_worker_lock:
             if self._notion_worker is not None and not self._notion_worker.is_alive():
                 self._notion_worker = None
             if self._notion_worker is None:
-                for workspace_id in self.catalog.ready_workspace_ids():
+                notion_workspaces = self.catalog.ready_workspace_ids()
+                lane_start = self._notion_lane_rotation % len(notion_workspaces) if notion_workspaces else 0
+                for offset in range(len(notion_workspaces)):
+                    served = (lane_start + offset) % len(notion_workspaces)
+                    workspace_id = notion_workspaces[served]
                     try:
                         notion_runtime = self.workspace(workspace_id)
-                        notion_job = notion_runtime.jobs.dequeue(kind="notion.collection.initialize")
-                        if notion_job is None:
-                            notion_job = notion_runtime.jobs.dequeue(kind="notion.runs.sync")
+                        notion_job = None
+                        for kind in self._notion_kind_order(workspace_id):
+                            notion_job = notion_runtime.jobs.dequeue(kind=kind)
+                            if notion_job is not None:
+                                break
                     except Exception:
                         continue
                     if notion_job is None:
                         continue
+                    # Only a claimed kind moves either cursor.
+                    self._notion_kind_cursor[workspace_id] = (
+                        _NOTION_JOB_KINDS.index(notion_job.kind) + 1) % len(_NOTION_JOB_KINDS)
+                    self._notion_lane_rotation = (served + 1) % len(notion_workspaces)
                     worker = Thread(
                         target=self._process_notion_job, args=(notion_runtime, notion_job),
                         name=f"ailab-notion-{notion_job.kind.rsplit('.', 1)[-1]}", daemon=False,
@@ -585,6 +630,55 @@ class Platform:
                 with self._workers_lock:self._workers[job.id]=thread
                 thread.start();available-=1
 
+    def _notion_kind_order(self, workspace_id):
+        """The kind preference order for one workspace, from that workspace's cursor.
+
+        A per-workspace cursor is what stops the three-workspace/three-kind alias:
+        with one shared cursor the workspace index and the kind index advance in
+        lockstep, so each workspace would pin the same single kind forever and its
+        log jobs would never win against a continuous metadata stream. Callers hold
+        `_notion_worker_lock`; the cursor dict is guarded by that same lock.
+        """
+        start = self._notion_kind_cursor.get(workspace_id, 0) % len(_NOTION_JOB_KINDS)
+        return _NOTION_JOB_KINDS[start:] + _NOTION_JOB_KINDS[:start]
+
+    def _queue_notion_log_deltas(self):
+        """Queue at most one workspace's changed log deltas per dispatch tick.
+
+        Bounded three ways: one workspace per tick, one pass per workspace per
+        `_NOTION_LOG_QUEUE_SECONDS`, and the producer's own ten-candidate limit.
+        The pass is a short local read/queue in the workspace's own SQLite file: it
+        opens no job scope, makes no provider call and creates no duplicate intent
+        (an unsettled row is coalesced by the store). The starting workspace
+        rotates every tick so one busy workspace cannot starve the others.
+        """
+        if self._stopping or not self._notion_configured:
+            return
+        try:
+            notion_workspaces = self.catalog.ready_workspace_ids()
+            if not notion_workspaces:
+                return
+            now = time.monotonic()
+            with self._notion_worker_lock:
+                start = self._notion_queue_rotation % len(notion_workspaces)
+                self._notion_queue_rotation = (start + 1) % len(notion_workspaces)
+            for offset in range(len(notion_workspaces)):
+                workspace_id = notion_workspaces[(start + offset) % len(notion_workspaces)]
+                with self._notion_worker_lock:
+                    if now - self._notion_log_queue_at.get(workspace_id, float("-inf")) < _NOTION_LOG_QUEUE_SECONDS:
+                        continue
+                    # Claim the interval before the pass: a failing pass is still
+                    # rate-gated, and the next tick tries the next workspace.
+                    self._notion_log_queue_at[workspace_id] = now
+                try:
+                    self.workspace(workspace_id).notion_logs.queue_changed_logs(limit=_NOTION_LOG_QUEUE_LIMIT)
+                except Exception:
+                    logger.warning("Notion log delta queue pass failed for workspace %s; the coordinator tick continues",
+                                   workspace_id)
+                return
+        except Exception:
+            logger.warning("Notion log delta queue tick failed; other lanes continue")
+
     @staticmethod
     def _process_tracking_refresh(runtime, job):
         succeeded = runtime.tracking.process_job(job)
@@ -597,16 +691,36 @@ class Platform:
             logger.warning("Tracking refresh settlement failed; restart recovery will quarantine its cache state")
 
     @staticmethod
-    def _process_notion_job(runtime, job):
+    def _notion_service(runtime, kind):
+        """The one service that owns this exact durable job kind, or nothing.
+
+        An unknown kind is never guessed onto a service: the lane fails it closed
+        without opening a job scope or reaching any transport.
+        """
+        if kind == _NOTION_LOG_KIND:
+            return runtime.notion_logs
+        if kind in _NOTION_JOB_KINDS:
+            return runtime.notion
+        return None
+
+    @classmethod
+    def _process_notion_job(cls, runtime, job):
+        service = cls._notion_service(runtime, job.kind)
+        if service is None:
+            try:
+                runtime.jobs.fail(job, "NOTION_UNKNOWN_JOB", retry=False)
+            except Exception:
+                logger.warning("Unknown Notion job kind could not be settled")
+            return
         remaining_lease = 0.0
         if job.leased_until is not None:
             remaining_lease = (job.leased_until - datetime.now(timezone.utc)).total_seconds()
         budget = min(_NOTION_JOB_MAX_SECONDS,
                      max(0.0, remaining_lease - _NOTION_JOB_FINALIZATION_MARGIN_SECONDS))
-        scope_factory = getattr(runtime.notion.transport, "job_scope", None)
+        scope_factory = getattr(service.transport, "job_scope", None)
         scope = scope_factory(budget) if scope_factory else nullcontext()
         with scope:
-            outcome = runtime.notion.process_job(job)
+            outcome = service.process_job(job)
         try:
             if outcome.retry:
                 runtime.jobs.fail(

@@ -24,6 +24,80 @@ from agent_platform.domain.enums import RunStatus
 from agent_platform.ports.errors import ApplicationError, ConflictError, NotFoundError, PermissionDeniedError
 
 
+# The only log-mirror fields any response may carry. The durable row also holds the
+# pinned batch, its digest and the owner's recovery reason: those are deliberately
+# absent here, so no projection can echo them by accident.
+_NOTION_LOG_STATUS_FIELDS = (
+    "run_id", "state", "enabled", "binding_version", "log_binding_version", "page_id",
+    "toggle_block_id", "toggle_phase", "acknowledged_through", "pending",
+    "pending_first_sequence", "pending_last_sequence", "pending_phase", "retained_from",
+    "retained_to", "local_newer", "error_category", "required_action", "updated_at",
+)
+
+
+def _notion_log_projection(status: dict) -> dict:
+    """Allowlisted view of one cached log-mirror status; never the pinned payload."""
+    return {field: status.get(field) for field in _NOTION_LOG_STATUS_FIELDS}
+
+
+# The log-mirror commands carry no fields: a sync is empty, a confirmation is one
+# bounded reason. Both are read here through one small bounded reader so no route
+# can be made to buffer an unbounded body, and so no validation error can echo a
+# submitted value back.
+_NOTION_LOG_BODY_LIMIT = 4096
+_NOTION_LOG_REASON_ERROR = "A single bounded recovery reason of 1-200 characters is required"
+_NOTION_LOG_EMPTY_ERROR = "This command accepts an absent or empty JSON object body only"
+
+
+async def _notion_log_body(request: Request) -> bytes | None:
+    """The raw command body, capped; None when there is none. Errors are static."""
+    length = request.headers.get("content-length", "")
+    if length.isdigit() and int(length) > _NOTION_LOG_BODY_LIMIT:
+        raise HTTPException(status_code=413, detail="Request body is too large")
+    chunks, total = [], 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > _NOTION_LOG_BODY_LIMIT:
+            raise HTTPException(status_code=413, detail="Request body is too large")
+        chunks.append(chunk)
+    raw = b"".join(chunks).strip()
+    return raw or None
+
+
+async def _notion_log_empty_command(request: Request) -> None:
+    """The sync command carries no fields: absent or `{}`, nothing else."""
+    raw = await _notion_log_body(request)
+    if raw is None:
+        return
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=_NOTION_LOG_EMPTY_ERROR)
+    if payload != {}:
+        raise HTTPException(status_code=400, detail=_NOTION_LOG_EMPTY_ERROR)
+
+
+async def _notion_log_reason(request: Request) -> str:
+    """Read the one bounded field this path accepts, with static errors only.
+
+    The body is not validated by a model, so a raw or credential-shaped reason can
+    never be echoed back by a validation error; the service re-checks the raw value
+    (bounds, control characters, credential shape) before recording it.
+    """
+    raw = await _notion_log_body(request)
+    if raw is not None:
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            payload = None
+    else:
+        payload = None
+    reason = payload.get("reason") if isinstance(payload, dict) and set(payload) == {"reason"} else None
+    if not isinstance(reason, str) or not 1 <= len(reason) <= 200:
+        raise HTTPException(status_code=400, detail=_NOTION_LOG_REASON_ERROR)
+    return reason
+
+
 def _same_launch_intent(prior, *, actor_id, experiment_id, body):
     """Validate a replayed request against the stored run and its immutable snapshot.
 
@@ -627,6 +701,42 @@ def create_app(*, platform=None, settings=None, github_identity=None):
         rt, _ = scoped(request, workspace_id, who)
         run = rt.runs.require(run_id)
         return jsonable_encoder(rt.notion.run_status(run_id, run.version))
+
+    @app.get("/v1/workspaces/{workspace_id}/runs/{run_id}/notion/logs")
+    def notion_log_status(workspace_id: str, run_id: str, request: Request, who: Actor = Depends(actor)):
+        """Cached log-mirror state for one run: membership and run first, then a local read.
+
+        No provider call, no job write and no state change: this is the same cached
+        projection a read-only member sees.
+        """
+        rt, _ = scoped(request, workspace_id, who)
+        rt.runs.require(run_id)
+        return jsonable_encoder(_notion_log_projection(rt.notion_logs.status(run_id)))
+
+    @app.post("/v1/workspaces/{workspace_id}/runs/{run_id}/notion/logs/sync", status_code=202)
+    async def sync_notion_logs(workspace_id: str, run_id: str, request: Request, who: Actor = Depends(actor)):
+        """Owner-queued log sync for exactly this run; a second click coalesces.
+
+        Authorisation and the exact run resolve before the body is read, so an
+        unauthorised or cross-workspace caller cannot reach the parser at all, and
+        the empty-command contract is enforced before anything is queued.
+        """
+        rt, _ = scoped(request, workspace_id, who, owner=True)
+        require_shared_credential_owner(request.app.state.platform, who)
+        rt.runs.require(run_id)
+        await _notion_log_empty_command(request)
+        result = rt.notion_logs.request_sync(run_id=run_id)
+        return jsonable_encoder({**_notion_log_projection(result), "job_id": result.get("job_id")})
+
+    @app.post("/v1/workspaces/{workspace_id}/runs/{run_id}/notion/logs/confirm-absent", status_code=202)
+    async def confirm_notion_log_absent(workspace_id: str, run_id: str, request: Request,
+                                        who: Actor = Depends(actor)):
+        """Explicit owner recovery for one ambiguous phase; never an inferred absence."""
+        rt, _ = scoped(request, workspace_id, who, owner=True)
+        require_shared_credential_owner(request.app.state.platform, who)
+        rt.runs.require(run_id)
+        result = rt.notion_logs.confirm_absent(run_id, reason=await _notion_log_reason(request))
+        return jsonable_encoder({**_notion_log_projection(result), "job_id": result.get("job_id")})
 
     @app.get("/v1/workspaces/{workspace_id}/runs/{run_id}/tracking/history")
     def tracking_history_page(workspace_id: str, run_id: str, request: Request,

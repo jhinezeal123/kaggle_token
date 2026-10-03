@@ -123,3 +123,166 @@ refusal — that remains a wiring-task item.
 - Not implemented here: the lane dequeue and dispatch, the API/CLI/GUI surface,
   the rate-gated tick and workspace rotation. Until those land, a run's delta is
   queued only by an explicit owner `request_sync`.
+
+---
+
+# N2 WIRING — the queue inside the app lane, the scoped surface and the desktop panel
+
+This section records what the wiring slice added on top of the core above. The
+core's guarantees (fail-closed redaction, the pinned batch as the only
+authority, `run_logs` never rewritten, the running-job refusal) are unchanged;
+this slice only gives them a lane, a tick and a scoped surface.
+
+## Composition lives in one place
+
+- `WorkspaceRuntime.notion_logs: NotionLogService`, composed in
+  `Platform.workspace()` from that workspace's own `SQLiteSession`, its own
+  `JobQueue`, the one shared `self.notion_transport` and the existing
+  `WorkbenchStore` log reader. No second session, token, HTTP client, scheduler,
+  daemon or queue was added, and no core module imports HTTP or SQL.
+- `Platform._notion_configured = bool(settings.notion_api_token)`: with no token
+  configured, no integration intent is ever created and no vendor call is
+  possible from the tick.
+
+## One lane, three kinds
+
+- `_NOTION_JOB_KINDS = ("notion.collection.initialize", "notion.runs.sync",
+  "notion.logs.sync")`. The existing single `_notion_worker_lock` and one
+  non-daemon worker per attempt are unchanged, including the existing
+  `ailab-notion-*` thread naming (`notion.logs.sync` → `ailab-notion-sync`).
+- `_notion_service(runtime, kind)` resolves exactly one service per kind
+  (logs → `notion_logs`, the two mirror kinds → `notion`, anything else →
+  `None`). An unknown kind is failed closed with `NOTION_UNKNOWN_JOB` without
+  opening a job scope, reading a credential or reaching a transport.
+- The attempt budget is unchanged: `min(50 s, remaining lease − 10 s
+  finalization margin)` taken from `service.transport.job_scope`.
+- Rotation: the workspace the lane starts scanning from advances past the
+  workspace that **actually claimed** a job, and each workspace keeps its **own**
+  kind cursor that advances only when that workspace really claimed a kind. This is
+  deliberately not one shared kind cursor: with three workspaces and three kinds a
+  single shared cursor advances in lockstep with the workspace index, so every
+  workspace would pin one fixed kind forever and a workspace with a continuous
+  metadata stream would never serve its own log jobs. These are small ints and one
+  small dict under the existing lock — no new queue and no new framework.
+
+## The automatic producer
+
+- `_queue_notion_log_deltas()` runs at the start of the existing
+  `_dispatch_jobs()` tick, before the lane.
+- Bounded three ways: at most one workspace per tick, at most one pass per
+  workspace per `_NOTION_LOG_QUEUE_SECONDS = 10.0` monotonic seconds, and the
+  core's `queue_changed_logs(limit=10)`. The interval is claimed *before* the
+  pass, so a failing pass is still rate-gated and the next tick moves to the
+  next workspace.
+- It is a short local read/queue in the workspace's own SQLite file: no job
+  scope, no provider call, no credential read, and no lock held across I/O — the
+  lock covers only the rotation and timestamp ints.
+- A workspace whose pass raises is logged with a static message and skipped; the
+  tick continues and other lanes (`run.submit`, `run.cancel`, account refresh,
+  tracking) are dispatched afterwards as before, so the producer can never block
+  them.
+- It never calls `request_sync`: an uncertain, error, waiting, pinned or
+  disabled shape is left for an explicit owner action, and an unsettled intent
+  is coalesced by the store instead of being duplicated.
+
+## Shared API surface
+
+- `GET /v1/workspaces/{ws}/runs/{run}/notion/logs` — scoped membership and
+  `rt.runs.require(run_id)` run first, then a cached projection through the
+  explicit allowlist `_NOTION_LOG_STATUS_FIELDS`. It deliberately omits
+  `recovery_reason`, `toggle_marker` and the pinned batch (`pending_payload`,
+  `pending_sha256`, `pending_marker`, `job_id`), so no projection can echo them.
+  Zero vendor calls, zero writes, zero state changes.
+- `POST .../notion/logs/sync` → 202 and carries **no fields**: an absent body or
+  `{}` is the whole command, and anything else (an extra field, an actor, a
+  credential) is refused with a static 400 before anything is queued. Workspace
+  owner (`scoped(..., owner=True)`) **and** `require_shared_credential_owner` (the
+  configured coordinator in shared mode), then `rt.runs.require(run_id)`, then the
+  body contract, and only then the durable write. A refusal therefore happens
+  before any workspace-file write and before any vendor call, and a second request
+  coalesces onto the same intent.
+- `POST .../notion/logs/confirm-absent` → 202 with a strict bounded reason. Both
+  log commands are read through one small private bounded body reader (a 4096-byte
+  stream cap, static 400/413 errors, no echo of any submitted value); the body is
+  parsed **after** the actor, the scoped owner, the shared credential owner and the
+  exact run have all resolved, so an unauthorised, missing or cross-workspace caller
+  cannot reach the parser or change a single row. The confirmation itself must
+  carry exactly one `reason` string of 1–200 characters, and the service re-checks
+  the raw value (blank, control characters, credential shape) before recording it.
+- Confirmation is an explicit owner action for one exact parked phase, and it is
+  **not** a no-op: the core resets that settled ambiguous phase and queues one new
+  durable attempt that reuses the same pinned batch. It is never derived from a
+  read-back, there is no default-true path, and a dispatched write (`SEND_INTENT`)
+  is always refused until that attempt settles. The panel therefore asks an owner
+  to inspect the run **page** when `toggle_phase` is `UNCERTAIN` (no logs section
+  may exist at all) and the existing logs **section** when `pending_phase` is
+  `UNCERTAIN` (the section exists, the batch may not).
+- Error mapping is the app's existing one: 404 not-found, 403 permission, 409
+  conflict, 400 validation.
+
+## CLI
+
+- `notion logs-status RUN_ID`, `notion logs-sync RUN_ID`,
+  `notion logs-confirm-absent RUN_ID --reason REASON`, reusing the existing
+  `--workspace` scoping and the scoped `ApiClient`, with `--json` or text output
+  and non-zero exits (4 for a 4xx, 5 for a 5xx, 2 for local validation). No
+  global install, no shell profile, no daemon and no direct database access.
+- The CLI authenticates with `AGENT_PLATFORM_SESSION`/`AGENT_PLATFORM_CSRF` only
+  and cannot present the single `tailscale-user-login` header that shared mode
+  requires, so its owner paths are exercised against the local-mode coordinator.
+
+## Desktop GUI
+
+- A dedicated `NotionLogMirrorPanel` nested inside the existing
+  `NotionRunMirrorPanel`, using that panel's existing props
+  (`workspaceId`/`runId`/`workspaceRole`/`canAdminIntegrations`). `App.tsx` and
+  the shared stylesheet are untouched; the panel ships its own small CSS file.
+- Collapsed by default (`<details>`), reading cached state only over the scoped
+  GET: 3 s while active, 10 s while idle, paused while the tab is hidden, at most
+  one GET in flight per scope, and every response, notice and error fenced by a
+  WS+RUN scope **and** a growing generation taken before the await and re-checked
+  after it. A superseded poll never issues a request for a scope it no longer owns,
+  an owner write invalidates the pre-write generation before its POST, and the
+  post-write refresh waits for a read already issued for that scope instead of
+  stacking a second GET. A held request for one run can neither publish into, block
+  nor clean up another run's panel, and a 401/403 stops the loop for good — only the
+  explicit Retry control restarts it, with a fresh generation.
+- The controls render only for `workspaceRole === "owner" &&
+  canAdminIntegrations === true`; the ambiguous-recovery path requires an
+  explicitly checked box plus a 1–200 character reason, is withheld entirely while
+  a dispatched write could still be in flight, and says plainly that confirming
+  queues one new durable attempt on the same pinned batch. No sample data, no
+  mobile layout and no new dependency.
+
+## Still out of scope
+
+- No Notion inbound notes/comments, no health history, no Training proposal
+  execution, no migration to live Kaggle parity, no TS Serve two-device or OS
+  isolation.
+- No new table, column, index, migration, backup/export or catalog change:
+  workspace schema version 10 already carries `notion_log_syncs`.
+- The tick cadence is the existing 0.5 s coordinator loop and the producer's own
+  gate is 10 s per workspace; both are wall-clock monotonic inside one process.
+  No production load, latency or cross-process guarantee is claimed.
+- **GUI evidence: a headless desktop-layout browser run now passes.** The local review
+  receipt `_n2_receipts/desktop_qa_notion_logs.json` (outside the tree, alongside the
+  other review logs) records 32 checks, one own PID, exit 0,
+  the panel's sha256 and each bundle's sha256. It mounts the *built* panel component
+  from `frontend/src` (bundled by the pinned Vite, not a copy) against a loopback stub
+  API that holds requests on demand, and it measured: the toggle collapsed by default
+  with a real cached summary; one GET held open while an owner POST for the same run
+  still completed and while a second run kept reading; **max concurrent GET per scope
+  = 1** for all three scopes, with the held GET's stale pre-write body never
+  overwriting the post-write state; polling stopping while hidden and resuming when
+  visible; a 401 stopping the loop with no silent restart on a visibility change and
+  an explicit Retry restarting it; a POST held across a run change being rejected; a
+  403 write surfacing its error and clearing busy; the confirm control offered with a
+  phase-specific inspection instruction and withheld while `SEND_INTENT` is in flight;
+  and a member seeing cached state with no owner control. The two deliberate 401/403
+  responses are separated from real console errors, and the run fails on any other
+  console or page error.
+- This is still a **headless desktop-layout check, not a manual visual review**: it
+  drives the component in isolation against a stub, not the whole app through a real
+  workspace, and it supports **no narrow, mobile or touch claim** and no live Notion
+  traffic. The screenshots in the same directory are that layout at 1280×900 only.
+

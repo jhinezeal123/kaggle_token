@@ -1,5 +1,6 @@
 import {useEffect, useRef, useState} from "react";
 import {ApiError, NotionRunStatus, NotionWorkspaceStatus, request, Workspace, workspacePath} from "./api";
+import {NotionLogMirrorPanel} from "./NotionLogMirrorPanel";
 
 const when = (value?:string|null) => value ? new Date(value).toLocaleString([], {dateStyle:"medium",timeStyle:"short"}) : "Not recorded";
 const statusLabel:Record<NotionRunStatus["status"],string> = {
@@ -198,6 +199,8 @@ export function NotionRunMirrorPanel({workspaceId,runId,workspaceRole,canAdminIn
       </div>:<p className="notion-note">Only workspace owners can change the Notion binding or queue mirror jobs. This is the cached state visible to your membership.</p>}
       {actionError&&<div className="alert error" role="alert"><span>{actionError}</span></div>}
       {actionNotice&&<p className="notion-notice" role="status">{actionNotice}</p>}
+      <NotionLogMirrorPanel workspaceId={workspaceId} runId={runId} workspaceRole={workspaceRole}
+        canAdminIntegrations={canAdminIntegrations}/>
     </>}
   </section>;
 }
