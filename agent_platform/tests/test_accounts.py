@@ -1097,7 +1097,7 @@ def test_g1_gate_is_off_until_explicit_enable_and_reserves_one_synthetic_cpu_att
     run_id="run_"+"1"*32
     spec={"recipe":"training.linear_synthetic","provider":"kaggle","target_runtime":{"provider":"kaggle","python":"3.12"},"source_path":"agent_platform/workloads/training_linear.py",
           "source_sha256":hashlib.sha256(source_path.read_bytes()).hexdigest(),"workspace_id":"ws_test","experiment_id":"exp_test",
-          "notebook_type":"TRAINING","task_subtype":"Training","config":{"steps":20,"seed":17},
+          "notebook_type":"TRAINING","task_subtype":"Training","config":{"steps":100,"seed":17,"step_delay_seconds":0.5},
           "evaluation":{"schema":"synthetic_mse","version":"1","metric":"mse","direction":"minimize",
                          "dataset":"synthetic","split":"held-out","scope":"one point","seed":17,
           "synthetic_data_policy":"synthetic only"},"preflight":True,"timeout_seconds":600,"max_output_bytes":1_000_000}

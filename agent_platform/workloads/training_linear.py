@@ -65,7 +65,7 @@ def run(context):
         moment = 0.9*moment + 0.1*gradient
         weight -= rate*moment
         delay=float(config.get("step_delay_seconds",0))
-        if delay<0 or delay>0.1: raise ValueError("step_delay_seconds must be between 0 and 0.1")
+        if delay<0 or delay>0.5: raise ValueError("step_delay_seconds must be between 0 and 0.5")
         if delay: time.sleep(delay)
         if step % max(1, steps//10) == 0: outputs.append({"step":step+1,"loss":(prediction-target)**2})
         if (step+1)%max(1,steps//100)==0 or step+1==steps:

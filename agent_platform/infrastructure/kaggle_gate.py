@@ -186,7 +186,7 @@ class KaggleLaunchGate:
                 or ("learning_rate" in config and (type(config["learning_rate"]) not in {int,float}
                     or not 0 < config["learning_rate"] <= .1))
                 or ("step_delay_seconds" in config and (type(config["step_delay_seconds"]) not in {int,float}
-                    or not 0 <= config["step_delay_seconds"] <= .1))
+                    or not 0 <= config["step_delay_seconds"] <= .5))
                 or manifest.get("dependencies",{}).get("packages")!=[]
                 or manifest.get("source_files")!=[]
                 or manifest.get("parent_run_id") is not None

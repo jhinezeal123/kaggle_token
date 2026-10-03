@@ -449,6 +449,8 @@ class KaggleNotebookEnv:
             return RunObservation("SUCCEEDED",observed)
         if status in {"ERROR","FAILED"}:
             return RunObservation("FAILED",observed,detail=detail or "Kaggle reported a failed kernel version")
+        if status in {"CANCELLED","CANCELED"}:
+            return RunObservation("CANCELLED",observed,detail=detail)
         if status=="TIMED_OUT":
             return RunObservation("TIMED_OUT",observed,detail=detail or "Kaggle reported that the exact session timed out")
         return RunObservation("UNKNOWN",observed,detail="Kaggle returned an unrecognized status for the exact kernel version")
