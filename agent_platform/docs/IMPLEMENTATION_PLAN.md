@@ -1213,3 +1213,51 @@ N2 bounded Notion log-delta checkpoint, 2026-10-03 (temporary SQLite, real local
   no mathematical model correctness is claimed, macro milestones M3, M4 and M5 remain unchecked, the
   native run budget stays max_runs=1 / used=1 / remaining=0, no Kaggle traffic occurred, and the 8781
   preview and the frozen services were not touched.
+
+## N2 live Notion log-delta functional checkpoint, 2026-10-04 (frozen source `89d41ed1a2ab74b496cade461ceebb5de3b55ccd`, tree `b97b7e4641c673c5bfdd46cf5a9b37aa7becaea0`)
+
+- **Verdict: LIMITED functional acceptance — PARTIAL, not a full live-procedure PASS.** One bounded
+  live round trip through the real production services was performed; the detailed record is
+  `agent_platform/docs/NOTION_LOG_LIVE_EVIDENCE.md`. The procedural controls the diagnostic ran
+  under failed and are listed as unresolved below, so the overall live-procedure gate stays
+  **unchecked** and nothing here is promoted to a completed milestone.
+- **Checked functional proof.** Genuine local CPU run `run_fa8256cc5b66410eaac735f570293f81`
+  reached a terminal `SUCCEEDED` receipt (the root independently verified the eight artifact hashes
+  and the durable run row); five jobs settled `done` at `attempts = 1`; the owned collection
+  `699b3df0-2fc9-43f2-b665-a8d79f2950e3` with data source `2b3cff84-26a5-4ef4-9027-7ec7b49db472`
+  was created under a positively read parent page; run page `3ee281b5-5ea0-8116-8989-d59156c11cc7`
+  (positively not the prior page `3ee281b5-5ea0-81cd-9216-e80ae5601e5f`); one collapsed toggle
+  `3ee281b5-5ea0-81cb-9e0e-e0655724dd47`; batch 1 = the run's own logs 1–3 (SHA-256
+  `84ee64189a4fba2bf440889668fa46703b415493a7b011140e3d4b547cdb685c`) acknowledged through 3;
+  batch 2 = exactly one explicitly disclosed post-terminal diagnostic audit row 4 (SHA-256
+  `d99640f7abb1f358ebe8c5c3e988ebc2cac2404edfc90d1b03909d4f57df303d`, equal to the production
+  pin) acknowledged through 4; batch 1 blocks, texts and hash unchanged afterwards; and a producer
+  plus scheduler-tick no-new-data probe that issued 0 HTTP attempts and 0 appends.
+- **Unchecked procedural acceptance (the reason this is PARTIAL).** The vendor-attempt cap was not
+  cumulative: the continuation helper hard-coded prior spend, so each new process recomputed a
+  fresh per-process budget instead of a running total. Earlier attempt ledgers are not durable
+  because every invocation reused the same receipt filenames and two left no artefact at all. The
+  in-transport ownership guard was post hoc — it allowed a method and path shape and compared a
+  small denylist, never the owned set, before dispatch — so confinement was asserted afterwards
+  from recorded targets rather than refused. The helper source hash for the live run is unknown
+  because none was captured while it was running. And three successive helper-side defects were
+  each fixed and retried instead of stopping for review after the second unsuccessful fix.
+- **Withdrawn.** The earlier `27/30` vendor-attempt figure, and every assertion that all attempts
+  shared one status class or that the per-category counts were exact, are **withdrawn** as not
+  durably supported. This diagnostic's allowance is reported **closed, conservatively with 0
+  available** — a conservative closure, not an observation of 30 dispatches having occurred; the
+  true count is unknown and any alleged remainder must not be spent. No further vendor or token
+  activity is permitted for this diagnostic.
+- **Unchanged by this checkpoint.** The N2 source blobs `96dce51`, `f06db08`, `ff3dd78`,
+  `fa805c1`, `a41e54c` and `50d9f36` on base `0bca07156edee64f06ad3d8946f83773b65b1c94`, the 15/15
+  byte-identical blob check, the panel blob `1cf2524c2c92e386ca605480eb9888798903b0e9` and the N2
+  dist hashes all stand exactly as recorded above; the frozen source worktree was not modified
+  (empty tracked diff, no commit, no push, no pull or rebase). Checkbox states are untouched: macro
+  milestones M3, M4 and M5 stay unchecked, the M5 Notion delta-log item stays unchecked, and every
+  N1 CORE checkbox keeps its recorded value. The frozen live-Kaggle cancellation and checkpoint
+  statements stand unchanged; the native run budget remains max_runs=1, used=1, remaining=0; and
+  the product's native cumulative count remains 11 launches with 0 remaining allowance.
+- **Not claimed.** No runtime performance, latency or ETA figure; no continuing training stdout;
+  no GUI, Tailscale, CLI, export or inbound-comment behaviour; no Kaggle traffic; and no model
+  score or mathematical correctness. The local preview at 8781 and the frozen services were not
+  touched, and no credential was read or printed by this documentation change.
