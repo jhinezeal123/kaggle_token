@@ -162,6 +162,42 @@ def test_export_reads_active_coordinator_and_projects_only_selected_workspace(tm
         lock.release()
 
 
+def test_export_reads_a_released_v3_catalog_without_migrating_it(tmp_path):
+    platform, data_dir, workspace = _source(tmp_path)
+    _add_run(platform, workspace, name="Released schema", subtype="Training",
+             notebook_type="TRAINING", metrics={"mse": 0.5})
+    catalog_path = data_dir / "catalog.sqlite3"
+    with closing(sqlite3.connect(catalog_path)) as catalog:
+        tables = {row[0] for row in catalog.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "workspace_account_grants" in tables
+        # Reproduce the released catalog shape: the v4 step is purely additive.
+        catalog.execute("DROP TABLE workspace_account_grants")
+        catalog.execute("PRAGMA user_version=3")
+        catalog.commit()
+    before = catalog_path.read_bytes()
+
+    destination = tmp_path / "exported-released-schema"
+    result = build_report_exporter().export(data_dir, workspace.id, destination)
+    text = (destination / "report.md").read_text(encoding="utf-8")
+    assert result["run_count"] == 1
+    assert "Released schema" in text
+    # The export reports and never migrates its read-only source.
+    assert catalog_path.read_bytes() == before
+    with closing(sqlite3.connect(catalog_path)) as catalog:
+        assert catalog.execute("PRAGMA user_version").fetchone()[0] == 3
+    with pytest.raises(ValueError, match="unsupported"):
+        with closing(sqlite3.connect(catalog_path)) as catalog:
+            catalog.execute("PRAGMA user_version=5")
+            catalog.commit()
+        try:
+            build_report_exporter().export(data_dir, workspace.id, tmp_path / "exported-future-schema")
+        finally:
+            with closing(sqlite3.connect(catalog_path)) as catalog:
+                catalog.execute("PRAGMA user_version=3")
+                catalog.commit()
+    assert (tmp_path / "exported-future-schema").exists() is False
+
+
 def test_export_redacts_auth_data_and_marks_unsafe_or_mismatched_evidence(tmp_path):
     platform, data_dir, workspace = _source(tmp_path)
     runtime, _, run = _add_run(

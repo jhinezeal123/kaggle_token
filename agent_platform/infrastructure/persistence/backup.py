@@ -13,7 +13,8 @@ import stat
 import uuid
 
 from .coordinator_lock import CoordinatorLock
-from .schema import CATALOG_VERSION, WORKSPACE_VERSION
+from .schema import CATALOG_VERSION, SUPPORTED_CATALOG_VERSIONS, WORKSPACE_VERSION, migrate_catalog
+from .session import connect
 
 
 _FORMAT = "agent-platform-local-backup"
@@ -49,12 +50,13 @@ class LocalBackup:
             if reasons:
                 detail = "\n".join(f"- {item}" for item in reasons)
                 raise RuntimeError("Backup refused because local work is not quiescent:\n" + detail)
+            catalog_version = inventory["catalog_version"]
 
             stage = self._stage_directory(target, "backup")
             file_records = []
             catalog_copy = stage / "catalog.sqlite3"
             self._sqlite_backup(catalog_path, catalog_copy, scrub_auth=True)
-            self._verify_database(catalog_copy, CATALOG_VERSION, "catalog snapshot")
+            self._verify_database(catalog_copy, catalog_version, "catalog snapshot")
             self._verify_catalog_auth_empty(catalog_copy)
             file_records.append(self._file_record(catalog_copy, "catalog.sqlite3", "catalog"))
 
@@ -92,7 +94,7 @@ class LocalBackup:
                 "format": _FORMAT,
                 "format_version": _FORMAT_VERSION,
                 "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                "catalog_schema_version": CATALOG_VERSION,
+                "catalog_schema_version": catalog_version,
                 "workspace_schema_version": WORKSPACE_VERSION,
                 "workspaces": inventory["workspaces"],
                 "requests": inventory["requests"],
@@ -121,6 +123,8 @@ class LocalBackup:
         target = self._new_destination(destination, "restore destination")
         self._disjoint(backup, target, "Restore destination must be separate from the backup")
         inventory = self._verify_bundle(backup)
+        archived_catalog_version = self._known_catalog_version(
+            inventory.get("catalog_schema_version"), "Backup catalog")
         stage = self._stage_directory(target, "restore")
         try:
             for record in inventory["files"]:
@@ -130,7 +134,13 @@ class LocalBackup:
                 if copied.stat().st_size != record["size_bytes"] or self._sha256(copied) != record["sha256"]:
                     raise ValueError(f"Backup file changed while restoring: {relative}")
 
-            self._verify_database(stage / "catalog.sqlite3", CATALOG_VERSION, "restored catalog")
+            self._verify_database(stage / "catalog.sqlite3", archived_catalog_version, "restored catalog")
+            if archived_catalog_version != CATALOG_VERSION:
+                # Only the staged restored copy advances, and only through the
+                # application's own migrations; the archive and the source data
+                # directory stay untouched.
+                self._migrate_staged_catalog(stage / "catalog.sqlite3")
+                self._verify_database(stage / "catalog.sqlite3", CATALOG_VERSION, "restored catalog")
             self._verify_catalog_auth_empty(stage / "catalog.sqlite3")
             catalog_inventory = self._inspect_restored_catalog(stage)
             if catalog_inventory["workspaces"] != inventory["workspaces"]:
@@ -169,7 +179,11 @@ class LocalBackup:
 
     def _inspect_source(self, data_dir: Path) -> tuple[dict, list[str]]:
         catalog_path = data_dir / "catalog.sqlite3"
-        self._verify_database(catalog_path, CATALOG_VERSION, "source catalog")
+        # A known catalog version is read first and then verified strictly, so a
+        # readable v3 data directory is archived at its real version instead of
+        # being migrated or rewritten here.
+        catalog_version = self._known_catalog_version(self._database_version(catalog_path), "Source catalog")
+        self._verify_database(catalog_path, catalog_version, "source catalog")
         workspaces = []
         requests = []
         reasons = []
@@ -235,7 +249,7 @@ class LocalBackup:
             raise ValueError("Research request IDs must be unique across workspaces for path-safe backup")
         requests.sort(key=lambda item: (item["workspace_id"], item["id"]))
         workspaces.sort(key=lambda item: item["id"])
-        return {"workspaces": workspaces, "requests": requests}, sorted(reasons)
+        return {"workspaces": workspaces, "requests": requests, "catalog_version": catalog_version}, sorted(reasons)
 
     def _inspect_restored_catalog(self, data_dir: Path) -> dict:
         catalog_path = data_dir / "catalog.sqlite3"
@@ -367,8 +381,8 @@ class LocalBackup:
         manifest = self._json_object(manifest_path.read_text(encoding="utf-8"), "backup manifest")
         if manifest.get("format") != _FORMAT or manifest.get("format_version") != _FORMAT_VERSION:
             raise ValueError("Unsupported backup format or version")
-        if (manifest.get("catalog_schema_version") != CATALOG_VERSION
-                or manifest.get("workspace_schema_version") != WORKSPACE_VERSION):
+        catalog_version = self._known_catalog_version(manifest.get("catalog_schema_version"), "Backup catalog")
+        if manifest.get("workspace_schema_version") != WORKSPACE_VERSION:
             raise ValueError("Backup database schema versions are incompatible with this application")
         if not isinstance(manifest.get("created_at"), str):
             raise ValueError("Backup creation timestamp is malformed")
@@ -442,7 +456,9 @@ class LocalBackup:
         actual_files = {rel for _, rel in self._tree_files(backup, "") if rel != "manifest.json"}
         if actual_files != seen_paths:
             raise ValueError("Backup directory has missing or unmanifested files")
-        self._verify_database(backup / "catalog.sqlite3", CATALOG_VERSION, "backup catalog")
+        # The archived database must match its manifest exactly, at whichever
+        # known version the manifest declares.
+        self._verify_database(backup / "catalog.sqlite3", catalog_version, "backup catalog")
         self._verify_catalog_auth_empty(backup / "catalog.sqlite3")
         catalog_inventory = self._inspect_restored_catalog(backup)
         if catalog_inventory["workspaces"] != workspaces or catalog_inventory["requests"] != requests:
@@ -484,6 +500,31 @@ class LocalBackup:
                 snapshot.execute("UPDATE account_refresh_jobs SET lease_token=NULL")
                 snapshot.commit()
                 snapshot.execute("VACUUM")
+
+    @staticmethod
+    def _known_catalog_version(value: object, label: str) -> int:
+        """Strict acceptance of a known catalog version; booleans and unknown values are refused."""
+        if type(value) is not int or value not in SUPPORTED_CATALOG_VERSIONS:
+            raise ValueError(f"{label} schema version is incompatible with this application")
+        return value
+
+    @staticmethod
+    def _database_version(path: Path) -> int:
+        """Read the declared schema version without writing, migrating or creating the file."""
+        with LocalBackup._readonly(path) as connection:
+            return int(connection.execute("PRAGMA user_version").fetchone()[0])
+
+    @staticmethod
+    def _migrate_staged_catalog(path: Path) -> None:
+        """Advance only the staged restored copy with the application's own migration."""
+        connection = connect(path)
+        try:
+            migrate_catalog(connection)
+            granted = connection.execute("SELECT COUNT(*) FROM workspace_account_grants").fetchone()[0]
+            if granted:
+                raise ValueError("Migrated restore introduced workspace account grants")
+        finally:
+            connection.close()
 
     @staticmethod
     def _verify_database(path: Path, expected_version: int, label: str) -> None:

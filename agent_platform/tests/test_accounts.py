@@ -11,6 +11,7 @@ from agent_platform.apps.api.main import create_app
 from agent_platform.infrastructure.kaggle_account_inventory import LocalKaggleAccountInventory
 from agent_platform.infrastructure.persistence.catalog import Catalog
 from agent_platform.infrastructure.persistence.session import connect
+from agent_platform.infrastructure.persistence import schema
 from agent_platform.infrastructure.persistence.schema import migrate_catalog
 
 
@@ -22,7 +23,7 @@ def test_catalog_v2_upgrade_creates_durable_account_tables_and_preserves_rows(tm
     catalog = Catalog(path)
     catalog.initialize()
     with closing(catalog._connect()) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.execute("PRAGMA user_version").fetchone()[0] == schema.CATALOG_VERSION
         assert db.execute("SELECT display_name FROM users WHERE id='u'").fetchone()[0] == "U"
         assert db.execute("SELECT count(*) FROM account_snapshots").fetchone()[0] == 0
 

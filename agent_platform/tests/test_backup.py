@@ -13,8 +13,10 @@ import pytest
 from agent_platform.apps.bootstrap import Platform
 from agent_platform.apps.settings import Settings
 from agent_platform.domain.enums import RunStatus
+from agent_platform.infrastructure.persistence import backup as backup_module
 from agent_platform.infrastructure.persistence.backup import LocalBackup
 from agent_platform.infrastructure.persistence.coordinator_lock import CoordinatorLock
+from agent_platform.infrastructure.persistence.grants import WorkspaceAccountGrantStore
 
 
 def _sha(data: bytes) -> str:
@@ -391,3 +393,200 @@ def test_backup_and_restore_reject_symlinked_managed_artifact_paths(tmp_path):
         pytest.skip(f"Symlink creation is unavailable on this Windows host: {exc}")
     with pytest.raises(ValueError, match="symbolic link or reparse point"):
         LocalBackup().backup(source["data_dir"], tmp_path / "symlink-backup")
+
+
+def _make_v3_source(tmp_path: Path):
+    """A real pre-grant data directory: catalog v3 (no grant table), workspaces unchanged."""
+    source = _make_source(tmp_path)
+    catalog_path = source["data_dir"] / "catalog.sqlite3"
+    with closing(sqlite3.connect(catalog_path)) as catalog:
+        tables = {row[0] for row in catalog.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "workspace_account_grants" in tables
+        # The released catalog had no grant table; the v4 step is purely additive,
+        # so removing it reproduces the archived-version shape faithfully.
+        catalog.execute("DROP TABLE workspace_account_grants")
+        catalog.execute("PRAGMA user_version=3")
+        catalog.commit()
+        assert catalog.execute("PRAGMA user_version").fetchone()[0] == 3
+    source["catalog_path"] = catalog_path
+    return source
+
+
+def _archive_digest(directory: Path) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(item for item in directory.rglob("*") if item.is_file()):
+        digest.update(path.relative_to(directory).as_posix().encode("utf-8"))
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def test_backup_and_verify_accept_a_real_v3_catalog_without_rewriting_it(tmp_path):
+    source = _make_v3_source(tmp_path)
+    adapter = LocalBackup()
+    backup_dir = tmp_path / "snapshots" / "v3-backup"
+    backup_dir.parent.mkdir()
+    catalog_path = source["catalog_path"]
+    source_bytes = catalog_path.read_bytes()
+
+    created = adapter.backup(source["data_dir"], backup_dir)
+    assert created["workspace_count"] == 2
+
+    # The manifest records the version that was actually archived.
+    manifest = json.loads((backup_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["catalog_schema_version"] == 3
+    assert manifest["workspace_schema_version"] == 9
+    with closing(sqlite3.connect(backup_dir / "catalog.sqlite3")) as archived:
+        assert archived.execute("PRAGMA user_version").fetchone()[0] == 3
+        tables = {row[0] for row in archived.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "workspace_account_grants" not in tables
+
+    # Archiving and re-verifying never rewrite the source or the archive.
+    assert catalog_path.read_bytes() == source_bytes
+    before = _archive_digest(backup_dir)
+    verified = adapter._verify_bundle(backup_dir)
+    assert verified["catalog_schema_version"] == 3
+    assert _archive_digest(backup_dir) == before
+
+
+def test_restoring_a_v3_archive_migrates_only_the_staged_copy(tmp_path):
+    source = _make_v3_source(tmp_path)
+    adapter = LocalBackup()
+    backup_dir = tmp_path / "snapshots" / "v3-backup"
+    backup_dir.parent.mkdir()
+    adapter.backup(source["data_dir"], backup_dir)
+    archive_before = _archive_digest(backup_dir)
+    source_bytes = source["catalog_path"].read_bytes()
+    destination = tmp_path / "restored"
+
+    restored = adapter.restore(backup_dir, destination)
+    assert restored["scheduler_started"] is False
+    assert restored["workspace_count"] == 2 and restored["request_count"] == 1
+
+    with closing(sqlite3.connect(destination / "catalog.sqlite3")) as catalog:
+        assert catalog.execute("PRAGMA user_version").fetchone()[0] == 4
+        # The migrated restore carries the released history and no new permissions.
+        assert catalog.execute("SELECT COUNT(*) FROM workspace_account_grants").fetchone()[0] == 0
+        assert catalog.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
+        assert catalog.execute("SELECT COUNT(*) FROM oauth_flows").fetchone()[0] == 0
+        assert catalog.execute("SELECT display_name FROM users WHERE id='backup-owner'").fetchone()[0]
+        workspace_rows = catalog.execute("SELECT id,database_name FROM workspaces ORDER BY id").fetchall()
+        assert len(workspace_rows) == 2
+        assert [row[0] for row in workspace_rows] == sorted(item["id"] for item in json.loads(
+            (backup_dir / "manifest.json").read_text(encoding="utf-8"))["workspaces"])
+        for workspace_id, database_name in workspace_rows:
+            assert database_name == f"workspaces/{workspace_id}.sqlite3"
+
+    restored_db = destination / "workspaces" / f"{source['workspace'].id}.sqlite3"
+    with closing(sqlite3.connect(restored_db)) as workspace_db:
+        assert workspace_db.execute(
+            "SELECT status FROM runs WHERE id=?", (source["run"].id,)).fetchone()[0] == "SUBMISSION_UNCERTAIN"
+        assert workspace_db.execute(
+            "SELECT COUNT(*) FROM experiments WHERE id IS NOT NULL").fetchone()[0] >= 1
+
+    # Neither the archive nor the source data directory was touched by the restore.
+    assert _archive_digest(backup_dir) == archive_before
+    assert source["catalog_path"].read_bytes() == source_bytes
+
+
+def test_unknown_mismatched_or_boolean_catalog_versions_are_refused(tmp_path):
+    source = _make_v3_source(tmp_path)
+    adapter = LocalBackup()
+    backup_dir = tmp_path / "snapshots" / "v3-backup"
+    backup_dir.parent.mkdir()
+    adapter.backup(source["data_dir"], backup_dir)
+    manifest_path = backup_dir / "manifest.json"
+    original_manifest = manifest_path.read_text(encoding="utf-8")
+
+    def restore_with(catalog_version):
+        manifest = json.loads(original_manifest)
+        manifest["catalog_schema_version"] = catalog_version
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        destination = tmp_path / f"restore-{catalog_version}"
+        with pytest.raises(ValueError, match="incompatible with this application"):
+            adapter.restore(backup_dir, destination)
+        assert destination.exists() is False
+        assert [item for item in tmp_path.iterdir() if item.name.startswith(f".restore-{catalog_version}")] == []
+
+    for unknown in (2, 5, 0, -1, "3", 3.0, True, False, None):
+        restore_with(unknown)
+    manifest_path.write_text(original_manifest, encoding="utf-8")
+
+    def republish_catalog_hash():
+        """Keep file integrity honest so the version contract is what gets tested."""
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for item in manifest["files"]:
+            if item["path"] == "catalog.sqlite3":
+                item["sha256"] = hashlib.sha256((backup_dir / "catalog.sqlite3").read_bytes()).hexdigest()
+                item["size_bytes"] = (backup_dir / "catalog.sqlite3").stat().st_size
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    # A manifest that disagrees with the archived database is refused, in both directions.
+    with closing(sqlite3.connect(backup_dir / "catalog.sqlite3")) as archived:
+        archived.execute("PRAGMA user_version=4")
+        archived.commit()
+    republish_catalog_hash()
+    with pytest.raises(ValueError, match="incompatible"):
+        adapter.restore(backup_dir, tmp_path / "restore-mismatch")
+    assert (tmp_path / "restore-mismatch").exists() is False
+
+    with closing(sqlite3.connect(backup_dir / "catalog.sqlite3")) as archived:
+        archived.execute("PRAGMA user_version=5")
+        archived.commit()
+    republish_catalog_hash()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["catalog_schema_version"] = 5
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="incompatible"):
+        adapter.restore(backup_dir, tmp_path / "restore-newer")
+    assert (tmp_path / "restore-newer").exists() is False
+
+
+def test_tampered_v3_archive_and_failed_staged_migration_leave_no_destination(tmp_path, monkeypatch):
+    source = _make_v3_source(tmp_path)
+    adapter = LocalBackup()
+    backup_dir = tmp_path / "snapshots" / "v3-backup"
+    backup_dir.parent.mkdir()
+    adapter.backup(source["data_dir"], backup_dir)
+    archive_before = _archive_digest(backup_dir)
+
+    tampered_dir = tmp_path / "tampered"
+    shutil.copytree(backup_dir, tampered_dir)
+    archived_workspace = tampered_dir / "workspaces" / f"{source['workspace'].id}.sqlite3"
+    archived_workspace.write_bytes(archived_workspace.read_bytes() + b"tampered")
+    with pytest.raises(ValueError, match="hash or size check failed"):
+        adapter.restore(tampered_dir, tmp_path / "tampered-restore")
+    assert (tmp_path / "tampered-restore").exists() is False
+    assert _archive_digest(backup_dir) == archive_before
+
+    def refuse_migration(connection, *args, **kwargs):
+        raise RuntimeError("staged migration refused for this test")
+
+    monkeypatch.setattr(backup_module, "migrate_catalog", refuse_migration)
+    destination = tmp_path / "migration-failed"
+    with pytest.raises(RuntimeError, match="staged migration refused"):
+        adapter.restore(backup_dir, destination)
+    assert destination.exists() is False
+    assert [item for item in tmp_path.iterdir() if item.name.startswith(f".{destination.name}.restore-")] == []
+    # A failed restore leaves the source archive byte-identical and still restorable.
+    assert _archive_digest(backup_dir) == archive_before
+    monkeypatch.undo()
+    assert adapter.restore(backup_dir, destination)["scheduler_started"] is False
+    with closing(sqlite3.connect(destination / "catalog.sqlite3")) as catalog:
+        assert catalog.execute("PRAGMA user_version").fetchone()[0] == 4
+
+
+def test_restoring_a_v4_archive_preserves_recorded_grants(tmp_path):
+    source = _make_source(tmp_path)
+    adapter = LocalBackup()
+    backup_dir = tmp_path / "snapshots" / "v4-backup"
+    backup_dir.parent.mkdir()
+    grants = WorkspaceAccountGrantStore(source["data_dir"] / "catalog.sqlite3")
+    granted = grants.grant(source["workspace"].id, "fixture-account", "backup-owner")
+    adapter.backup(source["data_dir"], backup_dir)
+    manifest = json.loads((backup_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["catalog_schema_version"] == 4
+
+    destination = tmp_path / "restored-v4"
+    adapter.restore(backup_dir, destination)
+    restored = WorkspaceAccountGrantStore(destination / "catalog.sqlite3")
+    assert restored.list_grants(source["workspace"].id) == [granted]

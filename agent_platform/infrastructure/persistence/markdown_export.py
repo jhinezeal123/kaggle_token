@@ -14,7 +14,7 @@ import stat
 import uuid
 from urllib.parse import urlsplit
 
-from .schema import CATALOG_VERSION, WORKSPACE_VERSION
+from .schema import SUPPORTED_CATALOG_VERSIONS, WORKSPACE_VERSION
 
 
 _WORKSPACE_ID = re.compile(r"ws_[0-9a-f]{32}\Z")
@@ -70,7 +70,7 @@ class LocalMarkdownExporter:
     def _read_workspace(self, data_dir: Path, workspace_id: str, *, include_logs: bool) -> dict:
         catalog_path = data_dir / "catalog.sqlite3"
         with self._readonly(catalog_path, "catalog") as catalog:
-            if self._schema_version(catalog, "catalog") != CATALOG_VERSION:
+            if self._schema_version(catalog, "catalog") not in SUPPORTED_CATALOG_VERSIONS:
                 raise ValueError("Catalog schema version is unsupported; use a compatible application version")
             row = catalog.execute(
                 "SELECT id,slug,name,created_by,provisioning_state,schema_version,database_name "

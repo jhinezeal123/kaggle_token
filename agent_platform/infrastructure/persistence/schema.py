@@ -1,7 +1,15 @@
 """Small, app-managed SQLite migrations using only Python's sqlite3 module."""
 
-CATALOG_VERSION = 3
+CATALOG_VERSION = 4
 WORKSPACE_VERSION = 9
+
+# Catalog schema versions this application can verify or restore: the current
+# version plus the immediately previous released one, whose archives stay
+# readable because every catalog step is additive. Widening this tuple is a
+# deliberate change; unknown, older or newer values remain refused.
+SUPPORTED_CATALOG_VERSIONS = (3, 4)
+if SUPPORTED_CATALOG_VERSIONS[-1] != CATALOG_VERSION:
+    raise RuntimeError("Supported catalog versions must end at the current catalog version")
 
 
 def _migrate(connection, steps, target_version: int) -> None:
@@ -81,6 +89,21 @@ CATALOG_MIGRATIONS = [
             error TEXT
         )""",
         "CREATE INDEX account_refresh_jobs_claim ON account_refresh_jobs(state,created_at)",
+    ],
+    [
+        # Additive only: creates an empty permission table. No grant is implied
+        # by migration, by workspace creation or by workspace membership, and no
+        # existing column or row is rewritten.
+        """CREATE TABLE workspace_account_grants (
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            account_ref TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('granted','revoked')),
+            granted_by TEXT NOT NULL,
+            granted_at TEXT NOT NULL,
+            revoked_by TEXT,
+            revoked_at TEXT,
+            PRIMARY KEY (workspace_id, account_ref)
+        )""",
     ],
 ]
 
