@@ -40,3 +40,7 @@
 .workspace-accounts .grant-form select{min-width:20rem}
 .workspace-accounts .account-card>.button{align-self:flex-start}
 .workspace-accounts .account-card .pill{margin:.25rem 0}
+.proposal-action{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:7px}
+.proposal-action .button{padding:5px 8px;font-size:10px}
+.proposal-action small{margin-top:0!important}
+.proposal-ok{color:var(--mint)!important}

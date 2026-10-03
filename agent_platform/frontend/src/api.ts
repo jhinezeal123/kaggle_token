@@ -21,6 +21,28 @@ export type Run = {
   metrics: Record<string, number>; notes: string; error_message?: string | null;
   created_at: string; started_at?: string | null; finished_at?: string | null;
   spec_snapshot?: Record<string, unknown>;
+  // Persisted launch intent key. Present on the run row and used to reconcile an accepted
+  // proposal approval after a reload instead of opening a second launch intent.
+  request_key?: string | null;
+};
+
+// Evidence block the server stores on a saved proposal report. These are the only proposal
+// facts the API exposes: the reviewed diff bytes are not addressable through any endpoint,
+// so the UI shows pins and hashes and never claims the user read the code.
+export type ProposalEvidence = {
+  code_check?: string; source_validation?: string; source_executed?: boolean;
+  runtime_verified?: boolean; measured_run_id?: string | null; metrics_available?: boolean;
+};
+
+export type ProposalReport = {
+  comparability?: string; diff_sha256?: string; official_score?: boolean | null;
+  evidence?: ProposalEvidence;
+};
+
+export type ProposalRequestDetail = {
+  created_by?: string; autonomy?: string; baseline_id?: string; metrics_allowed?: boolean;
+  evaluation?: Record<string, unknown> | null; data_spec?: Record<string, unknown>;
+  diff_sha256?: string; files?: string[]; report?: ProposalReport;
 };
 
 export type TrackingSnapshot = {
@@ -123,6 +145,17 @@ export type WorkspaceAccountGrant = {
 };
 
 export function workspaceAccounts(id:string) { return request<WorkspaceAccountsPayload>(`${workspacePath(id)}/accounts`); }
+
+// Owner approval of one saved proposal. The server requires an explicit idempotency key and a
+// confirmation body; a reused key with a different intent is refused, never silently replayed.
+export function approveProposalRun(workspaceId: string, requestId: string, idempotencyKey: string) {
+  return request<Run>(`${workspacePath(workspaceId)}/requests/${encodeURIComponent(requestId)}/run`, {
+    method: "POST",
+    headers: {"Idempotency-Key": idempotencyKey},
+    body: JSON.stringify({confirm: true}),
+  });
+}
+
 export function grantWorkspaceAccount(id:string, accountRef:string) {
   return request<WorkspaceAccountGrant>(`${workspacePath(id)}/accounts/${encodeURIComponent(accountRef)}/grant`, {method:"POST"});
 }
