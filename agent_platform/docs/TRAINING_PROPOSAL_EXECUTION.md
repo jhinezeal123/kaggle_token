@@ -240,3 +240,52 @@ the uninterrupted control reports ten from zero. That proves the harness handed 
 usable continuation and that the fixture consumed it, without any claim about arbitrary generated
 model correctness. Resume of a stopped attempt is also proven across a real platform restart, with the
 live proposal source and workspace contract mutated and then deleted before the restart.
+
+Honest limits of this checkpoint: the durable promoted history is read in bounded pages of 100 rows
+with a 500-row ceiling that **refuses** a longer history rather than scanning it, which is far beyond
+anything the shipped producer can create; the producer promotes only `output/checkpoint.json`, so
+exactly one promoted row is real and every additional history record in the tests is a labelled
+fixture row; and the whole slice is local synthetic CPU training only, with no remote, generated-on-
+provider, competition-data or arbitrary-model-correctness claim.
+
+### Receipts and commands (this checkpoint)
+
+Every command ran through the same guarded runner that records the exact child pid, its creation time,
+a wall-clock deadline, the real OS exit code and one explicit UTF-8 encoding per receipt, under
+`%TEMP%\proposal-checkpoint-resume\`. The interpreter is the existing repository-external virtualenv
+used by the earlier checkpoints (Python 3.12.3, pytest 8.4.2), invoked as
+`python -m pytest <targets> -q -rf`, with no dependency installation.
+
+- Baselines on the frozen pre-change source (exit 0): `baseline-1-proposal-training.txt` 39 passed;
+  `baseline-2-direct-resume.txt` 5 passed / 67 deselected; `baseline-3-proposal-research.txt`
+  31 passed; `baseline-4-accounts-checkpoint.txt` 1 passed / 56 deselected.
+- Focused runs on the final source (exit 0): `focused-6-resume-new.txt` 17 passed;
+  `focused-7-module-proposal-training.txt` 57 passed; `focused-8-direct-resume.txt` 5 passed;
+  `focused-9-proposal-research.txt` 31 passed; `focused-10-accounts.txt` 1 passed;
+  `focused-11-tailscale.txt` 1 passed; `focused-13-new-cases.txt` 2 passed;
+  `focused-14-module-proposal-training.txt` 59 passed; `focused-15-direct-resume.txt` 5 passed;
+  `focused-16-module-proposal-training.txt` 60 passed.
+- Full standard suite `python -m pytest agent_platform/tests`, run twice for two different frozen
+  sources: `full-platform-suite.txt` **573 passed, 4 skipped, 1 warning in 496.14 s** against the
+  pre-follow-up source, and `full-platform-suite-2.txt` **576 passed, 4 skipped, 1 warning in
+  502.40 s** against the final source, both `actual_os_exit_code=0`, `timed_out=False`, 900 s
+  deadline.
+- The four skipped tests are environment-gated and remain **unpassed**: POSIX attempt process-group
+  containment (this host uses the Windows Job Object path), the optional exact-pinned W&B SDK contract,
+  and two symlink-refusal tests that need a symlink privilege this Windows host does not hold. They
+  were identified once by the earlier published `skip-identification.txt` run, not by a new suite run,
+  and the platform-suite receipts themselves record only the count.
+- Intermediate failing receipts (`focused-1…5`, `focused-12`) are preserved unchanged as the honest
+  history of the fixes; they are not evidence of the final state.
+
+### Published slice identity
+
+This checkpoint changes exactly ten files: `application/run_execution_service.py`, `apps/api/main.py`,
+`apps/api/schemas.py`, `execution/bundle.py`, `execution/runner.py`,
+`infrastructure/persistence/bundle_store.py`, `ports/research_outputs.py`, `ports/workbench.py`,
+`tests/test_proposal_training_runs.py` and this document. The four blobs changed by the follow-up
+(`execution/runner.py`, `infrastructure/persistence/bundle_store.py`,
+`tests/test_proposal_training_runs.py`, this document) were verified byte-identical to their
+pre-suite sha256 pins before and after the commit, the ETC runner reference stayed
+`sha256 4F6EA8D387ABFEB9D5F1C7E2BFED72C25912D23A9220A962D7F5BB3964BADEDF` at 1864 bytes, and the
+replay onto the then-current `main` reproduced all ten reviewed Git blobs exactly.

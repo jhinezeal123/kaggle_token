@@ -1261,3 +1261,62 @@ N2 bounded Notion log-delta checkpoint, 2026-10-03 (temporary SQLite, real local
   no GUI, Tailscale, CLI, export or inbound-comment behaviour; no Kaggle traffic; and no model
   score or mathematical correctness. The local preview at 8781 and the frozen services were not
   touched, and no credential was read or printed by this documentation change.
+
+## Proposal-sourced Training resume - checkpoint continuation from a frozen parent (2026-10-04)
+
+- **Reviewed source.** This checkpoint publishes the locally reviewed slice whose final local commit was
+  `6c8defd436b22689c3f2465bcc1858d91f568bd3` (tree `82f9d1045bac6f14b05e157bd136a7c4143c30c2`) on top of
+  `fcabac476a255d7e09b1c68c2709caf2cb676ed1`. All ten reviewed Git blobs reproduced identically when
+  replayed onto this document's then-current `main` `3ee5d391b3ba72fe27baa6bedc265d73d3dd04a6` (tree
+  `1a36018ba4fa94226b158f2b5ed513ec6878db62`), and no production or test file changed beyond that
+  accepted slice.
+- **Delivered path.** `POST /v1/workspaces/{ws}/runs/{id}/resume` with `{"additional_steps": N}` and an
+  `Idempotency-Key` now continues a **proposal-sourced** TRAINING attempt that stopped `FAILED` or
+  `CANCELLED` on the local provider instead of refusing it. Admission requires the source owner, the
+  existing workspace write role and the existing launch authorization, a persisted terminal execution
+  receipt in the same state, and at least one durable promoted checkpoint row carrying the
+  `verified-after-process-tree-termination` promotion receipt. Only declared promoted rows are
+  candidates: a file that merely exists under `output/` is never a resume point.
+- **Continuation, budget and provenance.** The child spec is the persisted parent intent copied verbatim
+  plus exactly the resume envelope (`resume_state`, `parent_run_id`, `resume_bundle_ref`,
+  `resume_manifest_sha256`, the inherited `logical_run_id`, and `config.steps` = selected step plus
+  `additional_steps`); every other field and config key must be identical, and queue dispatch re-derives
+  the expected child from the durable parent and re-checks the requester before any bundle or
+  environment work. The total target step count must be an integer strictly greater than the selected
+  step and at most **200**, so a resumed attempt cannot extend the accepted bounded local CPU contract;
+  direct declared-workload resume keeps its own unchanged bounds. The child bundle is rebuilt from the
+  frozen parent manifest (source, helper modules, inputs, harness, wheels and proposal pins), so editing
+  or deleting the live proposal source, the saved diff or the workspace data/evaluation contract cannot
+  change the resumed experiment, and a changed current runner source cannot replace the parent's frozen
+  harness.
+- **Durable history and bounded reads.** Every declared promoted row is re-read from the immutable parent
+  bundle, checked against its stored size and hash, structurally validated (canonical state hash, pins,
+  runtime, bounded step) and then selected deterministically: the highest valid integer step wins, an
+  identical canonical state may win a tie, conflicting states at the highest step refuse, and an earlier
+  invalid record refuses the whole history. History is read in bounded pages of 100 rows with a 500-row
+  ceiling that refuses a longer history, and the declared size must be an integer inside the single
+  20 MB structured-record limit and must equal the real file size **before** any bytes are read, with
+  the read bytes re-checked against the stored size and hash afterwards.
+- **Idempotency.** The same key and body return the same child without a second launch, a changed body
+  under the same key is a `409` collision, and this holds across a real platform restart on the same
+  temporary SQLite catalog and artifact paths, with the child still completing from the frozen parent
+  on the new runtime.
+- **Honest scope of the evidence.** Validation is local and real: real temporary SQLite catalogs, the
+  real `LocalNotebookEnv`/supervisor CPU path, genuine stopped `FAILED` and `CANCELLED` parents with
+  verified promotion, and Python 3.12.3 / pytest 8.4.2 through the existing guarded runner. The standard
+  suite ran once on the final frozen source: **576 passed, 4 skipped, 1 warning in 502.40 s, actual OS
+  exit 0**, the four skips being environment-gated and still **unpassed** (POSIX attempt process-group
+  containment, the optional exact-pinned W&B SDK contract, and two Windows symlink-privilege tests). The
+  shipped producer promotes only `output/checkpoint.json`, so exactly one promoted row is real and every
+  extra history record in the tests is an explicitly labelled fixture row; the continuation controls
+  prove the harness handed the admitted fixture a usable continuation and that it executed only its
+  additional steps, with no claim about arbitrary generated model correctness. No remote,
+  Kaggle-generated-source, competition-data, dependency-download or real agent/CLI training is claimed
+  for this path.
+- **Still open (unchanged).** Real competition data and dependency/wheel installation for proposals;
+  Kaggle unknown-submission, cancellation and live-latency behaviour; cross-provider transport; an
+  actual second-device Tailscale session; the true automatic Analyst loop and the native BYO-agent path.
+  Macro milestones M3, M4 and M5 stay unchecked, the N1 and N2 Notion checkpoints stay exactly as
+  recorded (the N2 live log-delta diagnostic remains **PARTIAL**, with no retroactive full pass), the
+  native run budget stays max_runs=1 / used=1 / remaining=0, paid compute stays off, and the live
+  preview, its database and its ports were not touched by this checkpoint.
