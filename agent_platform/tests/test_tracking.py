@@ -193,23 +193,34 @@ def test_refresh_restart_quarantines_intent_without_clearing_cache(tmp_path, mon
     monkeypatch.setattr("agent_platform.apps.bootstrap.LocalKaggleAccountInventory", lambda *a, **k: EmptyInventory())
     settings = Settings(catalog_path=tmp_path / "catalog.sqlite3")
     first = Platform(settings)
-    first.initialize()
-    workspace, runtime, run = _workspace_run(first)
-    runtime.tracking.bind(run.id, "team", "project", "remote123", "local-user")
-    runtime.tracking.reader = _FakeReader(_batch(summary=(("score", 1.0),), history=(("score", 3, 1.0),), end=8))
-    job_id = runtime.tracking.request_refresh(run.id)["job_id"]
-    job = runtime.jobs.dequeue(kind="tracking.refresh")
-    assert job and job.id == job_id and runtime.tracking.process_job(job)
-    runtime.jobs.ack(job)
-    second_id = runtime.tracking.request_refresh(run.id)["job_id"]
-    orphan = runtime.jobs.dequeue(kind="tracking.refresh")
-    assert orphan and orphan.id == second_id
-    assert runtime.tracking.cache.begin_refresh(run.id, orphan.id, orphan.lease_token)
-    first.close()
+    try:
+        first.initialize()
+        # The coordinator ticks every 0.5s and dispatches tracking.refresh jobs itself, so this test
+        # must own the only consumer of that queue before it dequeues anything by hand. Stopping here
+        # also keeps the coordinator's non-daemon thread from outliving a failing assertion.
+        first.scheduler.stop()
+        assert not first.scheduler.running
+        workspace, runtime, run = _workspace_run(first)
+        runtime.tracking.bind(run.id, "team", "project", "remote123", "local-user")
+        runtime.tracking.reader = _FakeReader(_batch(summary=(("score", 1.0),), history=(("score", 3, 1.0),), end=8))
+        job_id = runtime.tracking.request_refresh(run.id)["job_id"]
+        job = runtime.jobs.dequeue(kind="tracking.refresh")
+        assert job and job.id == job_id and runtime.tracking.process_job(job)
+        runtime.jobs.ack(job)
+        second_id = runtime.tracking.request_refresh(run.id)["job_id"]
+        orphan = runtime.jobs.dequeue(kind="tracking.refresh")
+        assert orphan and orphan.id == second_id
+        assert runtime.tracking.cache.begin_refresh(run.id, orphan.id, orphan.lease_token)
+    finally:
+        # Close this exact app even when an assertion above raised; the still-pending refresh claim
+        # stays durable for the restart below.
+        first.close()
 
     restarted = Platform(settings)
-    restarted.initialize()
     try:
+        restarted.initialize()          # initialization recovery quarantines the interrupted claim
+        restarted.scheduler.stop()
+        assert not restarted.scheduler.running
         restored = restarted.workspace(workspace.id).tracking.snapshot(run.id)
         assert restored["status"] == "ERROR" and restored["error_category"] == "INTERRUPTED"
         assert restored["history"] == [{"key": "score", "step": 3, "value": 1.0}]
