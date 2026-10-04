@@ -1452,3 +1452,23 @@ is claimed, and the live preview, the user's database and its ports were not tou
 - **Still OPEN.** No live vendor CLI was executed, and no API/ACP composition, member-local connector
   or GUI profile selection exists (the GUI still hardcodes `codex-local`); M3/M4/M5 states and the
   four unpassed gates are unchanged.
+
+## Project workload local CPU slice (accepted evidence)
+
+- Accepted scoped checks: 42 passed (guard `project-workload-scope-v3`, PID 13772, OS exit
+  0, 69.50 s pytest / 72.53 s wall, six pinned paths unchanged). A direct local run is an
+  ETC/Processing task with empty measurements: no metric, no score, no research request.
+- Combined integration on this main: 33 passed, OS exit 0, 39.18 s pytest / 45.05 s wall
+  (guard `project-workload-integration`, PID 14440, 13 pinned A+B paths unchanged, running
+  `test_project_template_workload.py`, `test_cli_project_workloads.py`,
+  `test_agent_cli_profile.py`, `test_cli_request_executions.py`, `test_architecture.py`).
+- Owner-declared provenance: `run_config.synthetic_data` is a required boolean, e.g.
+  `{"column": "value", "transform": "normalize", "synthetic_data": true}` for the shipped
+  sample fixture; a pinned file never implies real-world origin.
+- Scope: CPU-only direct project workloads. `agent_platform/workloads/project_template.py`
+  is the editable example; the four notebook cells, `run_bundle.py`, the runner, the
+  supervisor and the manifest stay protected and hash-verified. Reading is bounded, and
+  every transform and aggregate is validated finite before any artifact is written.
+- Contract and CLI flow: `agent_platform/docs/WORKLOAD_CONTRACT.md`.
+- Still OPEN, unchanged here: Research custom-module proposals, Training metric runs, GPU
+  execution and live Kaggle dispatch. M3, M4 and M5 are not complete.
