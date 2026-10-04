@@ -321,6 +321,21 @@ def create_app(*, platform=None, settings=None, github_identity=None):
             "member_cli": current.member_status(workspace_id, who.id),
         })
 
+    @app.get("/v1/workspaces/{workspace_id}/member-status")
+    def member_status(workspace_id: str, request: Request, who: Actor = Depends(actor)):
+        """This caller's own member-connector state in this workspace, and nothing else.
+
+        Workspace health is owner-only, so a member who runs the connector cannot read their own
+        state there. This route answers exactly that question for the caller: their own (workspace,
+        actor) presence mark plus the local settings behind it. It is a pure read -- no runtime is
+        resolved, nothing is probed, started or written -- it exposes no other actor's state and no
+        coordinator diagnostics, and it grants nothing: claiming a stage and reporting a result keep
+        the existing member-job authorization unchanged.
+        """
+        current = request.app.state.platform
+        scoped(request, workspace_id, who)
+        return jsonable_encoder(current.member_status(workspace_id, who.id))
+
     def require_machine_owner(current, who):
         """Coordinator-scoped privileges never follow workspace membership.
 

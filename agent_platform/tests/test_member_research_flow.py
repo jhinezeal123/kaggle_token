@@ -402,6 +402,50 @@ def test_worker_that_never_claims_parks_the_request_and_quarantines_its_stage(tm
         platform.close()
 
 
+def test_a_member_reads_only_its_own_member_status_and_gains_nothing_else(tmp_path, monkeypatch):
+    """Workspace health is owner-only, so the caller's own connector state has its own pure read."""
+    settings = dict(member_cli_enabled=True, auth_mode="tailscale",
+                    tailscale_allowed_logins=(TS_OWNER, TS_MEMBER, TS_VIEWER, TS_MEMBER2),
+                    tailscale_owner_login=TS_OWNER, public_url=TAILNET)
+    platform = _platform(tmp_path, monkeypatch, **settings)
+    try:
+        workspace = platform.workspaces.create(name="Shared", slug="shared", actor_id=TS_OWNER_ID)
+        platform.catalog.grant(workspace.id, TS_OWNER_ID, TS_MEMBER_ID, "member")
+        platform.catalog.grant(workspace.id, TS_OWNER_ID, TS_VIEWER_ID, "viewer")
+        member = {"tailscale-user-login": TS_MEMBER}
+        status_url = f"/v1/workspaces/{workspace.id}/member-status"
+        with _client(platform, base_url=TAILNET) as client:
+            idle = client.get(status_url, headers=member)
+            assert idle.status_code == 200, idle.text
+            body = idle.json()
+            assert (body["enabled"], body["profile"], body["connected"]) == (True, MEMBER_LOCAL_PROFILE, False)
+            assert body["command"] == (
+                "python -m agent_platform.apps.cli --project <PROJECT_DIR> --api <API_URL> "
+                f"--workspace {workspace.id} member work --profile <LOCAL_PROFILE>")
+            assert "AGENT_PLATFORM_SESSION" not in body["command"] and "CSRF" not in body["command"]
+
+            # The member's own poll marks exactly its own pair; the owner and the viewer stay apart.
+            assert client.post(_claim(workspace.id), headers=member).json() == {"job": None}
+            assert client.get(status_url, headers=member).json()["connected"] is True
+            owner = client.get(status_url, headers={"tailscale-user-login": TS_OWNER})
+            assert owner.status_code == 200 and owner.json()["connected"] is False
+
+            # The owner-only health block keeps its diagnostics; a viewer reads only its own empty
+            # state (no cross-actor leak), and someone outside this workspace reads nothing at all.
+            assert client.get(f"/v1/workspaces/{workspace.id}/health", headers=member).status_code == 403
+            viewer = client.get(status_url, headers={"tailscale-user-login": TS_VIEWER})
+            assert viewer.status_code == 200
+            assert (viewer.json()["connected"], viewer.json()["last_seen"]) == (False, None)
+            outsider = client.get(status_url, headers={"tailscale-user-login": TS_MEMBER2})
+            assert outsider.status_code == 404
+            # Reading the status grants nothing: claiming still needs the existing member guard.
+            assert client.post(_claim(workspace.id), headers={"tailscale-user-login": TS_VIEWER}).status_code in (403, 404)
+            assert client.post(_claim(workspace.id),
+                               headers={"tailscale-user-login": TS_MEMBER2}).status_code in (403, 404)
+    finally:
+        platform.close()
+
+
 def test_real_restart_parks_the_request_and_quarantines_every_outstanding_job(tmp_path, monkeypatch):
     """Coordinator startup: the active member request is parked and no old stage stays claimable."""
     settings = dict(member_cli_enabled=True, auth_mode="tailscale",

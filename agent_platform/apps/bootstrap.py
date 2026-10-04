@@ -531,9 +531,14 @@ class Platform:
         minutes, repairs = ((decision.max_minutes, decision.max_repairs) if decision is not None
                             else (int(self.settings.codex_max_minutes), int(self.settings.codex_max_repairs)))
         enabled = bool(self.settings.member_cli_enabled)
+        # The shipped foreground command for this exact workspace. It carries no credential, no
+        # session cookie and no CSRF token: the two values only that machine knows stay placeholders,
+        # and the workspace id is the one this status was read for.
+        command = ("python -m agent_platform.apps.cli --project <PROJECT_DIR> --api <API_URL> "
+                   f"--workspace {workspace_id} member work --profile <LOCAL_PROFILE>")
         return {"enabled": enabled, "profile": MEMBER_LOCAL_PROFILE, "last_seen": stamp,
                 "connected": connected, "max_minutes": minutes, "max_repairs": repairs,
-                "hint": MEMBER_WORKER_HINT if enabled else ""}
+                "hint": MEMBER_WORKER_HINT if enabled else "", "command": command if enabled else ""}
 
     def workspace(self, workspace_id):
         path = self.catalog.workspace_path(workspace_id)
