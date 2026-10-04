@@ -215,13 +215,28 @@ Save/POST, no new launch, no cancellation, no manual SQL or receipt adoption.
   7 newly collected artifacts (checkpoint, report, result, preflight, completion, log,
   telemetry) whose hashes and sizes match the actual files.
 
-Bounded at 29.7 s of a 120 s ceiling and 2 of 32 reserved upstream operations. The exact
-underlying HTTP count was not observable with the instrumentation used and is not claimed.
+Local verification at this source: one run at `ac6c2e1` executed the six focused tests
+(including the architecture dependency-direction test) with exit 0 and empty stderr
+(actual Python PID 20008, Python 3.12.3, pytest 8.4.2), and both legacy suites were re-run in
+this same worktree with exit 0: `test_sessions.py` (30 assertions) and `test_proxy_pool.py`.
+Earlier runs from the `D:\Documents\kaggle_token` directory covered different file hashes (all
+five closure files differ) and are not claimed as coverage of this source.
 
-**Stays OPEN:** M3 overall; real native (no-internet) run; second-device verification;
-uncertain-submission cancellation reconciliation; `run.remote_ref`/`remote_run_id` remain
-null after recovery (follow-up). The earlier single-row Notion note proof and the historical
-W&B reader proof remain labelled separately and are not this run's W&B result.
+Bounded at 29.7 s of a 120 s ceiling. The ledger recorded 2 production service operations
+(monitor and repeat log ingest) under a 32-operation cap; that is a service-operation count and
+not upstream HTTP accounting, and it is not a full budget-procedure pass. Exact upstream
+accounting: 5 helper processes were invoked (exact count); the in-process HTTP request count was
+NOT MEASURED, because the adapter dispatches through a pre-bound raw send that bypasses the hook
+used. A figure of 27 is only a rough estimate of the upstream upper bound (5 x 3 helper HTTP plus
+about 12 adapter reads) and is not proof that the cap was respected.
+
+**Stays OPEN:** M3 overall. The Kaggle notebook itself did run with internet disabled, but a real
+native agent CLI / second real-vendor CLI proof remains unverified with native budget 0. Also
+open: second-device verification; uncertain-submission cancellation reconciliation
+(`run_bd6e36ba76824f46aefbfca9db7ba2a3`) remains OPEN; `run.remote_ref`/`run.remote_run_id`
+remain null after recovery (follow-up). The diagnostic Notion log proof and the empty-notes
+connectivity check (0 characters imported) remain labelled separately from the historical W&B
+reader proof, and none of them is this run's W&B result.
 
 **G1-A manual — completed 2026-10-01:** using the already registered account in the M3 worktree,
 `python -m agent_platform.apps.cli --project <M3-worktree> --json kaggle verify iyppxm.txt` returned
