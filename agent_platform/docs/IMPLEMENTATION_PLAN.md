@@ -1418,3 +1418,7 @@ is claimed, and the live preview, the user's database and its ports were not tou
   proposal harness plus one genuine local CPU run, matching CLI stdout to the route JSON with no row
   changed.
 - **Unchanged.** M3, M4, M5 and unpassed items keep their state; live gates open.
+- **Final test witness (`c7f580e`).** Focused CLI file: 6 passed, OS exit 0, 11.33 s pytest, 12.796 s of
+  a 600 s deadline. Full-row dumps of the actual owned-server SQLite files (request/stage, run, job, event
+  payloads) were byte-identical before and after four CLI child invocations. The earlier 22 CLI checks and
+  the architecture check stay accepted; four environment/live gates stay open.
