@@ -53,8 +53,12 @@ export function WorkspaceHealthPanel({workspaceId,onOpenConnections,onOpenRuns}:
   // The connector block reads the caller's OWN status endpoint. Fall back to the health snapshot
   // only when that endpoint is not served yet, so a writer is never dependent on owner-only
   // diagnostics to find out whether their own connector is visible.
-  const [ownConnector,setOwnConnector]=useState<MemberCliStatus|null>(null);
-  const [ownConnectorError,setOwnConnectorError]=useState("");
+  // Every stored snapshot carries the workspace it was read for. The block renders only when that
+  // key equals the workspace on screen right now, so switching workspaces can never show the
+  // previous workspace's connection or command while the new read is still in flight. The alive
+  // guard below fences a late response; this key fences already-stored state.
+  const [ownConnector,setOwnConnector]=useState<{workspaceId:string;status:MemberCliStatus}|null>(null);
+  const [ownConnectorError,setOwnConnectorError]=useState<{workspaceId:string;message:string}|null>(null);
   useEffect(()=>{
     if(!workspaceId)return;
     let alive=true;let polling=false;
@@ -63,9 +67,9 @@ export function WorkspaceHealthPanel({workspaceId,onOpenConnections,onOpenRuns}:
       polling=true;
       try{
         const result=await memberStatus(workspaceId);
-        if(alive){setOwnConnector(result);setOwnConnectorError("");}
+        if(alive){setOwnConnector({workspaceId,status:result});setOwnConnectorError(null);}
       }catch(reason){
-        if(alive){setOwnConnector(null);setOwnConnectorError((reason as Error).message);}
+        if(alive){setOwnConnector(null);setOwnConnectorError({workspaceId,message:(reason as Error).message});}
       }finally{polling=false;}
     };
     void poll();
@@ -76,8 +80,11 @@ export function WorkspaceHealthPanel({workspaceId,onOpenConnections,onOpenRuns}:
   const coordinator=visible?.coordinator;
   const jobs=visible?.jobs;
   const accounts=visible?.accounts;
-  const member=ownConnector||visible?.member_cli;
-  const memberSource=ownConnector?"own":visible?.member_cli?"health":"none";
+  // Only the exact current workspace's read is ever rendered.
+  const ownStatus=ownConnector?.workspaceId===workspaceId?ownConnector.status:null;
+  const ownError=ownConnectorError?.workspaceId===workspaceId?ownConnectorError.message:"";
+  const member=ownStatus||visible?.member_cli;
+  const memberSource=ownStatus?"own":visible?.member_cli?"health":"none";
   const memberState=!member?"unknown":!member.enabled?"disabled":member.connected?"connected":"waiting";
   const memberLabel={connected:"Connected",waiting:"Waiting for your connector",disabled:"Off on this coordinator",unknown:"Not reported"}[memberState];
   // The documented CLI template. Only two values are filled from context the page already knows
@@ -148,13 +155,17 @@ export function WorkspaceHealthPanel({workspaceId,onOpenConnections,onOpenRuns}:
             {accounts!.status==="unknown"&&<p className="health-note">Account cache freshness is unknown until an observation is saved.</p>}
           </>}
         </div>
+      </div>
+      <p className="health-updated">Snapshot checked {when(visible.checked_at)} ({age(visible.checked_at)}){loading?" · checking for updates":""}</p>
+    </>}
+      <div className="health-columns">
         <div className="health-block member-block">
           <div className="health-block-head">
             <h3>Your member connector</h3>
             <span className={`pill ${memberState==="connected"?"local":memberState==="waiting"?"waiting":"unavailable"}`} role="status">{memberLabel}</span>
           </div>
           <p className="health-note">Runs your own stage jobs on your own machine instead of the coordinator's.</p>
-          {!member&&<p className="health-note">{ownConnectorError
+          {!member&&<p className="health-note">{ownError
             ?"Your connector state could not be read from this coordinator."
             :"This coordinator does not report member connector state yet."}</p>}
           {member&&memberSource==="health"&&<p className="health-note">Read from the workspace health snapshot.</p>}
@@ -173,7 +184,5 @@ export function WorkspaceHealthPanel({workspaceId,onOpenConnections,onOpenRuns}:
           </>}
         </div>
       </div>
-      <p className="health-updated">Snapshot checked {when(visible.checked_at)} ({age(visible.checked_at)}){loading?" · checking for updates":""}</p>
-    </>}
   </section>;
 }
