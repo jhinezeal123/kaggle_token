@@ -1,5 +1,5 @@
 import {FormEvent, useCallback, useEffect, useMemo, useRef, useState} from "react";
-import {API, AccountRefreshJob, approveProposalRun, Experiment, grantWorkspaceAccount, KaggleAccount, MeCapabilities, ProposalReport, request, revokeWorkspaceAccount, Run, RuntimeDescriptor, setCSRF, Workspace, WorkspaceAccountsPayload, workspacePath} from "./api";
+import {API, AccountRefreshJob, ApprovalTarget, approveProposalRun, Experiment, grantWorkspaceAccount, KaggleAccount, MeCapabilities, ProposalReport, request, revokeWorkspaceAccount, Run, RuntimeDescriptor, setCSRF, Workspace, WorkspaceAccountsPayload, workspacePath} from "./api";
 import {WorkspaceHealthPanel} from "./WorkspaceHealthPanel";
 import {WandbTrackingPanel} from "./WandbTrackingPanel";
 import {NotionRunMirrorPanel} from "./NotionRunMirrorPanel";
@@ -33,7 +33,10 @@ const approvalId=(workspaceId:string,requestId:string,actorId:string)=>`${worksp
 // the approval body. The server's own intent hash remains the authority on key reuse.
 function stableDigest(value:string){let hash=0x811c9dc5;for(let i=0;i<value.length;i++){hash^=value.charCodeAt(i);hash=Math.imul(hash,0x01000193)>>>0;}return hash.toString(16).padStart(8,"0");}
 function proposalIdentityOf(req:RequestRecord){return `${req.task_kind}|${req.baseline_id||""}|${req.diff_sha256||req.report?.diff_sha256||""}|${String(req.metrics_allowed)}`;}
-const approvalBodyHash=()=>stableDigest(JSON.stringify(APPROVAL_BODY));
+// The digest covers the launch target as well as the fixed body, so an approval aimed at one
+// provider, account or accelerator can never be reused for a different one: changing a selector
+// makes the stored record's fingerprint differ, which is refused rather than replayed.
+const approvalBodyHash=(target:ApprovalTarget)=>stableDigest(JSON.stringify({...APPROVAL_BODY,provider:target.provider,account_ref:target.provider==="kaggle"?(target.account_ref||""):"",accelerator:target.accelerator||""}));
 // The server accepts an approval key matching [A-Za-z0-9._:-]{1,160} (main.py:478). A random UUID
 // needs no escaping inside that charset and carries 122 random bits, so two keys minted here are
 // not expected to collide in practice; that is a practical bound, not a promise about a store
@@ -88,10 +91,10 @@ function writeApprovalRecord(record:ApprovalRecord):boolean{
 // Reuse the persisted key only when it belongs to this exact proposal and approval body. Anything
 // else describes a different intent, so this fails closed and leaves the stored record untouched:
 // replacing it could launch the same proposal twice under two keys.
-function approvalIntentFor(workspaceId:string,requestId:string,actorId:string,proposalIdentity:string){
+function approvalIntentFor(workspaceId:string,requestId:string,actorId:string,proposalIdentity:string,bodyHash:string){
   const existing=readApprovalStore()?.records[approvalId(workspaceId,requestId,actorId)];
   if(existing){
-    if(existing.proposalIdentity===proposalIdentity&&existing.bodyHash===approvalBodyHash())
+    if(existing.proposalIdentity===proposalIdentity&&existing.bodyHash===bodyHash)
       return {key:existing.key,existing,conflict:false};
     return {key:"",existing:null,conflict:true};
   }
@@ -662,7 +665,12 @@ export default function App() {
     approvalIntentRef.current.add(id);
     setApproving(old=>({...old,[id]:true}));
     const proposalIdentity=proposalIdentityOf(req);
-    const {key,existing,conflict}=approvalIntentFor(workspace,req.id,actor,proposalIdentity);
+    // The approval spends one exact target, taken from the provider and account selectors on
+    // screen. It is part of the intent fingerprint below, so switching the target cannot reuse an
+    // approval that was stored for a different one.
+    const target:ApprovalTarget=launchProvider==="kaggle"?{provider:"kaggle",account_ref:launchAccountRef}:{provider:"local"};
+    const bodyHash=approvalBodyHash(target);
+    const {key,existing,conflict}=approvalIntentFor(workspace,req.id,actor,proposalIdentity,bodyHash);
     if(conflict){
       // A stored approval key for this scope describes a different proposal or body. Launching
       // would open a second intent under a second key, so this stops and asks for a resolution.
@@ -671,7 +679,7 @@ export default function App() {
       setError("This proposal does not match the approval already stored for it in this browser, so the launch was not sent and the stored key was kept. Inspect this workspace's run history and reload; do not clear site data, which would discard a key the server may already have accepted.");
       return;
     }
-    const draft:ApprovalRecord={workspaceId:workspace,requestId:req.id,actorId:actor,proposalIdentity,bodyHash:approvalBodyHash(),key,runId:existing?.runId};
+    const draft:ApprovalRecord={workspaceId:workspace,requestId:req.id,actorId:actor,proposalIdentity,bodyHash,key,runId:existing?.runId};
     if(!existing){
       const persisted=writeApprovalRecord(draft);
       setApprovalStoreWritable(persisted);
@@ -688,7 +696,7 @@ export default function App() {
     setSettlements(old=>{const next={...old};delete next[id];return next;});
     setError("");setNotice("");
     try{
-      const run=await approveProposalRun(workspace,req.id,key);
+      const run=await approveProposalRun(workspace,req.id,key,target);
       // The key and the accepted run id are kept after 202: this row now offers "View run"
       // instead of posting a second launch intent.
       const accepted:ApprovalRecord={...draft,runId:run.id,acceptedAt:new Date().toISOString()};

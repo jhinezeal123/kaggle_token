@@ -268,11 +268,18 @@ export function memberStatus(workspaceId:string) {
 
 // Owner approval of one saved proposal. The server requires an explicit idempotency key and a
 // confirmation body; a reused key with a different intent is refused, never silently replayed.
-export function approveProposalRun(workspaceId: string, requestId: string, idempotencyKey: string) {
+/** The exact launch target an approval spends. It is part of the approval intent, not a detail. */
+export type ApprovalTarget = {provider:"local"|"kaggle"; account_ref?:string; accelerator?:string};
+
+export function approveProposalRun(workspaceId: string, requestId: string, idempotencyKey: string, target:ApprovalTarget) {
   return request<Run>(`${workspacePath(workspaceId)}/requests/${encodeURIComponent(requestId)}/run`, {
     method: "POST",
     headers: {"Idempotency-Key": idempotencyKey},
-    body: JSON.stringify({confirm: true}),
+    body: JSON.stringify({
+      confirm: true, provider: target.provider,
+      ...(target.provider==="kaggle"&&target.account_ref?{account_ref:target.account_ref}:{}),
+      ...(target.accelerator?{accelerator:target.accelerator}:{}),
+    }),
   });
 }
 
