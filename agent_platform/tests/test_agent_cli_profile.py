@@ -136,10 +136,11 @@ def _running_platform(settings, monkeypatch, *, stop_scheduler=False):
             platform.scheduler.stop()
         yield platform
     finally:
+        pending = sys.exc_info()[0] is not None      # sampled before close(): close() raises into us
         try:
             platform.close()
         except Exception:
-            if sys.exc_info()[0] is None:
+            if not pending:
                 raise
 
 
