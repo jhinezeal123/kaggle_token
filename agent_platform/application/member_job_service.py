@@ -254,6 +254,8 @@ def _validated_result(payload: Any, job: MemberStageJob, result_max_bytes: int) 
 def canonical_deadline(value: object) -> str:
     """Normalize an absolute stage deadline to the canonical UTC ISO form the SQL compares."""
     if isinstance(value, datetime):
+        if value.tzinfo is None:
+            raise MemberJobConflict("stage deadline must carry a timezone")
         return iso(value)
     if not isinstance(value, str) or not value:
         raise MemberJobConflict("stage deadline is required")

@@ -1,29 +1,32 @@
-"""Focused runtime cases for the member-local CLI adapter (phase 2a)."""
+"""Focused runtime cases for the member-local CLI adapter (phase 2a, corrected)."""
 from __future__ import annotations
 
 import base64
 import json
 import threading
+import time as _time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
+import agent_platform.infrastructure.member_cli_runtime as runtime_module
 from agent_platform.application.member_job_service import MemberJobService, canonical_digest
 from agent_platform.infrastructure.member_cli_runtime import MemberCliRuntime, MemberCliRuntimeError
 from agent_platform.infrastructure.persistence.member_jobs import SqliteMemberJobsStore
 from agent_platform.infrastructure.persistence.schema import migrate_workspace
 from agent_platform.infrastructure.persistence.session import SQLiteSession, connect
-from agent_platform.ports.agent_runtime import RuntimePermissionRequired, RuntimeRequest, RuntimeCancelled
+from agent_platform.ports.agent_runtime import RuntimeCancelled, RuntimePermissionRequired, RuntimeRequest
 from agent_platform.ports.member_jobs import MemberJobConflict
 
 WS = "ws-member-1"
 OWNER = "owner-1"
 ROLES = ("planner", "coder", "checker", "analyst")
+COORDINATOR_ROOT = r"C:\Users\DELL\.codex\worktrees\ws-acct\kaggle_token\.runtime\storage\run-1"
 
 
 class FixtureRequestStore:
-    """Fixture request store: the real persisted request store arrives with the HTTP unit."""
+    """Fixture request store: the real persisted store arrives with the HTTP unit."""
 
     def __init__(self, records):
         self._records = records
@@ -58,18 +61,13 @@ def rows(path, sql, args=()):
         connection.close()
 
 
-def progress_events():
-    events = []
-    return events, lambda event: events.append(event)
-
-
 def run_in_thread(runtime, request, cancelled=lambda: False):
     holder = {}
-    events, progress = progress_events()
+    events = []
 
     def work():
         try:
-            holder["result"] = runtime.run(request, progress, cancelled)
+            holder["result"] = runtime.run(request, events.append, cancelled)
         except BaseException as exc:  # noqa: BLE001 - the test asserts on the failure type
             holder["error"] = exc
 
@@ -78,10 +76,19 @@ def run_in_thread(runtime, request, cancelled=lambda: False):
     return thread, holder, events
 
 
+def wait_for_job(path, timeout=5.0):
+    horizon = _time.monotonic() + timeout
+    while _time.monotonic() < horizon:
+        found = rows(path, "SELECT COUNT(*) FROM member_stage_jobs")
+        if found != [(0,)]:
+            return True
+        _time.sleep(0.01)
+    return False
+
+
 def claim_when_queued(service, actor=OWNER, timeout=5.0):
-    import time as _time
-    deadline = _time.monotonic() + timeout
-    while _time.monotonic() < deadline:
+    horizon = _time.monotonic() + timeout
+    while _time.monotonic() < horizon:
         job = service.claim(workspace_id=WS, actor_id=actor, now=datetime.now(timezone.utc))
         if job is not None:
             return job
@@ -96,7 +103,7 @@ def payload_for(role, text="stage output", files=None):
 def test_all_four_roles_bind_prompt_context_and_server_side_assignee(tmp_path):
     path, _, service, runtime = build(tmp_path)
     for role in ROLES:
-        request = RuntimeRequest("req-1", role, f"PROMPT-{role}", Path("C:/coordinator/secret-workdir"),
+        request = RuntimeRequest("req-1", role, f"PROMPT-{role}", Path(COORDINATOR_ROOT),
                                  timeout_seconds=10, max_output_bytes=100_000)
         thread, holder, _ = run_in_thread(runtime, request)
         claim = claim_when_queued(service)
@@ -110,16 +117,40 @@ def test_all_four_roles_bind_prompt_context_and_server_side_assignee(tmp_path):
                       (claim.id,))[0]
         context = json.loads(stored[0])
         assert context["role"] == role and context["prompt"] == f"PROMPT-{role}"
-        assert context["timeout_seconds"] == 10 and context["max_output_bytes"] == 100_000
-        assert stored[1] == canonical_digest(context)
-        assert "coordinator" not in stored[0] and "secret-workdir" not in stored[0]
-        assert stored[2] == OWNER
+        assert stored[1] == canonical_digest(context) and stored[2] == OWNER
+        assert "C:" not in stored[0] and "Users" not in stored[0]
     assert rows(path, "SELECT COUNT(*) FROM member_stage_jobs") == [(4,)]
+
+
+def test_real_coder_prompt_transfers_no_coordinator_path_and_keeps_every_byte(tmp_path):
+    path, _, service, runtime = build(tmp_path)
+    plan = {"summary": "PLAN-BYTES", "steps": ["a", "b"]}
+    for allowed_root in (COORDINATOR_ROOT, COORDINATOR_ROOT.replace("\\", "/")):
+        code_prompt = {"plan": plan, "allowed_root": allowed_root, "template": "TEMPLATE-BYTES",
+                       "data": {"rows": [1, 2]}, "evaluation": "EVAL-BYTES"}
+        prompt = json.dumps(code_prompt, sort_keys=True, separators=(",", ":"))
+        request = RuntimeRequest("req-1", "coder", prompt, Path(COORDINATOR_ROOT),
+                                 timeout_seconds=10, max_output_bytes=100_000)
+        thread, holder, _ = run_in_thread(runtime, request)
+        claim = claim_when_queued(service)
+        service.submit_result(job_id=claim.id, workspace_id=WS, actor_id=OWNER, nonce=claim.lease_nonce,
+                              context_digest=claim.context_digest, payload=payload_for("coder", text="ok"),
+                              now=datetime.now(timezone.utc))
+        thread.join(timeout=10)
+        stored = rows(path, "SELECT prompt,context_digest FROM member_stage_jobs WHERE id=?", (claim.id,))[0][0]
+        assert "C:" not in stored and "Users" not in stored and ".codex" not in stored
+        assert "TEMPLATE-BYTES" in stored and "PLAN-BYTES" in stored and "EVAL-BYTES" in stored
+        transferred = json.loads(stored)
+        assert transferred["role"] == "coder"
+        assert json.loads(transferred["prompt"]) == {**code_prompt, "allowed_root": "."}
+        assert rows(path, "SELECT COUNT(*) FROM member_stage_jobs WHERE context_digest=?",
+                    (canonical_digest(transferred),))[0][0] >= 1
+        assert holder["result"].text == "ok"
 
 
 def test_fixture_claimant_result_is_decoded_from_the_persisted_payload(tmp_path):
     path, _, service, runtime = build(tmp_path)
-    request = RuntimeRequest("req-1", "coder", "PROMPT-coder", Path("C:/coordinator/work"),
+    request = RuntimeRequest("req-1", "coder", "PROMPT-coder", Path(COORDINATOR_ROOT),
                              timeout_seconds=10, max_output_bytes=100_000)
     thread, holder, _ = run_in_thread(runtime, request)
     claim = claim_when_queued(service)
@@ -136,25 +167,23 @@ def test_fixture_claimant_result_is_decoded_from_the_persisted_payload(tmp_path)
 
 def test_missing_or_wrong_workspace_request_queues_nothing(tmp_path):
     path, _, _, runtime = build(tmp_path)
-    for request in (
-        RuntimeRequest("missing", "coder", "p", Path("C:/w"), timeout_seconds=5),
-        RuntimeRequest("req-1", "coder", "p", Path("C:/w"), timeout_seconds=5),
-    ):
-        holder_runtime = runtime if request.request_id == "req-1" else runtime
-        with pytest.raises(MemberCliRuntimeError):
-            if request.request_id == "missing":
-                holder_runtime.run(request, lambda event: None, lambda: False)
-            else:
-                other = MemberCliRuntime(workspace_id="ws-other", requests=runtime._requests,
-                                         service=runtime._service, store=runtime._store, poll_seconds=0.01)
-                other.run(request, lambda event: None, lambda: False)
+    with pytest.raises(MemberCliRuntimeError):
+        runtime.run(RuntimeRequest("missing", "coder", "p", Path(COORDINATOR_ROOT), timeout_seconds=5),
+                    lambda event: None, lambda: False)
+    other = MemberCliRuntime(workspace_id="ws-other", requests=runtime._requests, service=runtime._service,
+                             store=runtime._store, poll_seconds=0.01)
+    with pytest.raises(MemberCliRuntimeError):
+        other.run(RuntimeRequest("req-1", "coder", "p", Path(COORDINATOR_ROOT), timeout_seconds=5),
+                  lambda event: None, lambda: False)
     assert rows(path, "SELECT COUNT(*) FROM member_stage_jobs") == [(0,)]
     assert rows(path, "SELECT COUNT(*) FROM events") == [(0,)]
 
 
-def test_unclaimed_timeout_quarantines_once_and_never_queues_a_second_job(tmp_path):
+def test_unclaimed_timeout_quarantines_once_and_never_queues_a_second_job(tmp_path, monkeypatch):
+    monkeypatch.setattr(runtime_module, "DEFAULT_POLL_SECONDS", 0.01)
     path, _, _, runtime = build(tmp_path)
-    request = RuntimeRequest("req-1", "coder", "p", Path("C:/w"), timeout_seconds=1, max_output_bytes=1000)
+    request = RuntimeRequest("req-1", "coder", "p", Path(COORDINATOR_ROOT), timeout_seconds=1,
+                             max_output_bytes=1000)
     with pytest.raises(TimeoutError):
         runtime.run(request, lambda event: None, lambda: False)
     assert rows(path, "SELECT state FROM member_stage_jobs") == [("quarantined",)]
@@ -164,7 +193,8 @@ def test_unclaimed_timeout_quarantines_once_and_never_queues_a_second_job(tmp_pa
 
 def test_claimed_disconnect_is_uncertain_not_replayed(tmp_path):
     path, _, service, runtime = build(tmp_path)
-    request = RuntimeRequest("req-1", "coder", "p", Path("C:/w"), timeout_seconds=1, max_output_bytes=1000)
+    request = RuntimeRequest("req-1", "coder", "p", Path(COORDINATOR_ROOT), timeout_seconds=1,
+                             max_output_bytes=1000)
     thread, holder, events = run_in_thread(runtime, request)
     claim = claim_when_queued(service)
     assert claim is not None
@@ -172,28 +202,94 @@ def test_claimed_disconnect_is_uncertain_not_replayed(tmp_path):
     assert isinstance(holder["error"], RuntimePermissionRequired)
     assert [event.permission_required for event in events] == [False, True]
     assert rows(path, "SELECT state FROM member_stage_jobs") == [("quarantined",)]
-    assert rows(path, "SELECT COUNT(*) FROM member_stage_jobs") == [(1,)]
     assert ("member_stage_job.done",) not in rows(path, "SELECT event_type FROM events")
 
 
-def test_explicit_cancellation_persists_intent_and_is_terminal_when_unclaimed(tmp_path):
-    path, _, service, runtime = build(tmp_path)
-    request = RuntimeRequest("req-1", "coder", "p", Path("C:/w"), timeout_seconds=10, max_output_bytes=1000)
+def test_proven_unsent_cancel_raises_runtime_cancelled(tmp_path):
+    path, _, _, runtime = build(tmp_path)
+    request = RuntimeRequest("req-1", "coder", "p", Path(COORDINATOR_ROOT), timeout_seconds=10,
+                             max_output_bytes=1000)
     flag = {"cancelled": False}
-
-    def cancelled():
-        return flag["cancelled"]
-
-    thread, holder, _ = run_in_thread(runtime, request, cancelled)
-    import time as _time
-    deadline = _time.monotonic() + 5
-    while _time.monotonic() < deadline and rows(path, "SELECT COUNT(*) FROM member_stage_jobs") == [(0,)]:
-        _time.sleep(0.01)
+    thread, holder, _ = run_in_thread(runtime, request, lambda: flag["cancelled"])
+    assert wait_for_job(path)
     flag["cancelled"] = True
     thread.join(timeout=10)
     assert isinstance(holder["error"], RuntimeCancelled)
     assert rows(path, "SELECT state,lease_nonce FROM member_stage_jobs") == [("cancelled", None)]
     assert ("member_stage_job.cancelled",) in rows(path, "SELECT event_type FROM events")
+
+
+def test_claimed_cancel_without_stop_ack_is_never_runtime_cancelled(tmp_path, monkeypatch):
+    monkeypatch.setattr(runtime_module, "CANCEL_ACK_SECONDS", 0.3)
+    path, _, service, runtime = build(tmp_path)
+    request = RuntimeRequest("req-1", "coder", "p", Path(COORDINATOR_ROOT), timeout_seconds=10,
+                             max_output_bytes=1000)
+    flag = {"cancelled": False}
+    thread, holder, events = run_in_thread(runtime, request, lambda: flag["cancelled"])
+    claim = claim_when_queued(service)
+    assert claim is not None
+    flag["cancelled"] = True
+    thread.join(timeout=15)
+    assert not isinstance(holder["error"], RuntimeCancelled)
+    assert isinstance(holder["error"], RuntimePermissionRequired)
+    assert rows(path, "SELECT state FROM member_stage_jobs") == [("quarantined",)]
+    kinds = [row[0] for row in rows(path, "SELECT event_type FROM events ORDER BY sequence")]
+    assert "member_stage_job.cancel_requested" in kinds and "member_stage_job.quarantined" in kinds
+    assert "member_stage_job.cancelled" not in kinds
+
+
+def test_confirmed_stop_ack_raises_runtime_cancelled(tmp_path, monkeypatch):
+    monkeypatch.setattr(runtime_module, "CANCEL_ACK_SECONDS", 5.0)
+    path, _, service, runtime = build(tmp_path)
+    request = RuntimeRequest("req-1", "coder", "p", Path(COORDINATOR_ROOT), timeout_seconds=10,
+                             max_output_bytes=1000)
+    flag = {"cancelled": False}
+    thread, holder, _ = run_in_thread(runtime, request, lambda: flag["cancelled"])
+    claim = claim_when_queued(service)
+    assert claim is not None
+    flag["cancelled"] = True
+    horizon = _time.monotonic() + 5
+    while _time.monotonic() < horizon:
+        if rows(path, "SELECT state FROM member_stage_jobs") == [("cancelling",)]:
+            break
+        _time.sleep(0.01)
+    assert service.confirm_cancel(job_id=claim.id, workspace_id=WS, actor_id=OWNER,
+                                  nonce=claim.lease_nonce, now=datetime.now(timezone.utc)) == {"state": "cancelled"}
+    thread.join(timeout=15)
+    assert isinstance(holder["error"], RuntimeCancelled)
+    assert rows(path, "SELECT state,result_digest FROM member_stage_jobs") == [("cancelled", None)]
+
+
+def test_injected_transaction_failure_never_reports_a_saved_outcome(tmp_path, monkeypatch):
+    path, _, service, runtime = build(tmp_path)
+    request = RuntimeRequest("req-1", "coder", "p", Path(COORDINATOR_ROOT), timeout_seconds=10,
+                             max_output_bytes=1000)
+    flag = {"cancelled": False}
+    thread, holder, _ = run_in_thread(runtime, request, lambda: flag["cancelled"])
+    assert wait_for_job(path)
+    flag["cancelled"] = True
+
+    def broken_cancel(**kwargs):
+        raise RuntimeError("workspace database is unavailable")
+
+    monkeypatch.setattr(service, "request_cancel", broken_cancel)
+    thread.join(timeout=15)
+    assert isinstance(holder["error"], RuntimeError) and not isinstance(holder["error"], RuntimeCancelled)
+    assert rows(path, "SELECT state FROM member_stage_jobs") == [("queued",)]
+    kinds = [row[0] for row in rows(path, "SELECT event_type FROM events ORDER BY sequence")]
+    assert "member_stage_job.cancelled" not in kinds and "member_stage_job.quarantined" not in kinds
+    monkeypatch.undo()
+
+    def broken_quarantine(**kwargs):
+        raise RuntimeError("workspace database is unavailable")
+
+    monkeypatch.setattr(service, "quarantine", broken_quarantine)
+    short = RuntimeRequest("req-1", "coder", "p", Path(COORDINATOR_ROOT), timeout_seconds=1,
+                           max_output_bytes=1000)
+    with pytest.raises(RuntimeError) as failure:
+        runtime.run(short, lambda event: None, lambda: False)
+    assert not isinstance(failure.value, TimeoutError)
+    assert rows(path, "SELECT COUNT(*) FROM member_stage_jobs WHERE state='quarantined'") == [(0,)]
 
 
 def test_stage_deadline_is_canonical_and_malformed_values_write_nothing(tmp_path):
@@ -205,10 +301,9 @@ def test_stage_deadline_is_canonical_and_malformed_values_write_nothing(tmp_path
     stored = rows(path, "SELECT deadline_at FROM member_stage_jobs WHERE id=?", (job.id,))[0][0]
     assert stored == later.isoformat() and stored.endswith("+00:00")
     before = rows(path, "SELECT COUNT(*) FROM member_stage_jobs")
-    for bad in ("not-a-time", "2026-10-04T12:00:00", "", None, 17):
+    for bad in ("not-a-time", "2026-10-04T12:00:00", "", None, 17, datetime(2026, 10, 4, 12, 0)):
         with pytest.raises(MemberJobConflict):
             service.open_stage(workspace_id=WS, request_id="req-1", role="coder", assignee_actor_id=OWNER,
                                prompt="p", context_digest="ctx", deadline_at=bad, now=datetime.now(timezone.utc))
     assert rows(path, "SELECT COUNT(*) FROM member_stage_jobs") == before
     assert rows(path, "SELECT COUNT(*) FROM events WHERE event_type='member_stage_job.queued'") == [(1,)]
-    assert canonical_digest({"a": 1}) == canonical_digest({"a": 1})

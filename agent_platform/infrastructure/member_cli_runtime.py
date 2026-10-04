@@ -4,9 +4,10 @@ from __future__ import annotations
 import base64
 import json
 import time
-from typing import Any, Callable
+from datetime import datetime, timedelta, timezone
+from typing import Callable, Protocol
 
-from agent_platform.application.member_job_service import canonical_digest, iso
+from agent_platform.application.member_job_service import MemberJobService, canonical_digest, iso
 from agent_platform.ports.agent_runtime import (
     RuntimeCancelled,
     RuntimePermissionRequired,
@@ -14,13 +15,33 @@ from agent_platform.ports.agent_runtime import (
     RuntimeRequest,
     RuntimeResult,
 )
+from agent_platform.ports.member_jobs import MemberJobConflict, MemberJobsStore
 
-DEFAULT_POLL_SECONDS = 0.05
-CONTEXT_FIELDS = ("request_id", "role", "prompt", "timeout_seconds", "max_output_bytes")
+DEFAULT_POLL_SECONDS = 0.5
+CANCEL_ACK_SECONDS = 5.0
+LOCAL_ROOT_PLACEHOLDER = "."
 
 
 class MemberCliRuntimeError(RuntimeError):
     """The member-local transport could not carry this stage to a trustworthy result."""
+
+
+class RequestLookup(Protocol):
+    """The one request-store capability this adapter needs."""
+
+    def get_request(self, workspace_id: str, request_id: str) -> dict | None: ...
+
+
+def localize_prompt(prompt: str, workdir: object) -> str:
+    """Replace coordinator absolute workdir occurrences (plain, POSIX, Windows, JSON-escaped)."""
+    text = prompt
+    raw = str(workdir or "")
+    variants = {raw, raw.replace("\\", "/"), raw.replace("/", "\\")}
+    if raw:
+        variants.add(json.dumps(raw)[1:-1])
+    for variant in sorted((item for item in variants if item), key=len, reverse=True):
+        text = text.replace(variant, LOCAL_ROOT_PLACEHOLDER)
+    return text
 
 
 class MemberCliRuntime:
@@ -30,8 +51,9 @@ class MemberCliRuntime:
     assignee or workspace from the agent prompt or from a worker payload.
     """
 
-    def __init__(self, *, workspace_id: str, requests: Any, service: Any, store: Any,
-                 poll_seconds: float = DEFAULT_POLL_SECONDS, sleep: Callable[[float], None] = time.sleep,
+    def __init__(self, *, workspace_id: str, requests: RequestLookup, service: MemberJobService,
+                 store: MemberJobsStore, poll_seconds: float = DEFAULT_POLL_SECONDS,
+                 sleep: Callable[[float], None] = time.sleep,
                  monotonic: Callable[[], float] = time.monotonic) -> None:
         self._workspace_id = workspace_id
         self._requests = requests
@@ -43,8 +65,6 @@ class MemberCliRuntime:
 
     def run(self, request: RuntimeRequest, progress: Callable[[RuntimeProgress], None],
             cancelled: Callable[[], bool]) -> RuntimeResult:
-        if cancelled():
-            raise RuntimeCancelled("the member-local stage was cancelled before it was queued")
         record = self._requests.get_request(self._workspace_id, request.request_id)
         if not isinstance(record, dict):
             raise MemberCliRuntimeError("request is not visible in this workspace")
@@ -54,38 +74,39 @@ class MemberCliRuntime:
         assignee = record.get("created_by")
         if not isinstance(assignee, str) or not assignee:
             raise MemberCliRuntimeError("the persisted request has no creator to assign the stage to")
+        if cancelled():
+            raise RuntimeCancelled("the member-local stage was cancelled before it was queued")
 
         context = {
             "request_id": request.request_id,
             "role": request.role,
-            "prompt": request.prompt,
+            "prompt": localize_prompt(request.prompt, request.workdir),
             "timeout_seconds": int(request.timeout_seconds),
             "max_output_bytes": int(request.max_output_bytes),
         }
         content = json.dumps(context, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
         digest = canonical_digest(context)
-        deadline = _deadline_from(request.timeout_seconds)
         job = self._service.open_stage(
             workspace_id=self._workspace_id, request_id=request.request_id, role=request.role,
             assignee_actor_id=assignee, prompt=content, context_digest=digest,
-            deadline_at=deadline, now=_utcnow(),
+            deadline_at=_deadline_from(request.timeout_seconds), now=_utcnow(),
         )
         progress(RuntimeProgress(stage=request.role, message="waiting for the member CLI worker"))
 
         started = self._monotonic()
         while True:
-            if cancelled():
-                self._persist_cancel(job.id, assignee)
-                raise RuntimeCancelled("the member-local stage was cancelled while waiting")
             state = self._service.metadata(job_id=job.id, workspace_id=self._workspace_id, actor_id=assignee)
-            if state["state"] == "done":
-                return self._result(job.id, request, assignee)
-            if state["state"] in ("quarantined", "cancelled"):
+            job_state = state["state"]
+            if job_state == "done":
+                return self._result(job.id, request)
+            if job_state in ("quarantined", "cancelled"):
                 self._uncertain(job.id, assignee, progress,
                                 "the member-local stage ended as uncertain and needs review")
                 raise RuntimePermissionRequired("member-local stage is uncertain")
+            if cancelled():
+                self._handle_cancel(job.id, assignee, request, started, progress)
             if self._monotonic() - started >= request.timeout_seconds:
-                if state["state"] in ("claimed", "cancelling"):
+                if job_state in ("claimed", "cancelling"):
                     self._uncertain(job.id, assignee, progress,
                                     "the claimed stage stopped responding; review the member CLI run")
                     raise RuntimePermissionRequired("member-local stage is uncertain")
@@ -93,8 +114,53 @@ class MemberCliRuntime:
                 raise TimeoutError("member-local stage exceeded its absolute deadline")
             self._sleep(self._poll_seconds)
 
-    # -- helpers ---------------------------------------------------------------
-    def _result(self, job_id: str, request: RuntimeRequest, assignee: str) -> RuntimeResult:
+    # -- cancellation ----------------------------------------------------------
+    def _handle_cancel(self, job_id: str, assignee: str, request: RuntimeRequest, started: float,
+                       progress: Callable[[RuntimeProgress], None]) -> None:
+        outcome, detail = self._request_cancel(job_id, assignee)
+        if outcome == "confirmed":
+            raise RuntimeCancelled("the member-local stage stopped with confirmation")
+        if outcome == "cancelling":
+            if self._await_stop_ack(job_id, assignee, request, started):
+                raise RuntimeCancelled("the member CLI acknowledged the stop")
+            self._uncertain(job_id, assignee, progress,
+                            "cancellation was requested but no stop acknowledgement arrived")
+            raise RuntimePermissionRequired("member-local stage is uncertain")
+        self._uncertain(job_id, assignee, progress, f"cancellation could not be confirmed ({detail})")
+        raise RuntimePermissionRequired("member-local stage is uncertain")
+
+    def _request_cancel(self, job_id: str, assignee: str) -> tuple[str, str]:
+        try:
+            outcome = self._service.request_cancel(job_id=job_id, workspace_id=self._workspace_id,
+                                                   actor_id=assignee, now=_utcnow())
+        except MemberJobConflict as exc:
+            return self._reread_cancel(job_id, assignee, str(exc))
+        if outcome.get("proven_unsent"):
+            return "confirmed", "proven unsent"
+        return "cancelling", str(outcome.get("state"))
+
+    def _reread_cancel(self, job_id: str, assignee: str, detail: str) -> tuple[str, str]:
+        state = self._service.metadata(job_id=job_id, workspace_id=self._workspace_id, actor_id=assignee)["state"]
+        if state == "cancelled":
+            return "confirmed", "already terminal"
+        if state == "cancelling":
+            return "cancelling", detail
+        return "unconfirmed", state
+
+    def _await_stop_ack(self, job_id: str, assignee: str, request: RuntimeRequest, started: float) -> bool:
+        horizon = min(request.timeout_seconds, CANCEL_ACK_SECONDS)
+        while self._monotonic() - started < horizon:
+            state = self._service.metadata(job_id=job_id, workspace_id=self._workspace_id,
+                                           actor_id=assignee)["state"]
+            if state == "cancelled":
+                return True
+            if state in ("quarantined", "done"):
+                return False
+            self._sleep(self._poll_seconds)
+        return False
+
+    # -- results and outcomes --------------------------------------------------
+    def _result(self, job_id: str, request: RuntimeRequest) -> RuntimeResult:
         job = self._store.get(job_id)
         payload_text = getattr(job, "result_payload", None)
         if not isinstance(payload_text, str):
@@ -118,33 +184,27 @@ class MemberCliRuntime:
             raise MemberCliRuntimeError("stage result exceeds the requested output budget")
         return RuntimeResult(text=text, files=files)
 
-    def _persist_cancel(self, job_id: str, assignee: str) -> None:
-        try:
-            self._service.request_cancel(job_id=job_id, workspace_id=self._workspace_id,
-                                         actor_id=assignee, now=_utcnow())
-        except Exception:  # noqa: BLE001 - a cancel intent that is already terminal is fine
-            pass
+    def _uncertain(self, job_id: str, assignee: str, progress: Callable[[RuntimeProgress], None], message: str) -> str:
+        quarantine_state = self._quarantine(job_id, assignee, message)
+        progress(RuntimeProgress(stage="member_local", message=message, permission_required=True))
+        return quarantine_state
 
-    def _uncertain(self, job_id: str, assignee: str, progress: Callable[[RuntimeProgress], None], message: str) -> None:
-        self._quarantine(job_id, assignee, message)
-        try:
-            progress(RuntimeProgress(stage="member_local", message=message, permission_required=True))
-        except RuntimePermissionRequired:
-            return
-
-    def _quarantine(self, job_id: str, assignee: str, message: str) -> None:
+    def _quarantine(self, job_id: str, assignee: str, message: str) -> str:
         try:
             self._service.quarantine(job_id=job_id, workspace_id=self._workspace_id, actor_id=assignee,
                                      reason=message, now=_utcnow())
-        except Exception:  # noqa: BLE001 - already-quarantined is the same closed outcome
-            pass
+            return "quarantined"
+        except MemberJobConflict as exc:
+            state = self._service.metadata(job_id=job_id, workspace_id=self._workspace_id,
+                                           actor_id=assignee)["state"]
+            if state in ("quarantined", "cancelled", "done"):
+                return state
+            raise MemberJobConflict(f"{exc}; current state is {state}") from exc
 
 
-def _utcnow():
-    from datetime import datetime, timezone
+def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
 def _deadline_from(timeout_seconds: int) -> str:
-    from datetime import timedelta
     return iso(_utcnow() + timedelta(seconds=int(timeout_seconds)))
