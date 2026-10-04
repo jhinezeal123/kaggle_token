@@ -48,11 +48,18 @@ ACTION_RETRYABLE = "The provider read was interrupted; the coordinator retries t
 ACTION_INTERNAL = "Inspect coordinator health, then refresh this run's team notes"
 ACTION_COMMENTS_FORBIDDEN = "Enable this connection's read comment capabilities in Notion, then refresh"
 ACTION_COMMENTS_UNAVAILABLE = "The comments of this run's Notion page could not be read; refresh again later"
+ACTION_COMMENTS_PARTIAL = ("The provider returned only part of this run page's discussion; open the page in "
+                           "Notion to read the rest, then refresh")
 ACTION_COMMENTS_OVERSIZED = (f"The imported notes and discussion together are longer than the platform's "
                              f"{MAX_NOTES_CHARS}-character snapshot bound, so the discussion is kept as a "
                              "bounded excerpt; shorten the notes or resolve some comments in Notion, then refresh")
 COMMENTS_TITLE = "### Notion comments (imported read-only"
 COMMENTS_TRUNCATED = "NOTION_NOTES_COMMENTS_OVERSIZED"
+# Reasons a discussion read is not a complete one, in the provider's own words: an
+# unreadable discussion keeps the failure category, a partially returned one is the
+# existing incomplete read.
+COMMENTS_PARTIAL_REASON = "NOTION_NOTES_INCOMPLETE"
+COMMENTS_PERMISSION = ("NOTION_FORBIDDEN", "NOTION_UNAUTHORIZED")
 # Never dropped, even when the notes excerpt already fills the snapshot bound: the
 # stored value always says that it holds only part of the discussion.
 COMMENTS_MARKER = "\n[discussion truncated: the snapshot bound was reached]\n"
@@ -240,15 +247,31 @@ def plan(remote, *, comments=None, observed_at=None):
         stored = stored[:max(0, MAX_NOTES_CHARS - len(section))]
         truncated = truncated or cut_by_section
     stored += section
-    complete = reason is None and not truncated and not comments_cut
+    # A complete imported value needs both sides complete: the notes read itself, the
+    # discussion read as the provider returned it (nothing longer held back, nothing
+    # unreadable, no entry dropped) and every value this platform chose to cut. Only a
+    # cut of the platform's own bounds is reported as an oversized value; a discussion
+    # the provider only returned in part is the existing incomplete read.
+    unreadable = comments is not None and comments.unavailable_reason is not None
+    provider_partial = comments is not None and not unreadable and (
+        comments.has_more or bool(comments.omitted))
+    own_cut = cut_by_section or comments_cut
+    truncated = notes_overflow or own_cut
+    complete = reason is None and not truncated and not provider_partial and not unreadable
     if complete:
         source, partial_reason, required_action = ("text" if stored else "empty"), None, None
     else:
         source = "diagnostic"
-        if notes_overflow:
+        if unreadable:
+            partial_reason = comments.unavailable_reason
+            required_action = ACTION_COMMENTS_FORBIDDEN \
+                if partial_reason in COMMENTS_PERMISSION else ACTION_COMMENTS_UNAVAILABLE
+        elif notes_overflow:
             partial_reason, required_action = "NOTION_NOTES_OVERSIZED", ACTION_OVERSIZED
-        elif cut_by_section or comments_cut:
+        elif own_cut:
             partial_reason, required_action = COMMENTS_TRUNCATED, ACTION_COMMENTS_OVERSIZED
+        elif provider_partial:
+            partial_reason, required_action = COMMENTS_PARTIAL_REASON, ACTION_COMMENTS_PARTIAL
         else:
             partial_reason = reason
             required_action = ACTION_MENTION_LIMIT if partial_reason == "NOTION_NOTES_MENTION_LIMIT" \

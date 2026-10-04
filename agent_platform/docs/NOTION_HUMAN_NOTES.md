@@ -126,10 +126,12 @@ creates no job row.
   job, table, endpoint or poller exists. A cached status or history read still
   performs zero provider calls.
 * The connection's **read comment capability is off by default** in Notion; without
-  it that endpoint answers 403. That is never reported as "no comments": the notes
-  still import and the snapshot says the discussion could not be read and why. When a
-  snapshot already exists it is kept unchanged and the run's state carries the reason
-  (`WAITING_USER` with an explicit action, or `PENDING` when the read is retryable).
+  it that endpoint answers 403. That is never reported as "no comments" and never as a
+  complete snapshot: the notes that were read stay visible as a labelled **partial**
+  diagnostic whose reason is the provider's own category (`NOTION_FORBIDDEN`) and whose
+  action is the capability one. When an accepted snapshot already exists it is kept
+  unchanged and the run's state carries the reason (`WAITING_USER` with an explicit
+  action, or `PENDING` when the read is retryable).
 * Each imported line shows the provider's own comment ID, its external author handle,
   its created (and edited) time and the bounded body text. That handle is never mapped
   to, or guessed as, a platform member or display name, and the body is text, never
@@ -146,10 +148,18 @@ creates no job row.
   never the read count) and ends with a truncation marker that is **never** dropped —
   not even when the notes excerpt already fills the 8 000 characters, in which case the
   notes excerpt gives up the few dozen characters the marker needs. A comment body longer
-  than the 2 000-character per-comment bound is labelled `body truncated`. Any of those
-  cuttings makes the observation **not complete**: it is stored as a labelled bounded
-  diagnostic (`NOTION_NOTES_COMMENTS_OVERSIZED`) that never replaces the last accepted
-  revision, with an explicit action naming the bound. Notes-only pages are unaffected.
+  than the 2 000-character per-comment bound is labelled `body truncated`. Every one of
+  those cuttings sets both `complete=False` **and** `truncated=True` on the observation,
+  because the platform's own bound is what cut the value, and it is stored as a labelled
+  bounded diagnostic (`NOTION_NOTES_COMMENTS_OVERSIZED`) that never replaces the last
+  accepted revision.
+* **A complete snapshot needs both sides complete.** `complete` is only true when the
+  notes read is complete *and* the discussion the provider returned was fully held: a
+  longer discussion (`has_more`, an `incomplete` list), an entry the adapter could not
+  read (`N entries omitted`) or an unreadable discussion all make the observation a
+  labelled partial diagnostic (`NOTION_NOTES_INCOMPLETE`, or the provider's own failure
+  category) even when nothing of the platform's own bound was cut — that case keeps
+  `truncated=False`, since the platform cut nothing. Notes-only pages are unaffected.
 * Comments are read through `GET /v1/comments?block_id=…&page_size=25`; no cursor is
   followed, and comment bodies are redacted like any other provider text; a body that
   cannot be redacted is withheld rather than imported.

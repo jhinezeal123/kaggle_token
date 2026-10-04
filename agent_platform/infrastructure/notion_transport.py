@@ -204,7 +204,14 @@ def _comment_value(item, page_uuid):
         return None
     if not isinstance(parent, dict) or canonical_uuid(parent.get("page_id")) != page_uuid:
         return None
-    parts = [entry.get("plain_text") for entry in item.get("rich_text") or []
+    rich = item.get("rich_text")
+    if rich is None:
+        rich = []
+    if not isinstance(rich, list):
+        # An entry whose body is not a rich-text list is not a comment this adapter
+        # can read: it is reported as omitted, never raised as an internal error.
+        return None
+    parts = [entry.get("plain_text") for entry in rich
              if isinstance(entry, dict) and isinstance(entry.get("plain_text"), str)]
     body = "".join(parts)
     edited_at = item.get("last_edited_time")
