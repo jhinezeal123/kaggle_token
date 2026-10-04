@@ -58,7 +58,8 @@ def _safe_project_file(project_root, relative, expected_prefix):
     return path
 
 def create_bundle(root:Path,run_id:str,spec:dict,*,project_root:Path|None=None,
-                  proposal_source:bytes|None=None,proposal_dataset:bytes|None=None):
+                  proposal_source:bytes|None=None,proposal_dataset:bytes|None=None,
+                  proposal_helpers:dict[str,bytes]|None=None):
     if not _SAFE_ID.fullmatch(run_id): raise ValueError("Invalid run ID")
     recipe=spec.get("recipe","")
     if not isinstance(recipe,str) or not _RECIPE.fullmatch(recipe): raise ValueError("Recipe must be a short declared identifier")
@@ -75,6 +76,7 @@ def create_bundle(root:Path,run_id:str,spec:dict,*,project_root:Path|None=None,
     task_subtype=spec.get("task_subtype", default_subtype)
     notebook_type=default[1] if default else ("TRAINING" if task_subtype=="Training" else "ETC")
     proposal=spec.get("research_proposal")
+    module_contract=spec.get("module_contract") if isinstance(spec.get("module_contract"),dict) else None
     declared_source=spec.get("source_path",default_source)
     if not isinstance(declared_source,str) or not declared_source.endswith(".py"):
         raise ValueError("Declared workload must be a Python module under agent_platform/workloads")
@@ -84,7 +86,11 @@ def create_bundle(root:Path,run_id:str,spec:dict,*,project_root:Path|None=None,
         # proposal source. A resumed proposal derives every pin from the frozen
         # parent bundle instead of the live proposal directory.
         proposal_contract=((recipe=="etc.processing_csv" and notebook_type=="ETC")
-                           or (recipe=="training.linear_synthetic" and notebook_type=="TRAINING"))
+                           or (recipe=="training.linear_synthetic" and notebook_type=="TRAINING")
+                           or (module_contract is not None
+                               and module_contract.get("recipe")==recipe
+                               and module_contract.get("task_kind")==(
+                                   "TRAINING" if notebook_type=="TRAINING" else "Processing")))
         if ((proposal_source is None and resume_root is None) or not isinstance(request_id,str)
                 or not re.fullmatch(r"req_[a-f0-9]{32}",request_id)
                 or not proposal_contract
@@ -92,6 +98,8 @@ def create_bundle(root:Path,run_id:str,spec:dict,*,project_root:Path|None=None,
             raise ValueError("Research proposal bundle source is invalid or missing")
         source_path=None
         if resume_root:
+            if module_contract is not None:
+                raise ValueError("Custom module proposals cannot be resumed in this MVP")
             frozen=resume_manifest.get("research_proposal")
             if (not isinstance(frozen,dict) or any(key not in frozen for key in _PROPOSAL_PINS)
                     or any(proposal.get(key)!=frozen.get(key) for key in _PROPOSAL_PINS)
@@ -120,6 +128,24 @@ def create_bundle(root:Path,run_id:str,spec:dict,*,project_root:Path|None=None,
     if not isinstance(declared_modules,list) or any(not isinstance(item,str) or not item.endswith(".py") for item in declared_modules):
         raise ValueError("Additional pinned source_files must be Python paths under agent_platform/workloads")
     source_payloads={};source_records=[]
+    if proposal is not None and module_contract is not None:
+        # Declared custom helpers travel with the saved proposal itself. Every byte
+        # is re-hashed here against the immutable run intent before it is bundled.
+        expected_helpers={name for name in module_contract["editable_files"] if name!="workload.py"}
+        helpers={name:bytes(content) for name,content in (proposal_helpers or {}).items()}
+        if set(helpers)!=expected_helpers:
+            raise ValueError("Proposal helper modules do not match the declared editable files")
+        for relative in sorted(helpers):
+            content=helpers[relative]
+            if (not relative.startswith("source/") or not relative.endswith(".py") or "\\" in relative
+                    or len(content)>module_contract["max_file_bytes"]
+                    or spec.get("source_hashes",{}).get(relative)!=sha256(content)):
+                raise ValueError("Declared proposal helper module changed or is outside its declared contract")
+            source_payloads[relative]=content
+            source_records.append({"path":relative,"source_path":relative,
+                                   "sha256":sha256(content),"size_bytes":len(content)})
+    elif proposal_helpers:
+        raise ValueError("Proposal helper modules require a declared module contract")
     for relative in sorted(set(declared_modules)):
         if resume_root:
             old=next((item for item in resume_manifest.get("source_files",[]) if item.get("source_path")==relative),None)
@@ -256,10 +282,17 @@ def create_bundle(root:Path,run_id:str,spec:dict,*,project_root:Path|None=None,
         "dependencies":{"lock_version":1,"python":f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}","packages":sorted(dependency_records,key=lambda item:item["name"].lower())},
         "harness_files":[{"path":"harness/"+path,"sha256":sha256(content)} for path,content in sorted(harness_sources.items())],
         "resource_limits":{"device":"cpu","timeout_seconds":timeout,"max_output_bytes":max_output_bytes},
-        "preflight":{"enabled":bool(spec.get("preflight",True)),"scope":"5 training steps or 3-row ETC check"}}
+        "preflight":{"enabled":bool(spec.get("preflight",True)),"scope":(
+            module_contract["preflight"]["scope"] if module_contract is not None
+            else "5 training steps or 3-row ETC check")}}
     if proposal is not None:
         manifest["research_proposal"]={key:proposal[key] for key in (
             "request_id", "context_sha256", "diff_sha256", "source_sha256", "data_sha256")}
+    if module_contract is not None:
+        # The declared owner contract is part of the frozen bundle, and its digest
+        # covers the source/helper/config/data/evaluation/result-schema/dependency pins.
+        manifest["module_contract"]=module_contract
+        manifest["module_contract_sha256"]=module_contract.get("contract_sha256")
     compatibility_config={key:value for key,value in config.items() if key!="steps"}
     compatibility={"source_sha256":manifest["source"]["sha256"],"source_files":source_records,
         "inputs":[item for item in input_files if item.get("kind")!="checkpoint"],"data_sha256":data_sha,

@@ -173,6 +173,15 @@ def _data_scope(spec: dict[str, Any]) -> str:
     """The data scope the frozen spec pins, not the presence of a declaration text."""
     if _text(spec.get("data_path")) is not None or _digest(spec.get("data_path_sha256")) is not None:
         return "pinned_file"
+    contract = _mapping(spec.get("module_contract"))
+    if contract:
+        # A custom contract may only claim a synthetic scope through the owner's own
+        # declared run_config flag on a spec that pins no dataset bytes at all.
+        if (contract.get("task_kind") == "TRAINING"
+                and _mapping(contract.get("run_config")).get("synthetic_data") is True
+                and spec.get("data_path") is None):
+            return "synthetic"
+        return "unspecified"
     if (spec.get("notebook_type") == "TRAINING" and spec.get("recipe") == _SYNTHETIC_TRAINING_RECIPE
             and spec.get("data_path") is None):
         return "synthetic"
@@ -208,10 +217,32 @@ def _approved_attempt(run: Run, request: dict[str, Any], request_id: str, worksp
     source = _digest(proposal.get("source_sha256"))
     if source is None or source != spec.get("source_sha256"):
         return False
+    contract = _mapping(spec.get("module_contract"))
+    if contract:
+        # The approved custom contract must still be the exact one the frozen spec
+        # carries: a re-pointed or edited owner contract is never an approved attempt.
+        if (_digest(contract.get("contract_sha256")) is None
+                or spec.get("module_contract_sha256") != contract.get("contract_sha256")
+                or contract.get("editable_files") is None
+                or contract.get("task_kind") != ("TRAINING" if spec.get("notebook_type") == "TRAINING"
+                                                 else "Processing")):
+            return False
     if spec.get("data_spec") != request.get("data_spec"):
         return False
     task_kind = request.get("task_kind")
     if task_kind == "TRAINING":
+        if contract:
+            # A custom Training attempt needs its own pinned dataset, its own recipe
+            # and the unchanged owner evaluation pins; it is never the built-in
+            # synthetic contract, and never a declared-but-unpinned dataset.
+            data = _digest(proposal.get("data_sha256"))
+            return (spec.get("notebook_type") == "TRAINING"
+                    and spec.get("recipe") == contract.get("recipe")
+                    and data is not None and data == spec.get("data_path_sha256")
+                    and _mapping(spec.get("data_spec")).get("sha256") == data
+                    and _text(spec.get("data_path")) is not None
+                    and isinstance(spec.get("evaluation"), dict)
+                    and spec.get("evaluation") == request.get("evaluation"))
         # The bounded synthetic contract: no dataset bytes, a matching evaluation
         # pin and a matching score schema are part of the released request.
         return (spec.get("notebook_type") == "TRAINING"
@@ -224,7 +255,8 @@ def _approved_attempt(run: Run, request: dict[str, Any], request_id: str, worksp
         return (spec.get("notebook_type") == "ETC" and data is not None
                 and data == spec.get("data_path_sha256")
                 and _mapping(spec.get("data_spec")).get("sha256") == data
-                and _text(spec.get("data_path")) is not None)
+                and _text(spec.get("data_path")) is not None
+                and (not contract or spec.get("recipe") == contract.get("recipe")))
     return False
 
 
@@ -350,13 +382,21 @@ class ResearchExecutionReports:
             reasons.append("required_artifact_metadata_invalid")
         if run.error_message:
             reasons.append("run_records_a_failure_message")
+        contract_pins = _mapping(spec.get("module_contract"))
+        if contract_pins:
+            # The declared owner contract is part of the frozen proof: an attempt whose
+            # spec no longer carries the exact approved contract digest is unmeasured.
+            if (_digest(contract_pins.get("contract_sha256")) is None
+                    or spec.get("module_contract_sha256") != contract_pins.get("contract_sha256")):
+                reasons.append("module_contract_pin_mismatch")
         if contract == "registered_training_metric" and not claim_is_registered:
             reasons.append("persisted_metric_claim_mismatches_frozen_evaluation")
         verified = (run.status == RunStatus.SUCCEEDED and claim_is_registered
                     and record is not None and record.state == "SUCCEEDED"
                     and _receipt_ok(record) and complete and required is not None
                     and not missing and set(required).issubset(verified_kinds)
-                    and not run.error_message)
+                    and not run.error_message
+                    and "module_contract_pin_mismatch" not in reasons)
         return _Verification(spec=spec, evaluation=evaluation, record=record, artifacts=artifacts,
                              inventory_complete=complete, required=required, present=present,
                              missing=missing, claim=claim, metric=claim if verified else None,

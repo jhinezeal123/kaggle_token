@@ -1,7 +1,7 @@
 """Narrow immutable inputs used when an owner accepts a saved research proposal."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 
@@ -9,11 +9,14 @@ from typing import Protocol
 class ProposalFiles:
     source: bytes
     diff: bytes
+    helpers: dict[str, bytes] = field(default_factory=dict)
 
 
 class ResearchProposalInputs(Protocol):
-    def read_proposal(self, request_id: str) -> ProposalFiles: ...
+    def read_proposal(self, request_id: str, *,
+                      helper_paths: tuple[str, ...] = ()) -> ProposalFiles: ...
     def read_dataset(self, relative_path: str) -> bytes: ...
+    def read_workload_module(self, relative_path: str) -> bytes: ...
 
 
 def canonical_proposal_diff(files: dict[str, bytes]) -> bytes:

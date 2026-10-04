@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 from typing import Any
 
@@ -248,24 +249,62 @@ def coder_wire_files(value: dict[str, Any]) -> dict[str, str]:
     return {item["path"]: item["content"] for item in value["files"]}
 
 
-def validate_editable_workload_files(files: dict[str, bytes]) -> None:
-    """Check the generated workload source interface without importing or executing proposed code."""
+def validate_editable_workload_files(files: dict[str, bytes],
+                                     module_contract: dict[str, Any] | None = None) -> None:
+    """Check the generated workload source interface without importing or executing proposed code.
+
+    With a normalized ``module_contract`` the owner's exact editable filenames and
+    byte caps replace the two built-in shapes; every declared file is required and
+    nothing else may be returned.
+    """
     if "workload.py" not in files:
         raise ResearchOutputValidationError(
             "coder", "required_module_missing", "$.files",
             expected_type="root workload.py module", actual_type="missing",
         )
 
-    for path in files:
-        helper = (
-            path.startswith("source/") and path.endswith(".py") and "\\" not in path
-            and all(part not in {"", ".", ".."} for part in path.split("/"))
-        )
-        if path != "workload.py" and not helper:
+    if module_contract is not None:
+        allowed = list(module_contract["editable_files"])
+        undeclared = sorted(set(files) - set(allowed))
+        if undeclared:
             raise ResearchOutputValidationError(
                 "coder", "unsupported_proposal_path", "$.files.path",
-                expected_type="workload.py or source/*.py", actual_type="unsupported path",
+                expected_type="declared editable files: " + ", ".join(allowed),
+                actual_type="undeclared file " + undeclared[0],
             )
+        if set(files) != set(allowed):
+            missing = sorted(set(allowed) - set(files))
+            raise ResearchOutputValidationError(
+                "coder", "declared_file_missing", "$.files.path",
+                expected_type="every declared editable file: " + ", ".join(allowed),
+                actual_type="missing " + missing[0],
+            )
+        per_file = module_contract["max_file_bytes"]
+        total = sum(len(content) for content in files.values())
+        oversized = sorted(path for path, content in files.items() if len(content) > per_file)
+        if oversized:
+            raise ResearchOutputValidationError(
+                "coder", "declared_file_too_large", "$.files.path",
+                expected_type=f"at most {per_file} bytes per declared file",
+                actual_type=oversized[0],
+            )
+        if total > module_contract["max_total_bytes"]:
+            raise ResearchOutputValidationError(
+                "coder", "declared_total_too_large", "$.files",
+                expected_type=f"at most {module_contract['max_total_bytes']} bytes in total",
+                actual_type=f"{total} bytes",
+            )
+    else:
+        for path in files:
+            helper = (
+                path.startswith("source/") and path.endswith(".py") and "\\" not in path
+                and all(part not in {"", ".", ".."} for part in path.split("/"))
+            )
+            if path != "workload.py" and not helper:
+                raise ResearchOutputValidationError(
+                    "coder", "unsupported_proposal_path", "$.files.path",
+                    expected_type="workload.py or source/*.py", actual_type="unsupported path",
+                )
 
     for path, content in files.items():
         field = "$.files.workload.py" if path == "workload.py" else "$.files.source"
@@ -306,6 +345,258 @@ def validate_editable_workload_files(files: dict[str, bytes]) -> None:
                     "coder", "invalid_entrypoint_signature", "$.files.workload.py",
                     expected_type=signature, actual_type="entrypoint cannot accept one context argument",
                 )
+
+
+MODULE_CONTRACT_VERSION = 1
+MODULE_CONTRACT_MAX_FILES = 6
+# The declared editable set may never exceed the existing global aggregate bounds
+# of one local bundle (workload source plus pinned helper modules: 5 MB each).
+MODULE_CONTRACT_GLOBAL_MAX_FILE_BYTES = 5_000_000
+MODULE_CONTRACT_GLOBAL_MAX_TOTAL_BYTES = 5_000_000
+MODULE_CONTRACT_KEYS = (
+    "version", "recipe", "task_kind", "template", "editable_files", "max_file_bytes",
+    "max_total_bytes", "run_config", "preflight", "result_schema", "dependencies",
+)
+MODULE_CONTRACT_PAYLOAD_TYPES = {"integer", "number", "boolean", "string", "object", "array"}
+_MODULE_TASK_KINDS = {"Processing": "Processing", "ETC": "Processing", "Training": "TRAINING",
+                      "TRAINING": "TRAINING"}
+_MODULE_TEMPLATE_PREFIX = "agent_platform/workloads/"
+_MODULE_DEPENDENCY_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-")
+_HEX = set("0123456789abcdef")
+
+
+def _module_text(value: Any, limit: int) -> str | None:
+    if isinstance(value, str) and value.strip() and len(value) <= limit:
+        return value
+    return None
+
+
+def _module_sha256(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(char in _HEX for char in value)
+
+
+def _module_editable_names(value: Any) -> list[str] | None:
+    """Exact unique filenames: root workload.py plus flat source/<identifier>.py helpers."""
+    if not isinstance(value, list) or not 1 <= len(value) <= MODULE_CONTRACT_MAX_FILES:
+        return None
+    names: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or item in names or len(item) > 220:
+            return None
+        if item == "workload.py":
+            names.append(item)
+            continue
+        if not item.startswith("source/") or not item.endswith(".py") or "\\" in item:
+            return None
+        stem = item[len("source/"):-len(".py")]
+        if not stem.isidentifier() or stem.startswith("_"):
+            return None
+        names.append(item)
+    return names if "workload.py" in names else None
+
+
+def _module_result_schema(value: Any, task_kind: str) -> dict[str, Any] | None:
+    """The declared schema must satisfy the existing bundle-side schema checks."""
+    if not isinstance(value, dict):
+        return None
+    if task_kind == "TRAINING":
+        if value.get("kind") != "registered-training-metric":
+            return None
+        if value.get("checkpoint_validation") not in (None, "structured-v1"):
+            return None
+        return {"kind": "registered-training-metric"} if value.get("checkpoint_validation") is None else {
+            "kind": "registered-training-metric", "checkpoint_validation": value["checkpoint_validation"]}
+    kinds = value.get("required_artifact_kinds")
+    fields = value.get("required_payload_fields")
+    types = value.get("required_payload_types")
+    if value.get("kind") != "etc-task-output" or value.get("task_subtype") != "Processing":
+        return None
+    if value.get("metrics_allowed") is not False:
+        return None
+    if not isinstance(kinds, list) or not kinds or any(_module_text(kind, 64) is None for kind in kinds):
+        return None
+    if not isinstance(fields, list) or not fields or any(_module_text(field, 64) is None for field in fields):
+        return None
+    if not isinstance(types, dict) or set(fields) != set(types):
+        return None
+    schema: dict[str, Any] = {"kind": "etc-task-output", "task_subtype": "Processing",
+                              "metrics_allowed": False,
+                              "required_artifact_kinds": list(dict.fromkeys(kinds)),
+                              "required_payload_fields": list(dict.fromkeys(fields)),
+                              "required_payload_types": {}}
+    for field in schema["required_payload_fields"]:
+        declared = types.get(field)
+        if declared not in MODULE_CONTRACT_PAYLOAD_TYPES:
+            return None
+        schema["required_payload_types"][field] = declared
+    return schema
+
+
+def _module_dependencies(value: Any) -> list[dict[str, Any]] | None:
+    if not isinstance(value, list) or len(value) > 8:
+        return None
+    records: list[dict[str, Any]] = []
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {"name", "version", "wheel_path", "sha256"}:
+            return None
+        name, version = _module_text(item.get("name"), 64), _module_text(item.get("version"), 64)
+        wheel = _module_text(item.get("wheel_path"), 240)
+        if (name is None or version is None or not set(name) <= _MODULE_DEPENDENCY_CHARS
+                or not set(version) <= _MODULE_DEPENDENCY_CHARS or not _module_sha256(item.get("sha256"))
+                or wheel is None or not wheel.startswith("agent_platform/wheelhouse/")
+                or not wheel.endswith(".whl") or "\\" in wheel or ".." in wheel):
+            return None
+        records.append({"name": name, "version": version, "wheel_path": wheel,
+                        "sha256": item["sha256"]})
+    return records
+
+
+def module_contract_findings(value: Any, *, task_kind: str) -> list[str]:
+    """Exact owner-facing findings for one baseline.module_contract value.
+
+    An absent contract is not this function's concern: the caller only calls it when
+    the owner declared the key. An empty or incomplete object yields findings, which
+    park the request in WAITING_USER before any runtime or bundle work.
+    """
+    findings: list[str] = []
+    if not isinstance(value, dict):
+        return ["baseline.module_contract must be an owner-declared JSON object"]
+    unknown = sorted(set(value) - set(MODULE_CONTRACT_KEYS))
+    if unknown:
+        findings.append("baseline.module_contract." + unknown[0] + " is not a supported contract key")
+    for key in MODULE_CONTRACT_KEYS:
+        if key not in value:
+            findings.append("baseline.module_contract." + key + " is required")
+    if findings:
+        return findings
+    if value["version"] != MODULE_CONTRACT_VERSION:
+        findings.append(f"baseline.module_contract.version must be {MODULE_CONTRACT_VERSION}")
+    recipe = value["recipe"]
+    if (not isinstance(recipe, str) or not recipe.startswith("project.")
+            or not recipe[len("project."):].isidentifier() or recipe != recipe.lower()
+            or len(recipe) > 56):
+        findings.append("baseline.module_contract.recipe must be a bounded project.<identifier> name")
+    declared_kind = _MODULE_TASK_KINDS.get(value["task_kind"]) if isinstance(value["task_kind"], str) else None
+    if declared_kind is None:
+        findings.append("baseline.module_contract.task_kind must be Training or Processing")
+    elif declared_kind != task_kind:
+        findings.append("baseline.module_contract.task_kind must match the requested task kind")
+    template = value["template"]
+    if not isinstance(template, dict) or set(template) != {"path", "sha256"}:
+        findings.append("baseline.module_contract.template requires exactly path and sha256")
+    elif (not isinstance(template["path"], str)
+          or not template["path"].startswith(_MODULE_TEMPLATE_PREFIX)
+          or not template["path"].endswith(".py") or "\\" in template["path"]
+          or any(part in {"", ".", ".."} for part in template["path"].split("/"))
+          or not _module_sha256(template["sha256"])):
+        findings.append("baseline.module_contract.template must pin one raw .py file and its sha256")
+    if _module_editable_names(value["editable_files"]) is None:
+        findings.append("baseline.module_contract.editable_files must list unique declared filenames "
+                        "with workload.py plus flat source/<identifier>.py helpers, at most "
+                        f"{MODULE_CONTRACT_MAX_FILES} files")
+    per_file, total = value["max_file_bytes"], value["max_total_bytes"]
+    if (type(per_file) is not int or not 1 <= per_file <= MODULE_CONTRACT_GLOBAL_MAX_FILE_BYTES
+            or type(total) is not int or not 1 <= total <= MODULE_CONTRACT_GLOBAL_MAX_TOTAL_BYTES
+            or per_file > total):
+        findings.append("baseline.module_contract.max_file_bytes/max_total_bytes must be positive "
+                        "integers within the existing local bundle bounds")
+    run_config = value["run_config"]
+    if not isinstance(run_config, dict) or not run_config or len(run_config) > 32:
+        findings.append("baseline.module_contract.run_config must be a non-empty declared object")
+    else:
+        for key, item in sorted(run_config.items()):
+            if not isinstance(key, str) or not key.isidentifier() or type(item) not in (str, int, float, bool):
+                findings.append("baseline.module_contract.run_config." + str(key) + " must be a declared scalar")
+                break
+        if type(run_config.get("synthetic_data")) is not bool:
+            findings.append("baseline.module_contract.run_config.synthetic_data must be an owner-declared boolean")
+    preflight = value["preflight"]
+    if not isinstance(preflight, dict) or set(preflight) - {"enabled", "scope", "rows"}:
+        findings.append("baseline.module_contract.preflight supports only enabled, scope and rows")
+    else:
+        if preflight.get("enabled") is not True:
+            findings.append("baseline.module_contract.preflight.enabled must be true for a custom module")
+        if _module_text(preflight.get("scope"), 240) is None:
+            findings.append("baseline.module_contract.preflight.scope must describe the bounded preflight")
+        rows = preflight.get("rows")
+        if rows is not None and (type(rows) is not int or not 1 <= rows <= 1_000):
+            findings.append("baseline.module_contract.preflight.rows must be a bounded positive integer")
+    if _module_result_schema(value["result_schema"], declared_kind or "") is None:
+        findings.append("baseline.module_contract.result_schema must declare this task kind's existing "
+                        "result contract shape")
+    if _module_dependencies(value["dependencies"]) is None:
+        findings.append("baseline.module_contract.dependencies must list only existing "
+                        "name/version/wheel_path/sha256 local wheels")
+    return findings
+
+
+def normalize_module_contract(value: Any, *, task_kind: str) -> dict[str, Any]:
+    """Return the immutable normalized contract, or raise the exact owner-facing findings."""
+    findings = module_contract_findings(value, task_kind=task_kind)
+    if findings:
+        raise ResearchOutputValidationError(
+            "owner", "invalid_module_contract", "baseline.module_contract",
+            expected_type="complete baseline.module_contract", actual_type=findings[0],
+        )
+    template = value["template"]
+    preflight = value["preflight"]
+    normalized: dict[str, Any] = {
+        "version": MODULE_CONTRACT_VERSION,
+        "recipe": value["recipe"],
+        "task_kind": _MODULE_TASK_KINDS[value["task_kind"]],
+        "template": {"path": template["path"], "sha256": template["sha256"]},
+        "editable_files": _module_editable_names(value["editable_files"]),
+        "max_file_bytes": value["max_file_bytes"],
+        "max_total_bytes": value["max_total_bytes"],
+        "run_config": {key: value["run_config"][key] for key in sorted(value["run_config"])},
+        "preflight": {"enabled": True, "scope": preflight["scope"],
+                      "rows": preflight.get("rows", 5)},
+        "result_schema": _module_result_schema(value["result_schema"], _MODULE_TASK_KINDS[value["task_kind"]]),
+        "dependencies": _module_dependencies(value["dependencies"]),
+        "synthetic_data": value["run_config"]["synthetic_data"],
+    }
+    normalized["contract_sha256"] = module_contract_sha256(normalized)
+    return normalized
+
+
+def module_contract_sha256(contract: dict[str, Any]) -> str:
+    """Canonical digest over everything the owner declared, minus the digest itself."""
+    declared = {key: item for key, item in contract.items() if key != "contract_sha256"}
+    return hashlib.sha256(json.dumps(declared, sort_keys=True, separators=(",", ":"),
+                                     allow_nan=False).encode()).hexdigest()
+
+
+def proposal_helper_names(contract: dict[str, Any]) -> list[str]:
+    """The declared helper files (everything except the mandatory root workload.py)."""
+    return [name for name in contract["editable_files"] if name != "workload.py"]
+
+
+def proposal_files_from_diff(diff: bytes, names: list[str]) -> dict[str, bytes]:
+    """Split one canonical proposal snapshot back into its exact declared files.
+
+    The split is anchored on the declared names, so an ambiguous body can never be
+    read as another file: the caller re-derives the canonical snapshot from the
+    parsed mapping and refuses anything that does not round-trip byte for byte.
+    """
+    text = diff.decode("utf-8")
+    ordered = ["workload.py"] + [name for name in names if name != "workload.py"]
+    markers = [f"FILE {name}\n" for name in ordered]
+    if not all(marker in text for marker in markers):
+        raise ResearchOutputValidationError(
+            "coder", "invalid_proposal_diff", "$.files",
+            expected_type="declared proposal file markers", actual_type="missing declared file",
+        )
+    files: dict[str, bytes] = {}
+    for index, (name, marker) in enumerate(zip(ordered, markers)):
+        start = text.index(marker) + len(marker)
+        if index + 1 < len(ordered):
+            end = text.index(markers[index + 1], start)
+            body = text[start:end]
+            body = body[:-1] if body.endswith("\n") else body
+        else:
+            body = text[start:]
+        files[name] = body.encode("utf-8")
+    return files
 
 
 def parse_research_output(role: str, text: str) -> dict[str, Any]:

@@ -45,20 +45,30 @@ class LocalBundleStore:
                              result_envelope_present=(root/"output"/"result.json").is_file())
     def create(self,run_id,spec):
         expected=spec.get("source_sha256")
-        proposal_source=None;proposal_dataset=None
+        proposal_source=None;proposal_dataset=None;proposal_helpers=None
         proposal=spec.get("research_proposal")
+        module_contract=spec.get("module_contract") if isinstance(spec.get("module_contract"),dict) else None
         # A resumed proposal is rebuilt from its frozen parent bundle, so the live
         # proposal directory is never read again and later edits cannot leak in.
         if proposal is not None and not spec.get("resume_bundle_ref"):
             if self.proposal_inputs is None or not isinstance(proposal,dict):
                 raise ValueError("Research proposal inputs are unavailable")
-            files=self.proposal_inputs.read_proposal(proposal.get("request_id"))
+            if module_contract is None:
+                files=self.proposal_inputs.read_proposal(proposal.get("request_id"))
+            else:
+                helper_paths=tuple(name for name in module_contract["editable_files"]
+                                   if name!="workload.py")
+                files=self.proposal_inputs.read_proposal(proposal.get("request_id"),
+                                                        helper_paths=helper_paths)
+            declared={"workload.py":files.source}
+            declared.update(files.helpers)
             if (spec.get("source_files") != [] or sha256(files.source)!=expected
                     or sha256(files.source)!=proposal.get("source_sha256")
                     or sha256(files.diff)!=proposal.get("diff_sha256")
-                    or files.diff!=canonical_proposal_diff({"workload.py":files.source})):
+                    or files.diff!=canonical_proposal_diff(declared)):
                 raise ValueError("Saved proposal source or diff changed after approval")
             proposal_source=files.source
+            proposal_helpers=dict(files.helpers) or None
             if spec.get("data_path"):
                 proposal_dataset=self.proposal_inputs.read_dataset(spec["data_path"])
                 if (sha256(proposal_dataset)!=spec.get("data_path_sha256")
@@ -69,7 +79,8 @@ class LocalBundleStore:
                 # hash pin while declaring no real pinned dataset path.
                 raise ValueError("Explicitly synthetic proposal execution cannot pin dataset bytes")
         bundle,digest=create_bundle(self.artifact_root,run_id,spec,project_root=self.project_root,
-                                    proposal_source=proposal_source,proposal_dataset=proposal_dataset)
+                                    proposal_source=proposal_source,proposal_dataset=proposal_dataset,
+                                    proposal_helpers=proposal_helpers)
         if digest is None or not expected:raise ValueError("Bundle source pin is missing")
         pinned=[]
         for path in sorted(bundle.rglob("*")):

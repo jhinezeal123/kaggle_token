@@ -12,7 +12,9 @@ from urllib.parse import parse_qsl, urlsplit
 
 from agent_platform.ports.agent_runtime import AgentRuntime, RuntimeCancelled, RuntimePermissionRequired, RuntimeProgress, RuntimeRequest
 from agent_platform.ports.research_outputs import (EDITABLE_WORKLOAD_RUNNER_REFERENCE, TRAINING_WORKLOAD_RUNNER_REFERENCE,
-    ResearchOutputValidationError, parse_research_output, research_role_instruction, validate_editable_workload_files)
+    ResearchOutputValidationError, module_contract_findings, module_contract_sha256, normalize_module_contract,
+    parse_research_output, proposal_files_from_diff, proposal_helper_names, research_role_instruction,
+    validate_editable_workload_files)
 from agent_platform.ports.research_proposals import ResearchProposalInputs, canonical_proposal_diff
 from agent_platform.ports.errors import PermissionDeniedError
 
@@ -178,19 +180,36 @@ class ResearchService:
             raise ValueError("Saved proposal report is not an unexecuted Processing proposal")
         if report.get("official_score") not in (None, False):
             raise ValueError("Processing proposal report cannot claim an official score")
-        if request.get("files") != ["workload.py"]:
-            raise ValueError("Processing proposal must contain only its validated workload module")
-        files = self.proposal_inputs.read_proposal(request_id)
+        contract=request.get("module_contract") if isinstance(request.get("module_contract"),dict) else None
+        declared_files=list(contract["editable_files"]) if contract is not None else ["workload.py"]
+        if sorted(request.get("files") or []) != sorted(declared_files):
+            raise ValueError("Processing proposal must contain exactly its declared editable files")
+        if contract is None:
+            files = self.proposal_inputs.read_proposal(request_id)
+            declared = {"workload.py": files.source}
+        else:
+            helper_paths=tuple(proposal_helper_names(contract))
+            files=(self.proposal_inputs.read_proposal(request_id, helper_paths=helper_paths)
+                   if helper_paths else self.proposal_inputs.read_proposal(request_id))
+            declared = {"workload.py": files.source}
+            declared.update(files.helpers)
+            if set(declared) != set(contract["editable_files"]):
+                raise ValueError("Saved proposal files do not match the declared editable files")
+            if any(len(content) > contract["max_file_bytes"] for content in declared.values()):
+                raise ValueError("Saved proposal file exceeds its declared per-file byte cap")
+            if sum(len(content) for content in declared.values()) > contract["max_total_bytes"]:
+                raise ValueError("Saved proposal files exceed their declared total byte cap")
         if hashlib.sha256(files.diff).hexdigest() != report.get("diff_sha256"):
             raise ValueError("Saved proposal diff changed after validation")
-        if files.diff != canonical_proposal_diff({"workload.py": files.source}):
+        if files.diff != canonical_proposal_diff(declared):
             raise ValueError("Saved proposal diff is not the canonical source snapshot")
         if (hashlib.sha256(files.diff).hexdigest() != report.get("diff_sha256")
                 or report.get("diff_sha256") != request.get("diff_sha256")):
             raise ValueError("Saved proposal diff hash does not match the request record")
         try:
-            validate_editable_workload_files({"workload.py": files.source})
-            compile(files.source, "workload.py", "exec")
+            validate_editable_workload_files(declared, contract)
+            for relative, content in declared.items():
+                compile(content, relative, "exec")
         except (ResearchOutputValidationError, SyntaxError, UnicodeDecodeError) as exc:
             raise ValueError("Saved proposal source no longer passes the bounded static workload checks") from exc
         source_digest = hashlib.sha256(files.source).hexdigest()
@@ -198,21 +217,30 @@ class ResearchService:
         if not isinstance(run_config, dict):
             raise ValueError("Baseline run configuration is invalid")
         config_bytes = json.dumps(run_config, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-        result_schema = {
+        result_schema = contract["result_schema"] if contract is not None else {
             "kind": "etc-task-output", "task_subtype": "Processing",
             "required_artifact_kinds": ["dataset", "summary", "report"],
             "required_payload_fields": ["rows", "synthetic"],
             "required_payload_types": {"rows": "integer", "synthetic": "boolean"},
             "metrics_allowed": False,
         }
+        custom_spec = {} if contract is None else {
+            "module_contract": contract, "module_contract_sha256": contract["contract_sha256"],
+        }
         return {
-            "recipe": "etc.processing_csv",
+            "recipe": contract["recipe"] if contract is not None else "etc.processing_csv",
             "source_path": f"research-proposals/{request_id}/workload.py",
             "source_sha256": source_digest,
-            "source_files": [], "source_hashes": {}, "dependencies": [],
+            "source_files": [],
+            "source_hashes": ({} if contract is None else {
+                name: hashlib.sha256(content).hexdigest()
+                for name, content in declared.items() if name != "workload.py"}),
+            "dependencies": ([] if contract is None else
+                             [dict(item) for item in contract["dependencies"]]),
             "workspace_id": self.workspace_id, "experiment_id": experiment_id,
             "notebook_type": "ETC", "task_subtype": "Processing",
-            "config": run_config, "evaluation": {}, "baseline": current.get("baseline", {}),
+            "config": (run_config if contract is None else {**run_config, **contract["run_config"]}),
+            "evaluation": {}, "baseline": current.get("baseline", {}),
             "data_spec": data_spec, "data_path": current_data["path"], "data_path_sha256": digest,
             "result_schema": result_schema, "preflight": True,
             "timeout_seconds": 60, "max_output_bytes": 262_144,
@@ -226,6 +254,7 @@ class ResearchService:
                 "diff_sha256": report["diff_sha256"], "source_sha256": source_digest,
                 "data_sha256": digest,
             },
+            **custom_spec,
         }
 
     @staticmethod
@@ -233,6 +262,8 @@ class ResearchService:
         pin = {"baseline_id": request.get("baseline_id"), "data": request.get("data_spec"),
                "evaluation": None, "task_kind": "Processing", "mode": "processing_only",
                "autonomy": request.get("autonomy"), "budget": request.get("budget") or {}}
+        if request.get("module_contract") is not None:
+            pin["module_contract"] = request["module_contract"]
         return hashlib.sha256(json.dumps(pin, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
     def _training_execution_spec(self, request_id: str, actor_id: str, experiment_id: str,
@@ -251,8 +282,10 @@ class ResearchService:
                 or request.get("metrics_allowed") is not True
                 or not isinstance(evaluation, dict) or not evaluation):
             raise ValueError("Only a completed propose-only Training request with a pinned evaluation contract can be launched")
-        if request.get("files") != ["workload.py"]:
-            raise ValueError("Training proposal must contain only its validated workload module")
+        contract=request.get("module_contract") if isinstance(request.get("module_contract"),dict) else None
+        declared_files=list(contract["editable_files"]) if contract is not None else ["workload.py"]
+        if sorted(request.get("files") or []) != sorted(declared_files):
+            raise ValueError("Training proposal must contain exactly its declared editable files")
         data_spec = request.get("data_spec")
         if not isinstance(data_spec, dict):
             raise ValueError("Training proposal data scope is invalid")
@@ -261,14 +294,18 @@ class ResearchService:
         if data_spec.get("notebook_type") not in (None, "TRAINING"):
             raise ValueError("Training proposal data declaration must not declare another notebook type: " + repr(data_spec.get("notebook_type")))
         requested_pins = sorted(key for key in _TRAINING_DATA_REJECT_KEYS if data_spec.get(key) not in (None, "", [], {}))
-        if requested_pins:
+        if requested_pins and contract is None:
             raise ValueError("Training proposal execution is explicitly synthetic and cannot pin a dataset path or expected outputs: " + ", ".join(requested_pins))
-        if experiment_config.get("recipe") != _TRAINING_RECIPE:
-            raise ValueError("Training proposal requires the pinned " + _TRAINING_RECIPE + " baseline recipe")
-        if experiment_config.get("source_files") or experiment_config.get("source_hashes"):
-            raise ValueError("Training proposal execution cannot pin additional source modules")
-        if experiment_config.get("dependencies"):
-            raise ValueError("Training proposal execution cannot pin dependency wheels")
+        if contract is not None and not (isinstance(data_spec.get("sha256"),str)
+                and re.fullmatch(r"[a-f0-9]{64}",data_spec["sha256"])):
+            raise ValueError("Custom Training proposal requires its own pinned dataset hash")
+        if contract is None:
+            if experiment_config.get("recipe") != _TRAINING_RECIPE:
+                raise ValueError("Training proposal requires the pinned " + _TRAINING_RECIPE + " baseline recipe")
+            if experiment_config.get("source_files") or experiment_config.get("source_hashes"):
+                raise ValueError("Training proposal execution cannot pin additional source modules")
+            if experiment_config.get("dependencies"):
+                raise ValueError("Training proposal execution cannot pin dependency wheels")
         current = self.workbench.config()
         current_evaluation = current.get("evaluation")
         if not isinstance(current_evaluation, dict) or not current_evaluation:
@@ -294,9 +331,18 @@ class ResearchService:
         if current_data.get("notebook_type") not in (None, "TRAINING"):
             raise ValueError("Workspace data declaration must not declare another notebook type: " + repr(current_data.get("notebook_type")))
         current_pins = sorted(key for key in _TRAINING_DATA_REJECT_KEYS if current_data.get(key) not in (None, "", [], {}))
-        if current_pins:
+        if current_pins and contract is None:
             raise ValueError("Training proposal execution is explicitly synthetic; the workspace cannot pin a dataset path or expected outputs: " + ", ".join(current_pins))
-        if current_data != data_spec:
+        if contract is not None:
+            if not isinstance(current_data.get("path"),str) or not current_data["path"]:
+                raise ValueError("Custom Training proposal requires a pinned workspace dataset path")
+            data_bytes = self.proposal_inputs.read_dataset(current_data["path"])
+            if hashlib.sha256(data_bytes).hexdigest() != data_spec["sha256"]:
+                raise ValueError("Workspace dataset bytes differ from the approved Training data pin")
+            version = current_data.get("version")
+            if version is not None and version not in {data_spec["sha256"], "sha256:" + data_spec["sha256"]}:
+                raise ValueError("Custom Training proposal dataset version is not pinned")
+        if contract is None and current_data != data_spec:
             raise ValueError("Workspace data scope changed after the Training proposal was pinned")
         if request.get("context_sha256") != self._training_context_hash(request):
             raise ValueError("Research request context pins are inconsistent")
@@ -312,50 +358,86 @@ class ResearchService:
             raise ValueError("Saved proposal report is not an unexecuted Training proposal")
         if report.get("official_score") not in (None, False):
             raise ValueError("Training proposal report cannot claim an official score")
-        files = self.proposal_inputs.read_proposal(request_id)
+        if contract is None:
+            files = self.proposal_inputs.read_proposal(request_id)
+            declared = {"workload.py": files.source}
+        else:
+            helper_paths=tuple(proposal_helper_names(contract))
+            files=(self.proposal_inputs.read_proposal(request_id, helper_paths=helper_paths)
+                   if helper_paths else self.proposal_inputs.read_proposal(request_id))
+            declared = {"workload.py": files.source}
+            declared.update(files.helpers)
+            if set(declared) != set(contract["editable_files"]):
+                raise ValueError("Saved proposal files do not match the declared editable files")
+            if any(len(content) > contract["max_file_bytes"] for content in declared.values()):
+                raise ValueError("Saved proposal file exceeds its declared per-file byte cap")
+            if sum(len(content) for content in declared.values()) > contract["max_total_bytes"]:
+                raise ValueError("Saved proposal files exceed their declared total byte cap")
         if (hashlib.sha256(files.diff).hexdigest() != report.get("diff_sha256")
                 or report.get("diff_sha256") != request.get("diff_sha256")):
             raise ValueError("Saved proposal diff hash does not match the request record")
-        if files.diff != canonical_proposal_diff({"workload.py": files.source}):
+        if files.diff != canonical_proposal_diff(declared):
             raise ValueError("Saved proposal diff is not the canonical source snapshot")
         try:
-            validate_editable_workload_files({"workload.py": files.source})
-            compile(files.source, "workload.py", "exec")
+            validate_editable_workload_files(declared, contract)
+            for relative, content in declared.items():
+                compile(content, relative, "exec")
         except (ResearchOutputValidationError, SyntaxError, UnicodeDecodeError) as exc:
             raise ValueError("Saved proposal source no longer passes the bounded static workload checks") from exc
         run_config = experiment_config.get("run_config", {})
         if not isinstance(run_config, dict):
             raise ValueError("Baseline run configuration is invalid")
-        unsupported = sorted(set(run_config) - _TRAINING_CONFIG_KEYS)
-        if unsupported:
-            raise ValueError("Baseline run configuration has unsupported Training options: " + ", ".join(unsupported))
-        steps = run_config.get("steps", 40)
-        seed = run_config.get("seed", current_evaluation["seed"])
-        rate = run_config.get("learning_rate", 0.08)
-        delay = run_config.get("step_delay_seconds", 0)
-        if type(steps) is not int or not 1 <= steps <= 200:
-            raise ValueError("Training steps must be an integer between 1 and 200 for this bounded local CPU checkpoint")
-        if type(seed) is not int or not 0 <= seed <= 2_147_483_647:
-            raise ValueError("Training seed must be a bounded integer")
-        if type(rate) not in (int, float) or not math.isfinite(float(rate)) or not 0 < float(rate) <= 1:
-            raise ValueError("Training learning_rate must be a finite number above 0 and at most 1")
-        if type(delay) not in (int, float) or not math.isfinite(float(delay)) or not 0 <= float(delay) <= 0.5:
-            raise ValueError("Training step_delay_seconds must be a number between 0 and 0.5")
+        if contract is None:
+            unsupported = sorted(set(run_config) - _TRAINING_CONFIG_KEYS)
+            if unsupported:
+                raise ValueError("Baseline run configuration has unsupported Training options: " + ", ".join(unsupported))
+            steps = run_config.get("steps", 40)
+            seed = run_config.get("seed", current_evaluation["seed"])
+            rate = run_config.get("learning_rate", 0.08)
+            delay = run_config.get("step_delay_seconds", 0)
+            if type(steps) is not int or not 1 <= steps <= 200:
+                raise ValueError("Training steps must be an integer between 1 and 200 for this bounded local CPU checkpoint")
+            if type(seed) is not int or not 0 <= seed <= 2_147_483_647:
+                raise ValueError("Training seed must be a bounded integer")
+            if type(rate) not in (int, float) or not math.isfinite(float(rate)) or not 0 < float(rate) <= 1:
+                raise ValueError("Training learning_rate must be a finite number above 0 and at most 1")
+            if type(delay) not in (int, float) or not math.isfinite(float(delay)) or not 0 <= float(delay) <= 0.5:
+                raise ValueError("Training step_delay_seconds must be a number between 0 and 0.5")
+        else:
+            # The declared custom Training contract replaces the built-in synthetic
+            # step configuration; the owner's run_config is part of the frozen digest.
+            run_config = {**run_config, **contract["run_config"]}
         source_digest = hashlib.sha256(files.source).hexdigest()
+        custom = contract is not None
+        data_digest = data_spec["sha256"] if custom else None
+        custom_schema = {} if not custom else {
+            "kind": "registered-training-metric", "required_artifact_kinds": ["report"],
+            **({"checkpoint_validation": contract["result_schema"]["checkpoint_validation"]}
+               if contract["result_schema"].get("checkpoint_validation") else {}),
+        }
         return {
-            "recipe": _TRAINING_RECIPE,
+            "recipe": contract["recipe"] if custom else _TRAINING_RECIPE,
             "source_path": f"research-proposals/{request_id}/workload.py",
             "source_sha256": source_digest,
-            "source_files": [], "source_hashes": {}, "dependencies": [],
+            "source_files": [],
+            "source_hashes": ({} if not custom else {
+                name: hashlib.sha256(content).hexdigest()
+                for name, content in declared.items() if name != "workload.py"}),
+            "dependencies": ([] if not custom else [dict(item) for item in contract["dependencies"]]),
             "workspace_id": self.workspace_id, "experiment_id": experiment_id,
             "notebook_type": "TRAINING", "task_subtype": "Training",
-            "config": {"steps": steps, "seed": seed, "learning_rate": float(rate), "step_delay_seconds": float(delay)},
+            "config": ({"steps": steps, "seed": seed, "learning_rate": float(rate),
+                        "step_delay_seconds": float(delay)} if not custom else dict(run_config)),
             "evaluation": current_evaluation, "baseline": current.get("baseline", {}),
-            "data_spec": data_spec, "data_path": None, "data_path_sha256": None,
-            "result_schema": {"kind": "registered-training-metric", "metric": current_evaluation["metric"],
-                              "version": current_evaluation["version"], "direction": current_evaluation["direction"],
-                              "required_artifact_kinds": ["checkpoint", "report"],
-                              "checkpoint_validation": _TRAINING_CHECKPOINT_VALIDATION},
+            "data_spec": data_spec,
+            "data_path": (current_data["path"] if custom else None), "data_path_sha256": data_digest,
+            "result_schema": ({"kind": "registered-training-metric", "metric": current_evaluation["metric"],
+                               "version": current_evaluation["version"], "direction": current_evaluation["direction"],
+                               "required_artifact_kinds": ["checkpoint", "report"],
+                               "checkpoint_validation": _TRAINING_CHECKPOINT_VALIDATION} if not custom else
+                              {**custom_schema, "metric": current_evaluation["metric"],
+                               "version": current_evaluation["version"],
+                               "direction": current_evaluation["direction"]}),
             "preflight": True, "timeout_seconds": 60, "max_output_bytes": 262_144,
             "target_runtime": None,
             "baseline_experiment_config_sha256": hashlib.sha256(
@@ -365,8 +447,10 @@ class ResearchService:
                 "request_id": request_id, "approved_by": actor_id,
                 "context_sha256": request["context_sha256"],
                 "diff_sha256": report["diff_sha256"], "source_sha256": source_digest,
-                "data_sha256": None,
+                "data_sha256": data_digest,
             },
+            **({} if not custom else {"module_contract": contract,
+                                      "module_contract_sha256": contract["contract_sha256"]}),
         }
 
     @staticmethod
@@ -375,6 +459,8 @@ class ResearchService:
                "evaluation": request.get("evaluation"), "task_kind": "TRAINING",
                "mode": "measured_evaluation", "autonomy": request.get("autonomy"),
                "budget": request.get("budget") or {}}
+        if request.get("module_contract") is not None:
+            pin["module_contract"] = request["module_contract"]
         return hashlib.sha256(json.dumps(pin, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
     def selects_authorized_runtime(self, agent_profile, runtime_kind):
@@ -415,6 +501,34 @@ class ResearchService:
         baseline=baseline_id or config.get("baseline",{}).get("experiment_id","")
         data=data_spec or config.get("data",{})
         eval_spec=evaluation or config.get("evaluation",{})
+        # One owner-declared custom module contract, selected deterministically from
+        # the existing baseline JSON section. An absent key changes nothing; a
+        # present but incomplete/invalid key selects custom mode and parks the
+        # request in WAITING_USER before any agent runtime, bundle, run or job.
+        baseline_section=config.get("baseline") if isinstance(config.get("baseline"),dict) else {}
+        contract=None;contract_findings=[]
+        if "module_contract" in baseline_section:
+            contract_findings=module_contract_findings(baseline_section.get("module_contract"),task_kind=task_kind)
+            if not contract_findings:
+                contract=normalize_module_contract(baseline_section["module_contract"],task_kind=task_kind)
+        if contract is not None:
+            # The declared contract is only usable when the owner template bytes can be
+            # read from the managed workloads tree of this checkout and match the pinned
+            # digest. A port that cannot provide them parks the request instead of
+            # falling back to any other concrete filesystem path.
+            reader=getattr(self.proposal_inputs,"read_workload_module",None)
+            template_bytes=None
+            if not callable(reader):
+                contract_findings=["baseline.module_contract.template is not readable: the configured proposal input port provides no read_workload_module"]
+            else:
+                try:
+                    template_bytes=reader(contract["template"]["path"])
+                except (ValueError,OSError) as exc:
+                    contract_findings=["baseline.module_contract.template is not readable from the managed workloads tree: "+type(exc).__name__]
+                if template_bytes is not None and hashlib.sha256(template_bytes).hexdigest()!=contract["template"]["sha256"]:
+                    contract_findings=["baseline.module_contract.template.sha256 does not match the managed template bytes"]
+            if contract_findings:
+                contract=None
         for spec in (data,eval_spec):
             serialized=json.dumps(spec,allow_nan=False) if isinstance(spec,dict) else ""
             if not isinstance(spec,dict) or len(serialized)>100_000 or _has_sensitive_field(spec) or _SECRET_TEXT.search(serialized):
@@ -441,14 +555,23 @@ class ResearchService:
         selected=self.selects_authorized_runtime(agent_profile,runtime_kind)
         if not selected:required["installed_cli_or_runtime_authorization"]=False
         missing=[name for name,ok in required.items() if not ok]
+        if contract_findings:
+            # An owner contract that is incomplete, invalid or uncorroborated is a
+            # missing owner action: it parks this request durably before the planner,
+            # the bundle, the run or any job exists.
+            missing=missing+list(contract_findings)
         mode="processing_only" if processing else "measured_evaluation"
         pin={"baseline_id":baseline,"data":data,"evaluation":None if processing else eval_spec,
              "task_kind":task_kind,"mode":mode,"autonomy":autonomy,"budget":budget or {}}
+        if contract is not None:
+            pin["module_contract"]=contract
         context_sha=hashlib.sha256(json.dumps(pin,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
         details={"runtime_kind":runtime_kind,"model_endpoint":endpoint,"credential_env_name":credential_env,
                  "budget":budget or {},"autonomy":autonomy,"baseline_id":baseline,"data_spec":data,
                  "evaluation":None if processing else eval_spec,"metrics_allowed":not processing,
-                 "context_sha256":context_sha,"missing_items":missing,
+                 "context_sha256":context_sha,"missing_items":(missing+contract_findings),
+                 "module_contract":contract,
+                 "module_contract_sha256":(contract or {}).get("contract_sha256"),
                  "comparability":"UNVERIFIED","report":None}
         stage_rows=[("validate_request","SUCCEEDED","Task contract validated"),
                     ("pin_context","SUCCEEDED",f"Baseline/data/evaluation scope pinned ({context_sha[:12]})"),
@@ -458,7 +581,10 @@ class ResearchService:
         if created.get("_idempotent_replay"):
             return created
         if missing:
-            owner_action=("Owner must opt in to the local Codex profile in .env.platform with AGENT_CODEX_CLI_ENABLED=true, AGENT_CODEX_MODEL=gpt-6-luna and AGENT_CODEX_REASONING_EFFORT=max, then restart the coordinator. "
+            if contract_findings:
+                owner_action=("Owner must complete or remove baseline.module_contract in the workspace baseline JSON "
+                              "before any agent run: "+"; ".join(contract_findings))
+            owner_action=owner_action if contract_findings else ("Owner must opt in to the local Codex profile in .env.platform with AGENT_CODEX_CLI_ENABLED=true, AGENT_CODEX_MODEL=gpt-6-luna and AGENT_CODEX_REASONING_EFFORT=max, then restart the coordinator. "
                           "The local default cap is 5 minutes and 0 repairs; pin baseline/data/evaluation and resubmit explicitly." if agent_profile=="codex-local" else
                           "Owner must configure and authorize a local agent CLI profile or API runtime; select the profile and model endpoint; set budget/autonomy; pin baseline, dataset and evaluation. For Processing, define expected outputs instead of a score.")
             return self.workbench.update_request_progress(self.workspace_id,created["id"],status="WAITING_USER",
@@ -504,6 +630,27 @@ class ResearchService:
                                  "helper_python_modules":"source/*.py",
                                  "run_result":{"measurements":"empty for ETC; only registered values for TRAINING",
                                      "artifacts":"list of required output files under context['output_dir']"}}}
+                contract=req.get("module_contract") if isinstance(req.get("module_contract"),dict) else None
+                if contract is not None:
+                    if self.proposal_inputs is None:
+                        raise ValueError("Research proposal inputs are unavailable")
+                    template_bytes=self.proposal_inputs.read_workload_module(contract["template"]["path"])
+                    if hashlib.sha256(template_bytes).hexdigest()!=contract["template"]["sha256"]:
+                        raise ValueError("Declared template bytes do not match the pinned owner contract")
+                    code_prompt["editable_workload"]={"path":"workload.py",
+                        "declared_files":list(contract["editable_files"]),
+                        "entrypoints":["preflight(context)","run(context)"],
+                        "template_source_utf8":template_bytes.decode("utf-8")}
+                    code_prompt["module_contract"]={"recipe":contract["recipe"],
+                        "task_kind":contract["task_kind"],
+                        "editable_files":list(contract["editable_files"]),
+                        "max_file_bytes":contract["max_file_bytes"],
+                        "max_total_bytes":contract["max_total_bytes"],
+                        "run_config":dict(contract["run_config"]),
+                        "preflight":dict(contract["preflight"]),
+                        "result_schema":dict(contract["result_schema"]),
+                        "dependencies":[item["name"] for item in contract["dependencies"]],
+                        "contract_sha256":contract["contract_sha256"]}
                 if req["task_kind"]=="Processing":
                     code_prompt["runner_contract"]=EDITABLE_WORKLOAD_RUNNER_REFERENCE
                 elif req["task_kind"]=="TRAINING":
@@ -516,7 +663,7 @@ class ResearchService:
                     target=(source/relative).resolve()
                     if source not in target.parents or target.is_symlink() or not target.parent.resolve().is_relative_to(source):raise ValueError("Agent diff contains an unsafe path")
                 try:
-                    validate_editable_workload_files(changes)
+                    validate_editable_workload_files(changes,contract)
                     for relative,content in changes.items():
                         compile(content,relative,"exec")
                 except ResearchOutputValidationError as exc:
