@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import tempfile
 import time
 import uuid
 
@@ -13,6 +14,8 @@ import pytest
 from agent_platform.apps.bootstrap import Platform
 from agent_platform.apps.settings import Settings
 from agent_platform.domain.enums import RunStatus
+from agent_platform.infrastructure.kaggle_gate import KaggleLaunchGate
+from agent_platform.infrastructure.kaggle_notebook_env import KaggleNotebookEnv
 from agent_platform.infrastructure.persistence import backup as backup_module
 from agent_platform.infrastructure.persistence.backup import LocalBackup
 from agent_platform.infrastructure.persistence.coordinator_lock import CoordinatorLock
@@ -590,3 +593,252 @@ def test_restoring_a_v4_archive_preserves_recorded_grants(tmp_path):
     adapter.restore(backup_dir, destination)
     restored = WorkspaceAccountGrantStore(destination / "catalog.sqlite3")
     assert restored.list_grants(source["workspace"].id) == [granted]
+
+
+@pytest.fixture
+def short_root():
+    """Windows keeps a 260-character path ceiling and the Kaggle journal names are long."""
+    root = Path(tempfile.mkdtemp(prefix="kb-"))
+    try:
+        yield root
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def _kaggle_digest(value: dict) -> str:
+    return _sha(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
+
+
+def _add_kaggle_state(source, *, max_runs=1, enabled=True):
+    """Attach genuine-shape local Kaggle state: policy, one reservation and one package journal."""
+    data_dir = source["data_dir"]
+    run_id = source["run"].id
+    account_ref = "25520221_access_token.txt"
+    username = "cnghunhtrung"
+    attempt_id = "389b482a0edc4f47b0cfb1588db451f2"
+    bundle_root = data_dir / "artifacts" / run_id
+    manifest_sha = _sha((bundle_root / "manifest.json").read_bytes())
+    slug = f"{username}/ailab-{run_id[4:]}"
+    policy = {
+        "version": 1, "enabled": enabled, "launch_authorized": enabled, "account_ref": account_ref,
+        "username": username, "private": True, "target_python": "3.13.15", "accelerator": "CPU",
+        "data_scope": "synthetic-only", "max_runs": max_runs, "max_runtime_seconds": 900,
+        "max_package_bytes": 1_000_000, "allowed_competitions": [], "allowed_datasets": [],
+    }
+    (data_dir / "kaggle-smoke-policy.json").write_text(
+        json.dumps(policy, sort_keys=True, indent=2), encoding="utf-8")
+    (data_dir / "kaggle-verified-identity.json").write_text(json.dumps(
+        {"account_ref": account_ref, "credential_sha256": "d" * 64, "username": username,
+         "verified_at": "2026-10-04T04:20:06.825164+00:00"}, sort_keys=True), encoding="utf-8")
+    (data_dir / "kaggle-runtime-profile.json").write_text(json.dumps(
+        {"account_ref": account_ref, "run_id": run_id, "manifest_sha256": manifest_sha,
+         "username": username, "version": 1, "python": "3.13.15"}, sort_keys=True), encoding="utf-8")
+    reservations = data_dir / "kaggle-smoke-reservations"
+    reservations.mkdir()
+    reservation_path = reservations / f"{hashlib.sha256(account_ref.encode()).hexdigest()}.json.{run_id}.json"
+    reservation_path.write_text(json.dumps(
+        {"account_ref": account_ref, "username": username, "run_id": run_id, "policy_version": 1,
+         "kind": "smoke", "manifest_sha256": manifest_sha, "source_sha256": "e" * 64,
+         "kernel_slug": slug}, sort_keys=True), encoding="utf-8")
+    attempt_root = data_dir / "kaggle-packages" / attempt_id
+    attempt_root.mkdir(parents=True)
+    kernel = b'{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}\n'
+    package_path = attempt_root / "kernel.ipynb"
+    package_path.write_bytes(kernel)
+    handle = {
+        "adapter": "kaggle-v1", "attempt_id": attempt_id, "run_id": run_id, "account_ref": account_ref,
+        "username": username, "slug": slug, "new_title": f"ailab-{run_id[4:]}",
+        "bundle_ref": str(bundle_root.resolve()), "manifest_sha256": manifest_sha,
+        "archive_sha256": "f" * 64, "package_path": str(package_path.resolve()),
+        "package_sha256": _sha(kernel), "private": True,
+        "checkpoint_capability": "POST_TERMINAL_ONLY", "logs_capability": "PAGINATED_REPLAY",
+        "actual_ref": None, "kernel_id": None, "session_id": None, "version": None,
+    }
+    intent = dict(handle)
+    intent["intent_sha256"] = _kaggle_digest(intent)
+    (attempt_root / "intent.json").write_text(
+        json.dumps(intent, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+    receipt = {"version": 1, "script_version_id": 216340773, "kernel_id": 136982660,
+               "session_id": 355058895, "actual_ref": slug, "receipt_source_sha256": "a" * 64,
+               "intent_sha256": intent["intent_sha256"], "verified_at": "2026-10-04T05:19:36.434005+00:00"}
+    receipt["receipt_sha256"] = _kaggle_digest(receipt)
+    (attempt_root / "receipt.json").write_text(
+        json.dumps(receipt, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+    workspace_db = data_dir / "workspaces" / f"{source['workspace'].id}.sqlite3"
+    with closing(sqlite3.connect(workspace_db)) as db:
+        db.execute(
+            "UPDATE run_execution SET handle=? WHERE run_id=?",
+            (json.dumps({"handle": json.dumps(handle, sort_keys=True), "manifest_sha256": manifest_sha,
+                         "bundle_ref": str(bundle_root.resolve())}, sort_keys=True), run_id),
+        )
+        db.commit()
+    return {"account_ref": account_ref, "username": username, "attempt_id": attempt_id, "run_id": run_id,
+            "handle": handle, "receipt": receipt, "reservation_path": reservation_path,
+            "attempt_root": attempt_root, "manifest_sha256": manifest_sha}
+
+
+def _handle_from(workspace_db: Path, run_id: str):
+    with closing(sqlite3.connect(workspace_db)) as db:
+        raw = db.execute("SELECT handle FROM run_execution WHERE run_id=?", (run_id,)).fetchone()[0]
+    outer = json.loads(raw)
+    return outer, json.loads(outer["handle"])
+
+
+def test_restore_keeps_the_spent_kaggle_allowance_and_disables_the_launch_policy(short_root):
+    source = _make_source(short_root)
+    state = _add_kaggle_state(source, max_runs=1)
+    adapter = LocalBackup()
+    backup_dir = short_root / "b1"
+    adapter.backup(source["data_dir"], backup_dir)
+    manifest = json.loads((backup_dir / "manifest.json").read_text(encoding="utf-8"))
+    kinds = {item["kind"] for item in manifest["files"]}
+    assert {"kaggle_policy", "kaggle_identity", "kaggle_runtime_profile", "kaggle_reservation",
+            "kaggle_package_intent", "kaggle_package_receipt", "kaggle_package_kernel"} <= kinds
+    assert not {item["path"] for item in manifest["files"]} & {".env", "cookies.json", "unrelated.txt"}
+
+    destination = short_root / "r1"
+    restored = adapter.restore(backup_dir, destination)
+    kaggle = restored["kaggle_state"]
+    assert kaggle["policy_present"] is True and kaggle["policy_enabled"] is False
+    assert kaggle["policy_changed_fields"] == ["enabled", "launch_authorized"]
+    assert kaggle["retained_limits"]["max_runs"] == 1
+    assert kaggle["retained_limits"]["max_runtime_seconds"] == 900
+    assert kaggle["reservations_preserved"] == 1 and kaggle["packages_preserved"] == 1
+
+    policy = json.loads((destination / "kaggle-smoke-policy.json").read_text(encoding="utf-8"))
+    assert policy["enabled"] is False and policy["launch_authorized"] is False
+    assert policy["max_runs"] == 1 and policy["max_package_bytes"] == 1_000_000
+    assert policy["account_ref"] == state["account_ref"] and policy["private"] is True
+    restored_reservation = destination / "kaggle-smoke-reservations" / state["reservation_path"].name
+    assert restored_reservation.read_bytes() == state["reservation_path"].read_bytes()
+
+    gate = KaggleLaunchGate(destination, short_root)
+    assert gate.status(state["account_ref"])["enabled"] is False
+    # The one-use reservation travels with the archive, so the restored allowance is
+    # already spent and an explicit owner re-enable cannot recover or duplicate it.
+    assert gate._used(state["account_ref"]) == 1 == policy["max_runs"]
+    gate.path.write_text(json.dumps({**policy, "enabled": True, "launch_authorized": True},
+                                    sort_keys=True, indent=2), encoding="utf-8")
+    assert gate._used(state["account_ref"]) == 1
+    assert restored_reservation.read_bytes() == state["reservation_path"].read_bytes()
+
+
+def test_restored_kaggle_handle_resolves_inside_the_new_root_with_unchanged_identity(short_root):
+    source = _make_source(short_root)
+    state = _add_kaggle_state(source)
+    adapter = LocalBackup()
+    backup_dir = short_root / "b2"
+    adapter.backup(source["data_dir"], backup_dir)
+    destination = short_root / "r2"
+    adapter.restore(backup_dir, destination)
+
+    workspace_db = destination / "workspaces" / f"{source['workspace'].id}.sqlite3"
+    outer, inner = _handle_from(workspace_db, state["run_id"])
+    for key in ("bundle_ref", "package_path"):
+        assert Path(inner[key]).is_relative_to(destination) and Path(inner[key]).exists()
+        assert not Path(inner[key]).is_relative_to(source["data_dir"])
+    assert outer["bundle_ref"] == inner["bundle_ref"]
+    identity = ("adapter", "attempt_id", "run_id", "account_ref", "username", "slug", "new_title",
+                "manifest_sha256", "archive_sha256", "package_sha256", "private", "version",
+                "session_id", "kernel_id", "actual_ref")
+    assert {key: inner[key] for key in identity} == {key: state["handle"][key] for key in identity}
+
+    journal = destination / "kaggle-packages" / state["attempt_id"]
+    intent = json.loads((journal / "intent.json").read_text(encoding="utf-8"))
+    receipt = json.loads((journal / "receipt.json").read_text(encoding="utf-8"))
+    assert Path(intent["package_path"]).is_relative_to(destination)
+    assert receipt["intent_sha256"] == intent["intent_sha256"]
+    assert receipt["version"] == state["receipt"]["version"]
+    assert receipt["session_id"] == state["receipt"]["session_id"]
+
+    env = KaggleNotebookEnv(destination / "kaggle-packages", lambda ref: None,
+                            lambda *args: {"api_token": "unused-in-this-check"})
+    accepted = env._handle(outer["handle"])
+    assert accepted["package_path"] == intent["package_path"] == inner["package_path"]
+    assert accepted["manifest_sha256"] == state["manifest_sha256"]
+    assert accepted["actual_ref"] == state["receipt"]["actual_ref"]
+
+
+def test_kaggle_state_that_is_tampered_escaped_or_credential_shaped_is_refused(short_root):
+    source = _make_source(short_root)
+    state = _add_kaggle_state(source)
+    adapter = LocalBackup()
+    backup_dir = short_root / "b3"
+    adapter.backup(source["data_dir"], backup_dir)
+
+    manifest_path = backup_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    relative = next(item["path"] for item in manifest["files"] if item["kind"] == "kaggle_reservation")
+    reservation = backup_dir / relative
+    changed = json.loads(reservation.read_text(encoding="utf-8"))
+    changed["run_id"] = "run_" + "0" * 32
+    reservation.write_text(json.dumps(changed, sort_keys=True), encoding="utf-8")
+    for item in manifest["files"]:
+        if item["path"] == relative:
+            item["sha256"] = _sha(reservation.read_bytes())
+            item["size_bytes"] = reservation.stat().st_size
+    manifest_path.write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="reservation"):
+        adapter.restore(backup_dir, short_root / "r3a")
+    assert not (short_root / "r3a").exists()
+
+    clean = short_root / "c3"
+    adapter.backup(source["data_dir"], clean)
+    (clean / "kaggle-smoke-reservations" / "token.txt").write_text(
+        "KGAT_not-a-real-token", encoding="utf-8")
+    with pytest.raises(ValueError, match="unmanifested"):
+        adapter.restore(clean, short_root / "r3b")
+    assert not (short_root / "r3b").exists()
+
+    journal = source["data_dir"] / "kaggle-packages" / state["attempt_id"] / "intent.json"
+    escaped = json.loads(journal.read_text(encoding="utf-8"))
+    escaped.pop("intent_sha256", None)
+    escaped["package_path"] = str((short_root / "outside" / state["attempt_id"] / "kernel.ipynb").resolve())
+    escaped["intent_sha256"] = _kaggle_digest(escaped)
+    journal.write_text(json.dumps(escaped, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+    destination = short_root / "e3"
+    with pytest.raises(ValueError, match="outside its private attempt directory"):
+        adapter.backup(source["data_dir"], destination)
+    assert not destination.exists()
+    assert [item for item in destination.parent.iterdir()
+            if item.name.startswith(f".{destination.name}.")] == []
+
+
+def test_kaggle_state_rejects_a_symlinked_reservation(short_root):
+    source = _make_source(short_root)
+    _add_kaggle_state(source)
+    outside = short_root / "outside-reservation.json"
+    outside.write_text("{}", encoding="utf-8")
+    link = source["data_dir"] / "kaggle-smoke-reservations" / (
+        hashlib.sha256(b"linked-account").hexdigest() + ".json.run_" + "1" * 32 + ".json")
+    try:
+        os.symlink(outside, link)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"Symlink creation is unavailable on this Windows host: {exc}")
+    with pytest.raises(ValueError, match="symbolic link or reparse point"):
+        LocalBackup().backup(source["data_dir"], short_root / "b5")
+    assert not (short_root / "b5").exists()
+
+
+def test_an_archive_without_optional_kaggle_state_still_restores_disabled(short_root):
+    source = _make_source(short_root)
+    state = _add_kaggle_state(source)
+    data_dir = source["data_dir"]
+    shutil.rmtree(data_dir / "kaggle-packages")
+    shutil.rmtree(data_dir / "kaggle-smoke-reservations")
+    (data_dir / "kaggle-smoke-policy.json").unlink()
+    adapter = LocalBackup()
+    backup_dir = short_root / "b4"
+    adapter.backup(data_dir, backup_dir)
+    destination = short_root / "r4"
+    restored = adapter.restore(backup_dir, destination)
+    assert restored["kaggle_state"] == {
+        "policy_present": False, "policy_enabled": False, "policy_changed_fields": [],
+        "retained_limits": None, "reservations_preserved": 0, "packages_preserved": 0,
+        "journals_rebased": [],
+    }
+    assert KaggleLaunchGate(destination, short_root).status()["enabled"] is False
+    # The untouched handle keeps its recorded local path, so it is simply not usable here.
+    _, inner = _handle_from(destination / "workspaces" / f"{source['workspace'].id}.sqlite3",
+                            state["run_id"])
+    assert Path(inner["package_path"]).is_relative_to(data_dir)

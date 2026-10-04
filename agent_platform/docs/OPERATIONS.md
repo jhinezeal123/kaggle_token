@@ -80,27 +80,29 @@ python -m agent_platform.apps.backup restore --backup <new-dir> --destination <a
 
 * `backup` needs an idle directory (no pending/running jobs, active runs, active requests, active
   refreshes) and refuses otherwise; the destination must not exist. It snapshots the catalog (auth
-  rows scrubbed), every workspace database, the run artifact files and request-owned research
-  source/diffs, and it never starts the application.
-* `restore` verifies the manifest, hashes, schemas, integrity and foreign keys, then installs into a
-  new path. Local run-bundle references are rebased to the new directory only when the copied artifact
-  manifest matches the run's stored hash; review run and account state before starting.
+  rows scrubbed), every workspace database, the run artifact files, request-owned research
+  source/diffs, and the exact non-secret local Kaggle operational state: the smoke policy, the
+  observed identity, the runtime profile, every one-use reservation, and the current
+  `kaggle-packages/<attempt_id>/` submission journals. It never starts the application.
+* Only those exact paths are archived. An unknown, escaping or credential-shaped entry in those
+  directories fails the backup instead of being copied, and the **owner account root stays outside
+  every backup** — after a restore the account is usable again only when that root is present or
+  `kaggle verify` is run, because credentials are never archived.
+* `restore` verifies the manifest, hashes, schemas, integrity, foreign keys and journal integrity,
+  then installs into a new path. Two changes to the staged copy are reported in the result under
+  `kaggle_state` (they are deliberate, not byte-identical): the **launch policy is always restored
+  disabled** — `enabled` and `launch_authorized` are cleared while `max_runs` and the other limits are
+  retained — and the two local path fields of each journal and stored provider handle are rebound to
+  the restored root and resealed. Remote identity fields, versions, sessions and hashes are untouched.
+* Because the reservations travel with the archive, a restored directory keeps the **same spent
+  allowance**: re-enabling the policy cannot make an already spent one-use run available again.
 * Verified end to end on 2026-10-04 against a genuine smoke data directory (one workspace, one
   succeeded Kaggle run, 20 artifact files): both databases reported `integrity_check = ok` with no
   foreign-key violations, the catalog and every artifact file reproduced their manifest hash
-  byte-for-byte, the workspace database matched the manifest schema, row counts and contents apart
-  from the single rebased local bundle reference, and the restored coordinator started with the lock
-  held, the scheduler running and the run, its 21 artifact rows and its Notion mirror readable
-  through the API.
-* **Not covered by a backup:** the data-directory side files that hold operational state —
-  `kaggle-smoke-policy.json` (gate enable/launch authorization and allowance),
-  `kaggle-smoke-reservations/` (the durable one-use spent reservations),
-  `kaggle-verified-identity.json`, `kaggle-runtime-profile.json`, `kaggle-packages/` — and the owner
-  account root (`AGENT_KAGGLE_ACCOUNT_ROOT`). A restored coordinator therefore starts with the gate
-  disabled, and its cached accounts read `CREDENTIAL_MISSING` until the account root is present or
-  `kaggle verify` / `kaggle gate-configure` are run again. Copy those files alongside the backup when
-  the exact spend and allowance history matters.
-* Details: [LOCAL_BACKUP_RESTORE.md](LOCAL_BACKUP_RESTORE.md).
+  byte-for-byte, the restored coordinator started with the lock held, the scheduler running and the
+  run, its 21 artifact rows and its Notion mirror readable through the API, and the restored policy
+  was disabled with the single spent reservation preserved.
+* Details and exact limits: [LOCAL_BACKUP_RESTORE.md](LOCAL_BACKUP_RESTORE.md).
 
 ## 7. Not available yet
 
