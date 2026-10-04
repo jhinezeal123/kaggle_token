@@ -17,7 +17,8 @@ from agent_platform.ports.notion_logs import (
     notion_slices,
 )
 from agent_platform.ports.notion_notes import (
-    MENTION_LIMIT, NOTES_PROPERTY, NotesIdentity, RemoteNotes, canonical_uuid,
+    COMMENT_TEXT_CHARS, COMMENTS_MALFORMED, MAX_COMMENTS, MENTION_LIMIT, NOTES_PROPERTY,
+    NotesIdentity, RemoteComment, RemoteComments, RemoteNotes, canonical_uuid,
 )
 
 
@@ -182,6 +183,40 @@ def _marked_incomplete(container):
     """True when this container itself declares an incomplete read."""
     status = container.get("request_status") if isinstance(container, dict) else None
     return isinstance(status, dict) and status.get("type") == "incomplete"
+
+
+def _comment_value(item, page_uuid):
+    """One comment projected onto the surfaced fields, or None when it is not one.
+
+    A comment is only this run's when it declares exactly the requested page as its
+    parent and carries the provider's own identity and creation time; anything else
+    is dropped inside the adapter, so no foreign or malformed discussion can reach
+    the cached projection. The body is the joined plain text of the rich-text
+    entries, never HTML, and is bounded per comment.
+    """
+    if not isinstance(item, dict):
+        return None
+    comment_id, parent = item.get("id"), item.get("parent")
+    created = item.get("created_time")
+    if not isinstance(comment_id, str) or not comment_id.strip():
+        return None
+    if not isinstance(created, str) or not created:
+        return None
+    if not isinstance(parent, dict) or canonical_uuid(parent.get("page_id")) != page_uuid:
+        return None
+    parts = [entry.get("plain_text") for entry in item.get("rich_text") or []
+             if isinstance(entry, dict) and isinstance(entry.get("plain_text"), str)]
+    edited_at = item.get("last_edited_time")
+    edited_at = str(edited_at) if isinstance(edited_at, str) and edited_at else None
+    author = item.get("created_by")
+    return RemoteComment(
+        comment_id=comment_id,
+        created_time=str(created),
+        last_edited_time=edited_at,
+        created_by_id=str(author.get("id")) if isinstance(author, dict) and author.get("id") else None,
+        text="".join(parts)[:COMMENT_TEXT_CHARS],
+        edited=bool(edited_at and edited_at != created),
+    )
 
 
 
@@ -604,6 +639,28 @@ class NotionHttpTransport:
             page_editor_id=str(editor.get("id")) if isinstance(editor, dict) and editor.get("id") else None,
             page_last_edited_time=str(edited_at) if isinstance(edited_at, str) and edited_at else None,
         )
+
+    def get_run_comments(self, page_id, *, expected):
+        """Read at most one bounded page of one mapped run page's comments.
+
+        The page's identity is proven by the notes read of the same attempt, so this
+        read only re-validates the handle shape before it builds a provider path and
+        then drops every comment that does not declare exactly this page as its
+        parent: another page's discussion can never be cached as this run's. No
+        cursor is followed, so `has_more` is reported instead of fetched.
+        """
+        page_uuid = canonical_uuid(page_id)
+        if page_uuid is None:
+            # An unvalidated handle never becomes a provider path.
+            raise NotionTransportError("NOTION_NOTES_PAGE_IDENTITY")
+        result = self._request("GET", f"/comments?block_id={page_uuid}&page_size={MAX_COMMENTS}")
+        items = result.get("results")
+        if not isinstance(items, list):
+            raise NotionTransportError(COMMENTS_MALFORMED)
+        comments = [value for value in (_comment_value(item, page_uuid) for item in items[:MAX_COMMENTS])
+                    if value is not None]
+        has_more = result.get("has_more") is True or _marked_incomplete(result)
+        return RemoteComments(comments=tuple(comments), has_more=has_more)
 
     def get_block(self, block_id):
         return _block(self._request("GET", f"/blocks/{block_id}"))

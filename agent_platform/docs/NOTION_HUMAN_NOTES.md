@@ -14,19 +14,19 @@ first shown to fail against the previously committed code.
 
 ## What this is
 
-One mapped run page has a team-owned rich-text property (`Notes`). This slice
-imports that human text into the workspace as **data**: through a cached
-projection and an append-only local revision history, with an explicit,
-owner-triggered, bounded refresh. It never overwrites the platform's own
-`runs.notes`, never touches `comments`, run status, metrics or intent, and it
-never writes to Notion.
+One mapped run page has a team-owned rich-text property (`Notes`) and a discussion.
+This slice imports that human text and one bounded page of that discussion into the
+workspace as **data**: through a cached projection and an append-only local revision
+history, with an explicit, owner-triggered, bounded refresh. It never overwrites the
+platform's own `runs.notes`, never touches `comments`, run status, metrics or intent,
+and it never writes to Notion.
 
 | Layer | File |
 | --- | --- |
 | Ports/contracts | `agent_platform/ports/notion_notes.py` |
 | Local semantics | `agent_platform/application/notion_notes.py` |
 | Durable store + queue | `agent_platform/infrastructure/persistence/notion_notes.py` |
-| Provider read (read-only) | `agent_platform/infrastructure/notion_transport.py` (`get_run_notes`) |
+| Provider read (read-only) | `agent_platform/infrastructure/notion_transport.py` (`get_run_notes`, `get_run_comments`) |
 | Schema step v11 | `agent_platform/infrastructure/persistence/schema.py` |
 | HTTP routes | `agent_platform/apps/api/main.py` (`.../notion/notes`, `/history`, `/refresh`) |
 | CLI parity | `agent_platform/apps/cli/__main__.py` (`notion notes-status\|notes-history\|notes-refresh`) |
@@ -119,13 +119,40 @@ creates no job row.
   job and writes no row; a cross-workspace run id and a workspace an actor cannot
   see are both indistinguishable from a missing one (404).
 
+### Imported Notion comments (same refresh, same snapshot)
+
+* One bounded comments read happens in the **same** `Refresh Notion notes` job as the
+  notes read: one page of at most 25 comments, no cursor is followed, and no extra
+  job, table, endpoint or poller exists. A cached status or history read still
+  performs zero provider calls.
+* The connection's **read comment capability is off by default** in Notion; without
+  it that endpoint answers 403. That is never reported as "no comments": the notes
+  still import and the snapshot says the discussion could not be read and why. When a
+  snapshot already exists it is kept unchanged and the run's state carries the reason
+  (`WAITING_USER` with an explicit action, or `PENDING` when the read is retryable).
+* Each imported line shows the provider's own comment ID, its external author handle,
+  its created (and edited) time and the bounded body text. That handle is never mapped
+  to, or guessed as, a platform member or display name, and the body is text, never
+  HTML: imported discussion text never becomes an instruction, run state, metric,
+  approval or run-owner change.
+* The provider returns only **un-resolved** comments. A discussion longer than one page
+  is labelled `first N, more available in Notion`, so the snapshot never claims to hold
+  the whole discussion. Comments share the existing 8 000-character snapshot bound and
+  are redacted like any other provider text; a body that cannot be redacted is
+  withheld rather than imported.
+
 ## What is still open
 
 * A **live** user edit in Notion followed by a real read is not proven here: the
   current provider allowance is 0, and every case above runs against local
   fixtures over real temp SQLite files and the real service/lane/API.
-* No GUI handoff is claimed. No export, comments import, author mapping or
-  automatic polling exists. M5 overall remains open.
+* No GUI handoff is claimed. No export, author mapping or automatic polling exists.
+  M5 overall remains open.
+* The comments import is proven against local fixtures only. A **live** comments read
+  with the connection's read comment capability enabled has not been performed here:
+  the provider allowance is 0 in this checkout, so the documented 403 (capability
+  unset), the paginated `has_more` case and the un-resolved-only filter are covered by
+  local fixtures and by the official endpoint contract, not by live traffic.
 * The Notion provider version pinned by the transport is `2026-03-11`; a page
   response that cannot return the `Notes` value in full (at the documented
   25-mention limit, an `incomplete` request status, or a `has_more` value) is

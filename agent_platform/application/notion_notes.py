@@ -22,7 +22,7 @@ from agent_platform.application.notion_logs import LogRedactionError, redact_log
 from agent_platform.ports.notion import NotionTransportError
 from agent_platform.ports.notion_notes import (
     HISTORY_DEFAULT_LIMIT, MAX_NOTES_CHARS, MENTION_LIMIT, NotesBinding, NotesObservation,
-    history_after, history_limit,
+    RemoteComments, history_after, history_limit,
 )
 
 
@@ -46,6 +46,9 @@ ACTION_ACTOR_REVOKED = "The owner who requested this import no longer has permis
 ACTION_ACTOR_MISSING = "This import carries no captured requester; an owner must refresh it again"
 ACTION_RETRYABLE = "The provider read was interrupted; the coordinator retries this import automatically"
 ACTION_INTERNAL = "Inspect coordinator health, then refresh this run's team notes"
+ACTION_COMMENTS_FORBIDDEN = "Enable this connection's read comment capabilities in Notion, then refresh"
+ACTION_COMMENTS_UNAVAILABLE = "The comments of this run's Notion page could not be read; refresh again later"
+COMMENTS_TITLE = "### Notion comments (imported read-only"
 
 _REFUSALS = {
     "NOTION_NOTES_PROPERTY_MISSING": ACTION_PROPERTY_MISSING,
@@ -61,6 +64,9 @@ _REFUSALS = {
 }
 _PARKED = ("NOTION_FORBIDDEN", "NOTION_UNAUTHORIZED", "NOTION_NOT_FOUND", "NOTION_NOTES_PAGE_UNREADABLE",
            "NOTION_NOTES_PAGE_IDENTITY")
+# Failures of the attempt itself, not of one provider read: they keep the released
+# classification instead of being reported as a comments problem.
+_JOB_LEVEL = ("NOTION_JOB_SCOPE_REQUIRED", "NOTION_JOB_DEADLINE")
 # Status fields any projection may carry. The stored digest is safe hash metadata;
 # no token, raw provider body or foreign URL is reachable from this allowlist.
 STATUS_FIELDS = (
@@ -103,7 +109,40 @@ def observation_digest(text, *, complete, truncated, mentions, source):
     }).encode("utf-8")).hexdigest()
 
 
-def plan(remote, *, observed_at=None):
+def comments_section(comments):
+    """One clearly attributed, bounded section for a page's imported discussion.
+
+    Every line carries the provider's own comment ID, its external author handle and
+    its timestamps, so imported text is never shown as anonymous or as platform
+    content. The header always states what the single bounded read covered: an
+    unreadable discussion and a longer one are both labelled, so neither can be read
+    as empty or as complete. Comment bodies are redacted like any other provider
+    text; a body that cannot be redacted is withheld instead of blocking the notes
+    it travels with.
+    """
+    if comments is None:
+        return ""
+    if comments.unavailable_reason:
+        return (f"\n\n---\n{COMMENTS_TITLE}, unreadable)\n"
+                f"Notion comments could not be read ({comments.unavailable_reason}); this is not a "
+                "statement that there are none.\n")
+    if not comments.comments and not comments.has_more:
+        return f"\n\n---\n{COMMENTS_TITLE})\nNo comments returned by Notion for this page.\n"
+    head = f"\n\n---\n{COMMENTS_TITLE}, first {len(comments.comments)}"
+    head += ", more available in Notion)\n" if comments.has_more else ")\n"
+    lines = [head]
+    for comment in comments.comments:
+        try:
+            body = redact_log_text(comment.text)
+        except LogRedactionError:
+            body = "[withheld: this comment could not be safely redacted]"
+        edited = f" (edited {comment.last_edited_time})" if comment.edited else ""
+        lines.append(f"- {comment.created_time} · user {comment.created_by_id or 'unknown'} · "
+                     f"{comment.comment_id}{edited}: {body}\n")
+    return "".join(lines)
+
+
+def plan(remote, *, comments=None, observed_at=None):
     """Classify one provider read into an observation or an explicit refusal.
 
     Returns `(observation, category, action)`: exactly one of the observation or
@@ -115,6 +154,11 @@ def plan(remote, *, observed_at=None):
     provider itself may have truncated, or one longer than the platform's bound,
     is an observation that is explicitly *not* complete: it stays visible as a
     labelled bounded diagnostic and never becomes the accepted revision.
+
+    `comments` is the same attempt's single bounded comments read, or None when the
+    transport serves no comments at all. It is appended to the same immutable
+    snapshot, so its lines are covered by the digest and by history exactly like the
+    notes value, and the notes bound is what bounds the whole stored value.
     """
     observed_at = observed_at or _now()
     if not remote.present:
@@ -141,6 +185,11 @@ def plan(remote, *, observed_at=None):
         safe = ""
     truncated = len(safe) > MAX_NOTES_CHARS
     stored = safe[:MAX_NOTES_CHARS]
+    section = comments_section(comments)
+    # The discussion shares the notes bound: it takes what the notes excerpt leaves,
+    # and its own header says when it was cut, so no provider value outgrows the
+    # platform's existing display bound and no new bound is invented.
+    stored += section[:max(0, MAX_NOTES_CHARS - len(stored))]
     complete = reason is None and not truncated
     if complete:
         source, partial_reason, required_action = ("text" if stored else "empty"), None, None
@@ -151,8 +200,8 @@ def plan(remote, *, observed_at=None):
             ACTION_MENTION_LIMIT if partial_reason == "NOTION_NOTES_MENTION_LIMIT" else ACTION_INCOMPLETE)
     return NotesObservation(
         source=source,
-        digest=observation_digest(safe, complete=complete, truncated=truncated, mentions=mentions,
-                                  source=source),
+        digest=observation_digest(safe + section, complete=complete, truncated=truncated,
+                                  mentions=mentions, source=source),
         text=stored, text_chars=len(stored), complete=complete, truncated=truncated, mentions=mentions,
         observed_at=observed_at, page_last_edited_time=remote.page_last_edited_time,
         page_editor_id=remote.page_editor_id, partial_reason=partial_reason,
@@ -267,9 +316,25 @@ class NotionNotesService:
             self.transport.assert_job_active()
         except NotionTransportError as error:
             return self._failure(job, attempt, error)
+        comments = None
+        read_comments = getattr(self.transport, "get_run_comments", None)
+        if callable(read_comments):
+            # One bounded comments read per refresh, through the same lease and the
+            # same deadline as the notes read it belongs to.
+            try:
+                comments = read_comments(attempt.remote_page_id, expected=attempt.identity)
+            except NotionTransportError as error:
+                if error.category in _JOB_LEVEL:
+                    return self._failure(job, attempt, error)
+                state = self.store.state(run_id)
+                if state is not None and state.current_revision is not None:
+                    # A last good snapshot exists: it is never replaced because the
+                    # discussion alone could not be read.
+                    return self._comments_failure(job, attempt, error)
+                comments = RemoteComments(unavailable_reason=error.category or "NOTION_INTERNAL")
         if not self.store.owns_active_claim(job.id, lease_token):
             return JobDisposition()
-        observation, category, action = plan(remote)
+        observation, category, action = plan(remote, comments=comments)
         if observation is None:
             self.store.refuse(job.id, binding_version, lease_token, run_id, category=category, action=action)
             return JobDisposition()
@@ -298,3 +363,23 @@ class NotionNotesService:
                                   category=category)
         self.store.fail(*fencing, category=category, action=ACTION_INTERNAL)
         return JobDisposition(category=category)
+
+    def _comments_failure(self, job, attempt, error):
+        """Record an unreadable discussion without touching the last good snapshot.
+
+        Only reached when a current revision already exists, so the stored notes stay
+        exactly as accepted and the run's state carries the explicit reason instead.
+        A retryable provider failure is deferred, everything else is parked with a
+        bounded action: an unreadable discussion is never reported as an empty one and
+        never costs the notes value that was already imported.
+        """
+        category = error.category or "NOTION_INTERNAL"
+        fencing = (job.id, attempt.binding_version, job.lease_token, attempt.run_id)
+        if error.retryable:
+            self.store.defer(*fencing, category=category)
+            return JobDisposition(retry=True, retry_after_seconds=error.retry_after_seconds,
+                                  category=category)
+        action = ACTION_COMMENTS_FORBIDDEN if category in ("NOTION_FORBIDDEN", "NOTION_UNAUTHORIZED") \
+            else ACTION_COMMENTS_UNAVAILABLE
+        self.store.refuse(*fencing, category=category, action=action)
+        return JobDisposition()

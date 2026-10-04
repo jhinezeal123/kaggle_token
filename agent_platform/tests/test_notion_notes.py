@@ -37,7 +37,9 @@ from agent_platform.infrastructure.persistence.schema import (
 from agent_platform.infrastructure.persistence.session import SQLiteSession, connect
 from agent_platform.ports.errors import ConflictError
 from agent_platform.ports.notion import NotionTransportError
-from agent_platform.ports.notion_notes import MAX_NOTES_CHARS, MENTION_LIMIT, NotesIdentity, RemoteNotes
+from agent_platform.ports.notion_notes import (
+    MAX_NOTES_CHARS, MENTION_LIMIT, NotesIdentity, RemoteComment, RemoteComments, RemoteNotes,
+)
 
 
 WS = "ws_" + "1" * 32
@@ -110,8 +112,9 @@ class FakeNotesTransport:
         return [call for call in self.calls if call[0] == "get_run_notes"]
 
     def only_reads(self):
-        """True when nothing but the two declared read methods was ever called."""
-        return all(call[0] in ("assert_job_active", "get_run_notes") for call in self.calls)
+        """True when nothing but the declared bounded read methods was ever called."""
+        return all(call[0] in ("assert_job_active", "get_run_notes", "get_run_comments")
+                   for call in self.calls)
 
 
 @dataclass
@@ -1490,3 +1493,190 @@ def test_the_cli_drives_the_same_paths_without_touching_the_provider(api, monkey
                      "notion", "notes-history", api.run_id, "--limit", "0"]) != 0
     assert calls == []
     assert len(api.transport.calls) == provider_calls, "the CLI path adds no provider call"
+
+
+# --- the imported discussion rides in the same immutable notes snapshot --------
+
+
+def _comment(comment_id="cmt-1", *, text="please check the seed", created=NOW,
+             author="user-external-1", edited=None):
+    return RemoteComment(comment_id=comment_id, created_time=created, last_edited_time=edited,
+                         created_by_id=author, text=text, edited=bool(edited and edited != created))
+
+
+class FakeCommentsTransport(FakeNotesTransport):
+    """The notes fixture plus the one bounded comments read this slice adds.
+
+    Kept apart from `FakeNotesTransport` on purpose: every released case keeps using
+    a transport that declares no comments capability at all.
+    """
+
+    def __init__(self, batch=()):
+        super().__init__()
+        self.comment_batch = list(batch)
+        self.comment_behavior = None
+
+    def get_run_comments(self, page_id, *, expected):
+        self._tick("get_run_comments", page_id, expected)
+        behavior, self.comment_behavior = self.comment_behavior, None
+        if behavior is not None:
+            raise behavior
+        return self.comment_batch.pop(0) if self.comment_batch else RemoteComments()
+
+
+def _comments_fixture(tmp_path, *, comments=()):
+    return _reopen(_fixture(tmp_path), transport=FakeCommentsTransport(comments))
+
+
+def _run_payload(fixture):
+    with closing(connect(fixture.path)) as db:
+        row = db.execute("SELECT payload FROM runs WHERE id=?", (fixture.run,)).fetchone()
+    return json.loads(row["payload"])
+
+
+def test_the_transport_reads_one_bounded_comments_page_and_drops_foreign_ones():
+    body = {
+        "object": "list", "type": "comment", "has_more": True, "next_cursor": "cursor-2",
+        "results": [
+            {"id": "cmt-1", "parent": {"type": "page_id", "page_id": PAGE}, "created_time": NOW,
+             "last_edited_time": NOW, "created_by": {"object": "user", "id": "user-external-1"},
+             "rich_text": [{"plain_text": "please "}, {"plain_text": "check the seed"}]},
+            {"id": "cmt-foreign", "parent": {"type": "page_id", "page_id": PARENT},
+             "created_time": NOW, "created_by": {"id": "user-external-2"},
+             "rich_text": [{"plain_text": "another page's discussion"}]},
+            {"id": "  ", "parent": {"type": "page_id", "page_id": PAGE}, "created_time": NOW},
+        ],
+    }
+    transport = StubNotesTransport(body)
+    with transport.job_scope(5.0):
+        remote = transport.get_run_comments(PAGE, expected=_expected())
+    assert transport.requests == [("GET", f"/comments?block_id={PAGE}&page_size=25", None)], \
+        "exactly one bounded read, and no cursor is followed"
+    assert remote.has_more is True and len(remote.comments) == 1
+    comment = remote.comments[0]
+    assert comment.comment_id == "cmt-1" and comment.text == "please check the seed"
+    assert comment.created_by_id == "user-external-1" and comment.created_time == NOW
+    assert comment.edited is False and comment.last_edited_time == NOW
+    with transport.job_scope(5.0):
+        with pytest.raises(NotionTransportError) as error:
+            transport.get_run_comments("not-a-uuid", expected=_expected())
+    assert error.value.category == "NOTION_NOTES_PAGE_IDENTITY"
+    assert len(transport.requests) == 1, "an unvalidated handle never becomes a provider path"
+
+
+def test_the_transport_marks_an_edited_or_incomplete_comments_read():
+    edited_at = "2026-10-04T01:00:00.000000+00:00"
+    body = {"object": "list", "has_more": False, "request_status": {"type": "incomplete"},
+            "results": [{"id": "cmt-1", "parent": {"type": "page_id", "page_id": PAGE},
+                         "created_time": NOW, "last_edited_time": edited_at,
+                         "created_by": {"id": "user-external-1"},
+                         "rich_text": [{"plain_text": "edited"}]}]}
+    transport = StubNotesTransport(body)
+    with transport.job_scope(5.0):
+        remote = transport.get_run_comments(PAGE, expected=_expected())
+    assert remote.has_more is True, "a declared incomplete list is never presented as complete"
+    assert remote.comments[0].edited is True and remote.comments[0].last_edited_time == edited_at
+
+
+def test_a_transport_without_a_comments_read_imports_the_notes_unchanged(tmp_path):
+    fixture = _fixture(tmp_path, notes="notes only")
+    assert not hasattr(fixture.transport, "get_run_comments"), "the released fixture declares no read"
+    _refresh_once(fixture)
+    status = fixture.service.status(fixture.run)
+    assert status["current_text"] == "notes only" and status["current_revision"] == 1
+    assert fixture.transport.only_reads()
+
+
+def test_comments_are_imported_into_the_snapshot_with_their_own_ids_author_and_time(tmp_path):
+    fixture = _comments_fixture(tmp_path, comments=(
+        RemoteComments(comments=(_comment("cmt-1"),
+                                 _comment("cmt-2", text="second thought", author="user-external-2")),),
+    ))
+    before = _execution_digest(fixture)
+    _refresh_once(fixture)
+    status = fixture.service.status(fixture.run)
+    text = status["current_text"]
+    assert status["state"] == "IMPORTED" and status["notes_author"] == "unknown"
+    assert "first human note" in text
+    assert "### Notion comments (imported read-only, first 2)" in text
+    assert "cmt-1" in text and "cmt-2" in text and "second thought" in text
+    assert "user user-external-1" in text and "user user-external-2" in text and NOW in text
+    assert status["current_chars"] == len(text) <= MAX_NOTES_CHARS
+    assert status["current_complete"] is True and status["current_source"] == "text"
+    payload = _run_payload(fixture)
+    assert payload["notes"] == "" and payload["status"] == "SUCCEEDED", "manual notes stay separate"
+    assert _execution_digest(fixture) == before, "an import never touches the run record"
+    assert fixture.transport.only_reads()
+
+
+def test_a_repeat_refresh_appends_nothing_and_a_changed_comment_appends_one_revision(tmp_path):
+    same = RemoteComments(comments=(_comment("cmt-1"),))
+    changed = RemoteComments(comments=(_comment("cmt-1", text="please check the seed twice"),))
+    fixture = _comments_fixture(tmp_path, comments=(same, same, changed))
+    _refresh_once(fixture)
+    first = _revisions(fixture)
+    _refresh_once(fixture)
+    assert [r["revision"] for r in _revisions(fixture)] == [r["revision"] for r in first], \
+        "an identical refresh appends no history"
+    _refresh_once(fixture)
+    revisions = _revisions(fixture)
+    assert len(revisions) == len(first) + 1, "a changed comment is exactly one new snapshot"
+    assert sum("check the seed twice" in r["text"] for r in revisions) == 1
+
+
+def test_a_bounded_comments_page_is_labelled_partial_in_the_snapshot(tmp_path):
+    fixture = _comments_fixture(tmp_path, comments=(
+        RemoteComments(comments=(_comment("cmt-1"),), has_more=True),
+    ))
+    _refresh_once(fixture)
+    text = fixture.service.status(fixture.run)["current_text"]
+    assert "first 1, more available in Notion" in text, "a bounded page is never the whole discussion"
+
+
+def test_an_unreadable_comments_read_is_never_reported_as_no_comments(tmp_path):
+    fixture = _comments_fixture(tmp_path)
+    fixture.transport.comment_behavior = NotionTransportError("NOTION_FORBIDDEN")
+    _refresh_once(fixture)
+    status = fixture.service.status(fixture.run)
+    text = status["current_text"]
+    assert status["state"] == "IMPORTED" and "first human note" in text
+    assert "could not be read (NOTION_FORBIDDEN)" in text
+    assert "No comments returned" not in text, "an unreadable discussion is not an empty one"
+
+
+def test_a_forbidden_comments_read_keeps_the_last_good_snapshot_and_an_explicit_state(tmp_path):
+    fixture = _comments_fixture(tmp_path, comments=(RemoteComments(comments=(_comment("cmt-1"),)),))
+    _refresh_once(fixture)
+    before = _revisions(fixture)
+    fixture.transport.comment_behavior = NotionTransportError("NOTION_FORBIDDEN")
+    _refresh_once(fixture)
+    assert [r["revision"] for r in _revisions(fixture)] == [r["revision"] for r in before]
+    row = _row(fixture)
+    assert row["state"] == "WAITING_USER" and row["error_category"] == "NOTION_FORBIDDEN"
+    assert "comment capabilities" in row["required_action"]
+    status = fixture.service.status(fixture.run)
+    assert "cmt-1" in status["current_text"], "the accepted snapshot is untouched"
+    assert status["error_category"] == "NOTION_FORBIDDEN"
+
+
+def test_a_rate_limited_comments_read_defers_without_touching_the_snapshot(tmp_path):
+    fixture = _comments_fixture(tmp_path, comments=(RemoteComments(comments=(_comment("cmt-1"),)),))
+    _refresh_once(fixture)
+    before = _revisions(fixture)
+    fixture.transport.comment_behavior = NotionTransportError("NOTION_RATE_LIMITED", retryable=True,
+                                                              retry_after_seconds=7)
+    _, outcome = _refresh_once(fixture)
+    assert outcome.retry is True and outcome.retry_after_seconds == 7
+    assert outcome.category == "NOTION_RATE_LIMITED"
+    assert [r["revision"] for r in _revisions(fixture)] == [r["revision"] for r in before]
+    assert "cmt-1" in fixture.service.status(fixture.run)["current_text"]
+
+
+def test_a_cached_read_after_a_comments_import_calls_no_provider(tmp_path):
+    fixture = _comments_fixture(tmp_path, comments=(RemoteComments(comments=(_comment("cmt-1"),)),))
+    _refresh_once(fixture)
+    calls = len(fixture.transport.calls)
+    status = fixture.service.status(fixture.run)
+    history = fixture.service.history(run_id=fixture.run)
+    assert "cmt-1" in status["current_text"] and "cmt-1" in history["revisions"][0]["text"]
+    assert len(fixture.transport.calls) == calls, "a cached read may not call the provider"
