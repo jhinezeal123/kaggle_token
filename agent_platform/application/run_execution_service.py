@@ -225,10 +225,44 @@ class RunExecutionService:
         while time.monotonic()<deadline and not should_stop():
             time.sleep(min(.2,max(0,deadline-time.monotonic())))
 
+    @staticmethod
+    def _observed_identity(observed):
+        """Opaque provider identity carried by one observation.
+
+        Returns (True,None) when the observation claims no identity, (True,(ref,run_id))
+        when it carries a usable one, and (False,None) when a claimed value cannot be a
+        proven identifier. Adapters that predate these fields yield (True,None).
+        """
+        ref=getattr(observed,"remote_ref",None);remote_id=getattr(observed,"remote_run_id",None)
+        if ref is None and remote_id is None:return True,None
+        for value in (ref,remote_id):
+            if value is None:continue
+            if not isinstance(value,str) or not value.strip() or len(value)>300:return False,None
+        return True,(ref,remote_id)
+
+    @staticmethod
+    def _identity_update(current,identity):
+        """Classify one proven identity against the identity persisted on the run.
+
+        An identifier that was already persisted is immutable, so a fresh one that
+        disagrees is a conflict and never an update. A partial observation cannot
+        erase a persisted half either.
+        """
+        ref,remote_id=identity
+        if (current.remote_ref and ref and current.remote_ref!=ref) or (
+                current.remote_run_id and remote_id and current.remote_run_id!=remote_id):
+            return "conflict",None
+        update={}
+        if ref and not current.remote_ref:update["remote_ref"]=ref
+        if remote_id and not current.remote_run_id:update["remote_run_id"]=remote_id
+        return ("changed",update) if update else ("same",None)
+
     def _save_observation(self,run,observed,job=None):
         progress=observed.progress
         metrics=observed.metrics or {}
-        if progress is None and not metrics:return True
+        identity_ok,identity=self._observed_identity(observed)
+        if not identity_ok:return False
+        if progress is None and not metrics and identity is None:return True
         measured_at=observed.measurement_at or observed.observed_at
         wall_now=datetime.now(tz=measured_at.tzinfo) if measured_at.tzinfo else datetime.utcnow()
         if (measured_at-wall_now).total_seconds()>5 or (wall_now-measured_at).total_seconds()>60:return True
@@ -240,27 +274,48 @@ class RunExecutionService:
             if isinstance(name,str) and name in registered and type(value) in (int,float) and math.isfinite(value):
                 valid_metrics[name]=float(value)
         if progress is not None and (type(progress) not in (int,float) or not math.isfinite(progress) or not 0<=progress<=1):progress=None
-        if progress is None and not valid_metrics:return True
+        if progress is None and not valid_metrics and identity is None:return True
         eta=None
         for _ in range(3):
             try:
                 with self.uow.transaction():
                     if job:self.jobs.renew(job)
                     current=self.runs.get(run.id)
-                    if current is None or current.status not in {RunStatus.RUNNING,RunStatus.CANCEL_REQUESTED}:return True
-                    eta=None
-                    if progress is not None:
-                        if progress>=1:eta=0
-                        elif progress>0 and current.started_at:
-                            elapsed=max(0.0,(measured_at-current.started_at).total_seconds())
-                            if elapsed>0:eta=max(0,int(elapsed*(1-progress)/progress))
-                    before_progress,before_metrics=current.progress,dict(current.metrics)
-                    if progress is not None:current.update_progress(float(progress),eta)
-                    primary=evaluation.get("metric")
-                    for name,value in valid_metrics.items():current.record_metric(name,value,primary=(name==primary))
-                    if before_progress!=current.progress or before_metrics!=current.metrics:
+                    if current is None:return True
+                    identity_kind,identity_update=("same",None)
+                    if identity is not None:
+                        identity_kind,identity_update=self._identity_update(current,identity)
+                        if identity_kind=="conflict":
+                            # A proven identifier that disagrees with the persisted one
+                            # must never overwrite it, and this observation must not be
+                            # allowed to advance the run to a success either. Tracking
+                            # stops here for reconciliation; the persisted fields and
+                            # the run state stay exactly as they were.
+                            self.evidence.append_log(current.id,
+                                "Provider identity observed for this run disagrees with the identity already persisted; "
+                                "the persisted identity was kept and this observation was not applied.","ERROR")
+                            return False
+                    eta=None;measured=False
+                    if current.status in {RunStatus.RUNNING,RunStatus.CANCEL_REQUESTED}:
+                        if progress is not None:
+                            if progress>=1:eta=0
+                            elif progress>0 and current.started_at:
+                                elapsed=max(0.0,(measured_at-current.started_at).total_seconds())
+                                if elapsed>0:eta=max(0,int(elapsed*(1-progress)/progress))
+                        before_progress,before_metrics=current.progress,dict(current.metrics)
+                        if progress is not None:current.update_progress(float(progress),eta)
+                        primary=evaluation.get("metric")
+                        for name,value in valid_metrics.items():current.record_metric(name,value,primary=(name==primary))
+                        measured=before_progress!=current.progress or before_metrics!=current.metrics
+                    if identity_kind=="changed":
+                        for key,value in identity_update.items():setattr(current,key,value)
+                    if measured or identity_kind=="changed":
                         self.runs.save(current)
-                        self._event(current,"run.observed",{"observed_at":measured_at.isoformat(),"eta_seconds":current.eta_seconds})
+                        if identity_kind=="changed":
+                            self._event(current,"run.remote_identity",{"observed_at":measured_at.isoformat(),
+                                "remote_ref":current.remote_ref,"remote_run_id":current.remote_run_id})
+                        if measured:
+                            self._event(current,"run.observed",{"observed_at":measured_at.isoformat(),"eta_seconds":current.eta_seconds})
                 return True
             except ConflictError:
                 if job:

@@ -440,20 +440,26 @@ class KaggleNotebookEnv:
             return RunObservation("UNKNOWN",datetime.now(timezone.utc),detail=self._safe_detail(str(exc)) or "Exact Kaggle run status is temporarily unavailable")
         value.update(kernel_id=snapshot["kernel_id"],script_version_id=snapshot["script_version_id"],
                      session_id=snapshot["kernel_session_id"])
+        # The exact attempt is now proven: the durable version, the account web
+        # session, the canonical ref and the exact positive kernel/script/session
+        # ids all agreed with the saved receipt. Only here may the canonical ref
+        # and the exact session id travel outward as opaque provider identity; an
+        # UNKNOWN observation above emits neither.
+        identity={"remote_ref":_remote_ref(value),"remote_run_id":str(snapshot["kernel_session_id"])}
         status=str(snapshot.get("status") or "UNKNOWN").upper()
         observed=datetime.now(timezone.utc)
         detail=self._safe_detail(snapshot.get("failure_message"))
         if status in {"QUEUED","RUNNING","NEW_SCRIPT","CANCEL_REQUESTED","CANCEL_ACKNOWLEDGED"}:
-            return RunObservation("RUNNING",observed,detail=("Provider acknowledged cancel request; awaiting exact terminal status" if status=="CANCEL_ACKNOWLEDGED" else detail or "Kaggle kernel is active"))
+            return RunObservation("RUNNING",observed,detail=("Provider acknowledged cancel request; awaiting exact terminal status" if status=="CANCEL_ACKNOWLEDGED" else detail or "Kaggle kernel is active"),**identity)
         if status in {"COMPLETE","COMPLETED","SUCCEEDED"}:
-            return RunObservation("SUCCEEDED",observed)
+            return RunObservation("SUCCEEDED",observed,**identity)
         if status in {"ERROR","FAILED"}:
-            return RunObservation("FAILED",observed,detail=detail or "Kaggle reported a failed kernel version")
+            return RunObservation("FAILED",observed,detail=detail or "Kaggle reported a failed kernel version",**identity)
         if status in {"CANCELLED","CANCELED"}:
-            return RunObservation("CANCELLED",observed,detail=detail)
+            return RunObservation("CANCELLED",observed,detail=detail,**identity)
         if status=="TIMED_OUT":
-            return RunObservation("TIMED_OUT",observed,detail=detail or "Kaggle reported that the exact session timed out")
-        return RunObservation("UNKNOWN",observed,detail="Kaggle returned an unrecognized status for the exact kernel version")
+            return RunObservation("TIMED_OUT",observed,detail=detail or "Kaggle reported that the exact session timed out",**identity)
+        return RunObservation("UNKNOWN",observed,detail="Kaggle returned an unrecognized status for the exact kernel version",**identity)
 
     def _recover_save_receipt(self, value: dict[str, Any]) -> dict[str, Any]:
         """Adopt only an exact private slug/version whose protected notebook matches intent."""
