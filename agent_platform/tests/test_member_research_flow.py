@@ -441,6 +441,35 @@ def test_an_owner_approval_is_refused_once_the_coordinator_is_no_longer_an_owner
         RunExecutionService._require_approval_access(SimpleNamespace(launch_access=None), run, spec)
 
 
+def test_an_approved_remote_activation_maps_its_device_and_pins_its_policy():
+    """The runner's device comes from the declared accelerator, and the policy digest is frozen."""
+    from agent_platform.application.research_service import ResearchService, _remote_target
+
+    digest = "a" * 64
+    base = {"account_ref": "fixture-account", "account_username": "fixture-user", "provider": "kaggle",
+            "python": "3.11.9", "policy_sha256": digest, "timeout_seconds": 3600,
+            "max_output_bytes": 4096, "accelerator": "CPU"}
+    assert _remote_target(base)["device"] == "cpu"
+    assert _remote_target({**base, "accelerator": "GPU"})["device"] == "cuda"
+    # A stored target keeps its derived device; a mismatched or unknown one is refused, never guessed.
+    assert _remote_target({**base, "accelerator": "GPU", "device": "cuda"})["device"] == "cuda"
+    for broken in ({**base, "accelerator": "GPU", "device": "cpu"}, {**base, "accelerator": "TPU"},
+                   {**base, "policy_sha256": "not-a-digest"}, {**base, "policy_sha256": digest, "extra": 1},
+                   {**base, "timeout_seconds": 0}):
+        with pytest.raises(ValueError):
+            _remote_target(broken)
+    # The pinned spec carries the digest and the mapped device next to the untouched frozen pins.
+    spec = {"timeout_seconds": 60, "max_output_bytes": 262_144, "device": "cpu",
+            "research_proposal": {"approved_by": TS_OWNER_ID, "approval_scope": "owner"}}
+    pinned = ResearchService.apply_remote_target(spec, {**base, "accelerator": "GPU",
+                                                       "timeout_seconds": 7200, "max_output_bytes": 8192})
+    assert pinned["device"] == "cuda" and pinned["timeout_seconds"] == 60 and pinned["max_output_bytes"] == 8192
+    assert pinned["target_runtime"] == {"provider": "kaggle", "python": "3.11.9"}
+    assert pinned["policy_sha256"] == digest
+    assert pinned["research_proposal"]["remote_target"]["policy_sha256"] == digest
+    assert pinned["research_proposal"]["approved_by"] == TS_OWNER_ID
+
+
 def test_only_the_machine_owner_reads_or_writes_the_custom_kaggle_allowance(tmp_path, monkeypatch):
     """The custom allowance is an owner action through the adapter, with no ceiling restated here."""
     settings = dict(auth_mode="tailscale", tailscale_allowed_logins=(TS_OWNER, TS_MEMBER),

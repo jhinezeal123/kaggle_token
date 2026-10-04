@@ -77,6 +77,9 @@ class KaggleCustomConfigure(Payload):
     username: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
     allowed_recipes: list[str] = Field(min_length=1, max_length=16)
     target_python: str | None = Field(default=None, min_length=1, max_length=32)
+    # Optional: sent to the adapter only when the caller states one, so a coordinator whose adapter
+    # predates the accelerator argument keeps its default instead of receiving an unknown keyword.
+    accelerator: str | None = Field(default=None, min_length=1, max_length=8)
     enable: bool = False
     launch_authorized: bool = False
     # Lower bounds only: the exact ceilings are the adapter's own declared ones, so nothing here can

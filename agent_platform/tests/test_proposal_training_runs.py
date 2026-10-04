@@ -263,6 +263,64 @@ def _run_queued(platform, runtime, run_id):
     return runtime.runs.require(run_id)
 
 
+class _ConsumedAllowance:
+    """A labelled stub for the saved allowance: ready once, then consumed, counting every read."""
+
+    def __init__(self, accelerator="CPU"):
+        self.accelerator = accelerator
+        self.reads = 0
+
+    def custom_status(self, account_ref=None):
+        self.reads += 1
+        if self.reads > 1:
+            return {"configured": True, "enabled": True, "ready": False,
+                    "reason": "The declared run budget for this account is spent"}
+        return {"configured": True, "enabled": True, "ready": True, "reason": "ready",
+                "account_ref": account_ref or "fixture-account", "username": "fixture-user",
+                "accelerator": self.accelerator, "target_python": "3.11.9",
+                "policy_sha256": "b" * 64, "max_runtime_seconds": 3600, "max_output_bytes": 4096}
+
+
+def test_a_lost_approval_response_replays_before_the_allowance_is_read_again(platform, monkeypatch):
+    """One accepted spend must replay its own run, and a different selector must conflict first."""
+    prepared = _prepare_training_proposal(platform)
+    allowance = _ConsumedAllowance()
+    monkeypatch.setattr(platform, "kaggle_gate", allowance, raising=False)
+    runtime, workspace_id = prepared.runtime, prepared.workspace.id
+    with _client(platform) as client:
+        body = {"confirm": True, "provider": "kaggle", "account_ref": "fixture-account"}
+        first = client.post(f"/v1/workspaces/{workspace_id}/requests/{prepared.request_id}/run", json=body,
+                            headers={"Idempotency-Key": "approval-replay-fixture"})
+        assert first.status_code == 202, first.text
+        run_id = first.json()["id"]
+        assert allowance.reads == 1
+        assert first.json()["accelerator"] == "CPU" and first.json()["account_ref"] == "fixture-account"
+
+        # The allowance is now consumed and reports itself unready. The same key must still replay the
+        # run it already produced: no second read, no new run, no new job.
+        again = client.post(f"/v1/workspaces/{workspace_id}/requests/{prepared.request_id}/run", json=body,
+                            headers={"Idempotency-Key": "approval-replay-fixture"})
+        assert again.status_code == 202, again.text
+        assert again.json()["id"] == run_id
+        assert allowance.reads == 1, "a replay must not consult the allowance again"
+        stored = runtime.run_repository.find_by_request_key("approval-replay-fixture")
+        assert stored is not None and stored.id == run_id
+        # Exactly one job was queued for this key in total, and the replay added none.
+        job = runtime.jobs.dequeue(kind="run.submit", require_execution=True)
+        assert job is not None and job.payload["run_id"] == run_id
+        assert runtime.jobs.dequeue(kind="run.submit", require_execution=True) is None
+
+        # A different selector on the same key conflicts before any allowance read.
+        for wrong in ({"confirm": True, "provider": "kaggle", "account_ref": "other-account"},
+                      {"confirm": True, "provider": "local"},
+                      {"confirm": True, "provider": "kaggle", "account_ref": "fixture-account",
+                       "accelerator": "GPU"}):
+            conflict = client.post(f"/v1/workspaces/{workspace_id}/requests/{prepared.request_id}/run",
+                                   json=wrong, headers={"Idempotency-Key": "approval-replay-fixture"})
+            assert conflict.status_code == 409, (wrong, conflict.status_code, conflict.text)
+            assert allowance.reads == 1
+
+
 def test_owner_approved_training_proposal_runs_real_local_cpu_training(platform):
     # A small real per-step delay makes intermediate telemetry observable through
     # the same monitor/telemetry path the direct training launch uses.

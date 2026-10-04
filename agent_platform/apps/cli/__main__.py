@@ -78,6 +78,7 @@ def parser():
     custom_configure.add_argument("--recipe",dest="allowed_recipes",action="append",required=True,
                                   help="one exact project.<identifier> recipe; repeat for up to the declared maximum")
     custom_configure.add_argument("--target-python",help="repeat only the Python the verified runtime profile already proved")
+    custom_configure.add_argument("--accelerator",help="only if the composed adapter declares one; CPU is its own default")
     custom_configure.add_argument("--max-runs",type=int,default=1)
     custom_configure.add_argument("--max-runtime-seconds",type=int,default=900)
     custom_configure.add_argument("--max-package-bytes",type=int,default=1_000_000)
@@ -209,11 +210,19 @@ def main(argv=None):
                 if args.custom_action=="status":
                     result=gate.custom_status(args.account_ref)
                 else:
+                    # A stated accelerator is passed only where the composed adapter declares one, so
+                    # a coordinator whose adapter predates it keeps its default instead of erroring.
+                    extra={}
+                    if args.accelerator:
+                        import inspect
+                        if "accelerator" not in inspect.signature(gate.configure_custom).parameters:
+                            return fail("This coordinator's Kaggle adapter cannot set an accelerator yet.",args.json)
+                        extra["accelerator"]=args.accelerator
                     result=gate.configure_custom(args.account_ref,args.username,
                         allowed_recipes=list(args.allowed_recipes),target_python=args.target_python,
                         enable=args.enable,launch_authorized=args.authorize_launch,max_runs=args.max_runs,
                         max_runtime_seconds=args.max_runtime_seconds,max_package_bytes=args.max_package_bytes,
-                        max_input_bytes=args.max_input_bytes,max_output_bytes=args.max_output_bytes)
+                        max_input_bytes=args.max_input_bytes,max_output_bytes=args.max_output_bytes,**extra)
             else:
                 result=configure_kaggle_gate(project,settings.catalog_path,args.account_ref,
                     account_root=settings.kaggle_account_root,

@@ -39,27 +39,42 @@ def _approval_scope(request, actor_id, *, authorized_owner):
         "Only the request's author or an authorized workspace and machine owner may approve its saved proposal")
 
 
-_REMOTE_TARGET_KEYS = ("account_ref", "account_username", "device", "max_output_bytes", "provider",
-                       "python", "timeout_seconds")
+_REMOTE_ACCELERATORS = {"CPU": "cpu", "GPU": "cuda"}
+_REMOTE_TARGET_KEYS = ("accelerator", "account_ref", "account_username", "device", "max_output_bytes",
+                       "policy_sha256", "provider", "python", "timeout_seconds")
 
 
 def _remote_target(value):
     """One approved remote activation, validated exactly, or a refusal.
 
-    The policy decides these values; nothing here widens them. An unknown key, an empty value, a
-    provider other than the adapter's own, or a non-positive bound is refused instead of guessed.
+    The policy decides these values; nothing here widens them. The device the runner understands is
+    mapped from the accelerator the policy declared -- CPU to cpu, GPU to cuda -- instead of being
+    guessed from its spelling, an accelerator this coordinator cannot run on is refused, and the
+    policy digest is part of the pin so an edited allowance is visible rather than adopted.
     """
-    if not isinstance(value, dict) or tuple(sorted(value)) != _REMOTE_TARGET_KEYS:
+    if not isinstance(value, dict):
         raise ValueError("An approved remote activation must carry exactly its declared fields")
-    text = {key: value[key] for key in ("account_ref", "account_username", "device", "provider", "python")}
+    keys = tuple(sorted(value))
+    if keys not in (_REMOTE_TARGET_KEYS, tuple(key for key in _REMOTE_TARGET_KEYS if key != "device")):
+        raise ValueError("An approved remote activation must carry exactly its declared fields")
+    text = {key: value[key] for key in ("account_ref", "account_username", "policy_sha256", "provider", "python")}
     if any(not isinstance(item, str) or not item.strip() or len(item) > 128 for item in text.values()):
         raise ValueError("An approved remote activation carries an invalid identity or runtime field")
     if text["provider"] != "kaggle":
         raise ValueError("Only the declared private Kaggle runtime can be an approved remote activation")
+    digest = text["policy_sha256"]
+    if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+        raise ValueError("An approved remote activation must pin the policy digest it was approved against")
+    accelerator = value["accelerator"]
+    if not isinstance(accelerator, str) or accelerator not in _REMOTE_ACCELERATORS:
+        raise ValueError("The allowance declares an accelerator this coordinator cannot run on")
+    device = _REMOTE_ACCELERATORS[accelerator]
+    if "device" in value and value["device"] != device:
+        raise ValueError("An approved remote activation declares a device its accelerator cannot use")
     bounds = {key: value[key] for key in ("max_output_bytes", "timeout_seconds")}
     if any(type(item) is not int or item <= 0 for item in bounds.values()):
         raise ValueError("An approved remote activation must declare positive runtime and output bounds")
-    return {**value}
+    return {**value, "device": device}
 # An approved Training proposal reuses the existing built-in synthetic CPU recipe
 # and the existing pinned evaluation contract; it declares no new recipe,
 # provider, dependency or dataset.
@@ -342,6 +357,9 @@ class ResearchService:
         return {**spec,
                 "target_runtime": {"provider": target["provider"], "python": target["python"]},
                 "device": target["device"],
+                # The digest sits beside the device so a bundling or prepare helper can compare the
+                # policy the attempt was approved against without walking into the frozen proposal.
+                "policy_sha256": target["policy_sha256"],
                 "timeout_seconds": min(timeout, target["timeout_seconds"]),
                 "max_output_bytes": min(output, target["max_output_bytes"]),
                 "account_ref": target["account_ref"], "account_username": target["account_username"],

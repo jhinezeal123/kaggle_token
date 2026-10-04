@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import inspect
 import json
 import logging
 from pathlib import Path
@@ -449,13 +450,21 @@ def create_app(*, platform=None, settings=None, github_identity=None):
         """
         current = request.app.state.platform
         require_machine_owner(current, who)
+        configure = current.kaggle_gate.configure_custom
+        arguments = {
+            "allowed_recipes": list(body.allowed_recipes), "target_python": body.target_python,
+            "enable": body.enable, "launch_authorized": body.launch_authorized, "max_runs": body.max_runs,
+            "max_runtime_seconds": body.max_runtime_seconds, "max_package_bytes": body.max_package_bytes,
+            "max_input_bytes": body.max_input_bytes, "max_output_bytes": body.max_output_bytes}
+        if body.accelerator is not None:
+            # Stated explicitly, so it is passed explicitly -- but only where the composed adapter
+            # actually declares it, because silently dropping a stated accelerator would be a lie.
+            if "accelerator" not in inspect.signature(configure).parameters:
+                raise HTTPException(status_code=422, detail="This coordinator's Kaggle adapter cannot set an "
+                                                           "accelerator yet; configure it without one")
+            arguments["accelerator"] = body.accelerator
         try:
-            result = current.kaggle_gate.configure_custom(
-                body.account_ref, body.username, allowed_recipes=list(body.allowed_recipes),
-                target_python=body.target_python, enable=body.enable,
-                launch_authorized=body.launch_authorized, max_runs=body.max_runs,
-                max_runtime_seconds=body.max_runtime_seconds, max_package_bytes=body.max_package_bytes,
-                max_input_bytes=body.max_input_bytes, max_output_bytes=body.max_output_bytes)
+            result = configure(body.account_ref, body.username, **arguments)
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return jsonable_encoder(result)
@@ -639,11 +648,36 @@ def create_app(*, platform=None, settings=None, github_identity=None):
         # The two lines above are the approval authority: this caller is a workspace owner and is
         # the shared machine owner, so it may approve another member's frozen proposal. The request's
         # recorded author is never rewritten; the pin records who actually approved.
+        prior = rt.run_repository.find_by_request_key(idempotency_key)
+        if prior is not None:
+            # A lost response must replay the run this key already produced, and it must do so before
+            # any allowance is read: one approved spend may have consumed the only remaining run, so
+            # asking the policy again would refuse a key that was already accepted. The stored run is
+            # the intent authority -- same actor, workspace, experiment, frozen request and pinned
+            # diff, and exactly the selectors this body asks for.
+            saved = prior.spec_snapshot.get("execution_spec") if isinstance(prior.spec_snapshot, dict) else None
+            frozen = saved.get("research_proposal") if isinstance(saved, dict) else None
+            if not isinstance(frozen, dict) or not isinstance(frozen.get("remote_target"), (dict, type(None))):
+                raise ConflictError("The stored run has no immutable intent snapshot to replay")
+            exact = (prior.requested_by == who.id and prior.workspace_id == workspace_id
+                     and prior.experiment_id == experiment.id and frozen.get("request_id") == request_id
+                     and frozen.get("diff_sha256") == proposal.get("diff_sha256")
+                     and prior.provider == body.provider and prior.account_ref == body.account_ref)
+            target = frozen.get("remote_target") or {}
+            if body.accelerator is not None and body.accelerator != prior.accelerator:
+                exact = False
+            if prior.provider == "kaggle" and target.get("accelerator") != prior.accelerator:
+                exact = False
+            if not exact:
+                raise ConflictError("Idempotency key reused for a different approval intent")
+            return jsonable_encoder(rt.runs.launch(
+                experiment.id, provider=prior.provider, actor_id=who.id, account_ref=prior.account_ref,
+                accelerator=prior.accelerator, request_key=idempotency_key, execution_spec=dict(saved)))
         remote_target = None
         if body.provider == "kaggle":
-            # The saved allowance decides everything: its readiness, its device and its bounds. The
-            # body only selects an account, and a selector the allowance does not declare is refused
-            # rather than substituted.
+            # The saved allowance decides everything: its readiness, its accelerator and its bounds.
+            # The body only selects an account, and a selector the allowance does not declare is
+            # refused rather than substituted.
             if not body.account_ref:
                 raise HTTPException(status_code=422,
                                     detail="A custom Kaggle approval needs the exact account reference it spends")
@@ -655,15 +689,22 @@ def create_app(*, platform=None, settings=None, github_identity=None):
             if body.accelerator is not None and body.accelerator != declared:
                 raise HTTPException(status_code=422, detail=f"This allowance declares the {declared} device; "
                                                            f"it cannot be approved for {body.accelerator}")
-            remote_target = {"provider": "kaggle", "python": status["target_python"],
-                             "device": str(declared).lower(), "timeout_seconds": status["max_runtime_seconds"],
+            # The accelerator and the policy digest are frozen with the approval, so the runner gets
+            # the device it understands and an edited allowance cannot be adopted by a queued attempt.
+            remote_target = {"provider": "kaggle", "python": status["target_python"], "accelerator": declared,
+                             "policy_sha256": status["policy_sha256"],
+                             "timeout_seconds": status["max_runtime_seconds"],
                              "max_output_bytes": status["max_output_bytes"],
                              "account_ref": status["account_ref"], "account_username": status["username"]}
         execution_spec = rt.research.build_proposal_execution_spec(request_id, who.id, experiment,
                                                                   authorized_owner=True)
-        execution_spec = rt.research.apply_remote_target(execution_spec, remote_target)
+        try:
+            execution_spec = rt.research.apply_remote_target(execution_spec, remote_target)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         run = rt.runs.launch(experiment.id, provider=body.provider, actor_id=who.id,
                              account_ref=(None if remote_target is None else remote_target["account_ref"]),
+                             accelerator=(None if remote_target is None else remote_target["accelerator"]),
                              request_key=idempotency_key, execution_spec=execution_spec)
         return jsonable_encoder(run)
 
