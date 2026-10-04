@@ -14,6 +14,17 @@ from typing import Any, Protocol
 MEMBER_JOB_STATES = ("queued", "claimed", "cancelling", "cancelled", "done", "quarantined")
 STAGE_ROLES = ("planner", "coder", "checker", "analyst")
 LIVE_STATES = ("claimed", "cancelling")
+# The one agent profile the coordinator's member-local research service is authorized for, and the
+# two honest member actions: one when the connector is not running, one when the owner has not
+# enabled it at all. Neither promises that an earlier stage job will still execute.
+MEMBER_LOCAL_PROFILE = "member-local"
+MEMBER_WORKER_HINT = ("Start the foreground member connector for this workspace on your own machine, then "
+                      "submit this request again: the coordinator never runs this stage itself, and no "
+                      "earlier stage job will execute.")
+MEMBER_WORKER_ENABLE = ("Owner must enable the member-local connector for this coordinator "
+                        "(MEMBER_CLI_ENABLED=true) and restart it, then the workspace writer starts the "
+                        "foreground member connector and submits this request again: nothing ran here and "
+                        "no coordinator runtime was used.")
 
 
 class MemberJobError(Exception):
@@ -63,5 +74,5 @@ class MemberJobsStore(Protocol):
     def confirm_cancel(self, job_id: str, *, nonce: str, now: str) -> tuple[MemberStageJob | None, bool]: ...
     def quarantine(self, job_id: str, reason: str, *, now: str) -> MemberStageJob | None: ...
     def quarantine_expired(self, now: str) -> list[str]: ...
-    def quarantine_live_on_startup(self, reason: str, *, now: str) -> list[str]: ...
+    def quarantine_outstanding_on_startup(self, reason: str, *, now: str) -> list[str]: ...
     def append_event(self, job_id: str, *, event_type: str, actor_id: str | None, payload: dict[str, Any]) -> None: ...

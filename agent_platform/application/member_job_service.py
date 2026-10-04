@@ -121,10 +121,11 @@ class MemberJobService:
         return ids
 
     def quarantine_on_startup(self, *, now: datetime) -> list[str]:
+        """Every outstanding job is quarantined for review: nothing is claimable after a restart."""
         stamp = iso(now)
-        reason = "claim survived a coordinator restart; review required"
+        reason = "stage job survived a coordinator restart; review required"
         with self._uow.transaction():
-            ids = self._store.quarantine_live_on_startup(reason, now=stamp)
+            ids = self._store.quarantine_outstanding_on_startup(reason, now=stamp)
             for job_id in ids:
                 self._store.append_event(job_id, event_type="member_stage_job.quarantined", actor_id=None,
                                          payload={"at": stamp, "reason": reason})

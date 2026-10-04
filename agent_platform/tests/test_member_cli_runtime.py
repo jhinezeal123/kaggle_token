@@ -179,14 +179,35 @@ def test_missing_or_wrong_workspace_request_queues_nothing(tmp_path):
     assert rows(path, "SELECT COUNT(*) FROM events") == [(0,)]
 
 
-def test_unclaimed_timeout_quarantines_once_and_never_queues_a_second_job(tmp_path, monkeypatch):
-    monkeypatch.setattr(runtime_module, "DEFAULT_POLL_SECONDS", 0.01)
-    path, _, _, runtime = build(tmp_path)
+def test_unclaimed_stage_is_quarantined_with_the_resubmit_hint(tmp_path):
+    # claim_wait_seconds is injected directly: the constructor default was bound when the class was
+    # created, so patching the module constant afterwards would not change it.
+    path, _, service, runtime = build(tmp_path, claim_wait_seconds=0.05)
+    request = RuntimeRequest("req-1", "coder", "p", Path(COORDINATOR_ROOT), timeout_seconds=30,
+                             max_output_bytes=1000)
+    with pytest.raises(RuntimePermissionRequired) as failure:
+        runtime.run(request, lambda event: None, lambda: False)
+    assert "submit this request again" in str(failure.value)
+    # Nothing ran, and the one outstanding job is quarantined for review rather than left claimable:
+    # no living research consumer would ever read a result for it, so it must not become an orphan.
+    assert rows(path, "SELECT state FROM member_stage_jobs") == [("quarantined",)]
+    assert rows(path, "SELECT COUNT(*) FROM member_stage_jobs") == [(1,)]
+    assert rows(path, "SELECT event_type FROM events ORDER BY sequence") == [
+        ("member_stage_job.queued",), ("member_stage_job.quarantined",)]
+    assert ("member_stage_job.done",) not in rows(path, "SELECT event_type FROM events")
+    assert service.claim(workspace_id=WS, actor_id=OWNER, now=datetime.now(timezone.utc)) is None
+
+
+def test_unclaimed_stage_past_its_absolute_deadline_is_quarantined_once(tmp_path):
+    # The connector wait window is clamped by the stage deadline and the deadline is handled first,
+    # so a budget that expires with nothing claimed keeps the existing deadline failure.
+    path, _, _, runtime = build(tmp_path, claim_wait_seconds=99.0)
     request = RuntimeRequest("req-1", "coder", "p", Path(COORDINATOR_ROOT), timeout_seconds=1,
                              max_output_bytes=1000)
     with pytest.raises(TimeoutError):
         runtime.run(request, lambda event: None, lambda: False)
     assert rows(path, "SELECT state FROM member_stage_jobs") == [("quarantined",)]
+    assert rows(path, "SELECT COUNT(*) FROM member_stage_jobs") == [(1,)]
     assert rows(path, "SELECT event_type FROM events ORDER BY sequence") == [
         ("member_stage_job.queued",), ("member_stage_job.quarantined",)]
 

@@ -17,6 +17,7 @@ from agent_platform.ports.research_outputs import (EDITABLE_WORKLOAD_RUNNER_REFE
     parse_research_output, proposal_helper_names, research_role_instruction,
     validate_editable_workload_files)
 from agent_platform.ports.research_proposals import ResearchProposalInputs, canonical_proposal_diff
+from agent_platform.ports.member_jobs import MEMBER_LOCAL_PROFILE, MEMBER_WORKER_ENABLE, MEMBER_WORKER_HINT
 from agent_platform.ports.errors import PermissionDeniedError
 
 _ID=re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$")
@@ -539,7 +540,11 @@ class ResearchService:
                runtime_kind: str = "", endpoint: str = "", credential_env: str = "",
                budget: dict[str, Any] | None = None, autonomy: str = "",
                baseline_id: str = "", data_spec: dict[str, Any] | None = None,
-               evaluation: dict[str, Any] | None = None, idempotency_key: str | None = None):
+               evaluation: dict[str, Any] | None = None, idempotency_key: str | None = None,
+               member_worker_connected: bool | None = None):
+        """Admit one request. ``member_worker_connected`` is the caller's own live presence read for
+        the member-local profile: when the member's connector is not running, the request parks in
+        WAITING_USER before any stage job exists, instead of queuing work nothing would consume."""
         if not isinstance(text,str) or not text.strip() or len(text)>16000:raise ValueError("Request text is invalid")
         if _has_sensitive_field(text):raise ValueError("Remove credentials or private keys from the request text")
         if task_kind not in _TASKS:raise ValueError("Unsupported research task type")
@@ -623,6 +628,11 @@ class ResearchService:
         selected=self.selects_authorized_runtime(agent_profile,runtime_kind)
         if not selected:required["installed_cli_or_runtime_authorization"]=False
         missing=[name for name,ok in required.items() if not ok]
+        if member_worker_connected is False and selected:
+            # The member-local profile is spent on the member's own machine: with no connector
+            # polling for this workspace there is nothing to run the stage, so the request parks
+            # before any stage job, bundle or run exists.
+            missing=missing+["member_worker_connected"]
         if contract_findings:
             # An owner contract that is incomplete, invalid or uncorroborated is a
             # missing owner action: it parks this request durably before the planner,
@@ -652,9 +662,15 @@ class ResearchService:
             if contract_findings:
                 owner_action=("Owner must complete or remove baseline.module_contract in the workspace baseline JSON "
                               "before any agent run: "+"; ".join(contract_findings))
-            owner_action=owner_action if contract_findings else ("Owner must opt in to the local Codex profile in .env.platform with AGENT_CODEX_CLI_ENABLED=true, AGENT_CODEX_MODEL=gpt-6-luna and AGENT_CODEX_REASONING_EFFORT=max, then restart the coordinator. "
-                          "The local default cap is 5 minutes and 0 repairs; pin baseline/data/evaluation and resubmit explicitly." if agent_profile=="codex-local" else
-                          "Owner must configure and authorize a local agent CLI profile or API runtime; select the profile and model endpoint; set budget/autonomy; pin baseline, dataset and evaluation. For Processing, define expected outputs instead of a score.")
+            elif agent_profile==MEMBER_LOCAL_PROFILE and ("member_worker_connected" in missing or self.runtime is None):
+                # Either no connector is polling, or the owner has not enabled one at all: both end
+                # in the same honest resubmit action, and neither promises an old stage will run.
+                owner_action=MEMBER_WORKER_HINT if "member_worker_connected" in missing else MEMBER_WORKER_ENABLE
+            elif agent_profile=="codex-local":
+                owner_action=("Owner must opt in to the local Codex profile in .env.platform with AGENT_CODEX_CLI_ENABLED=true, AGENT_CODEX_MODEL=gpt-6-luna and AGENT_CODEX_REASONING_EFFORT=max, then restart the coordinator. "
+                              "The local default cap is 5 minutes and 0 repairs; pin baseline/data/evaluation and resubmit explicitly.")
+            else:
+                owner_action=("Owner must configure and authorize a local agent CLI profile or API runtime; select the profile and model endpoint; set budget/autonomy; pin baseline, dataset and evaluation. For Processing, define expected outputs instead of a score.")
             return self.workbench.update_request_progress(self.workspace_id,created["id"],status="WAITING_USER",
                 stage="resolve_agent",state="WAITING_USER",detail="Complete G2 selections: "+", ".join(missing),
                 fields={"waiting_reason":"G2 policy, source and evaluation inputs are incomplete.",
@@ -781,7 +797,13 @@ class ResearchService:
             report["code_diff"]=str(patch_path.relative_to(self.artifact_root))
             report["diff_sha256"]=diff_digest
             return self.workbench.update_request_progress(self.workspace_id,request_id,status="SUCCEEDED",stage="analysis",state="SUCCEEDED",detail="Evidence report saved; no run outcome inferred",fields={"report":report,"comparability":"UNVERIFIED"})
-        except RuntimePermissionRequired:
+        except RuntimePermissionRequired as exc:
+            if req["agent_profile"]==MEMBER_LOCAL_PROFILE:
+                # The member profile is run by a worker on the member's own machine: a permission
+                # decision here is that worker's absence or stall, never the coordinator's runtime.
+                hint=str(exc) or MEMBER_WORKER_HINT
+                return self.workbench.update_request_progress(self.workspace_id,request_id,status="WAITING_USER",stage="member_worker",state="WAITING_USER",detail=hint,
+                    fields={"waiting_reason":hint,"required_action":MEMBER_WORKER_HINT})
             return self.workbench.update_request_progress(self.workspace_id,request_id,status="WAITING_USER",stage="permission",state="WAITING_USER",detail="Agent requested a permission decision.",fields={"waiting_reason":"Agent requested permission for an action.","required_action":"Review the exact requested action and authorize it before continuing."})
         except RuntimeCancelled:
             return self.workbench.update_request_progress(self.workspace_id,request_id,status="CANCELLED",stage="research",state="CANCELLED",detail="Agent cancellation was confirmed by the local runtime.",fields={"waiting_reason":"The local agent attempt was cancelled."})

@@ -243,16 +243,40 @@ def test_queued_absolute_deadline_is_quarantined_without_any_claim(tmp_path):
     assert rows(path, "SELECT state,lease_nonce FROM member_stage_jobs WHERE id=?", (job.id,)) == [("quarantined", None)]
 
 
-def test_restart_quarantines_claimed_and_cancelling_jobs(tmp_path):
+def test_restart_quarantines_every_outstanding_job(tmp_path):
     path, _, _, service = build(tmp_path)
+    # Claim first, queue last: `claim_oldest` would otherwise take the queued row as `first`.
     first, _ = claimed(service)
-    second, second_claim = claimed(service, request_id="req-2")
+    second, _ = claimed(service, request_id="req-2")
     service.request_cancel(job_id=second.id, workspace_id=WS, actor_id=ACTOR, now=NOW)
+    queued = open_job(service, request_id="req-queued")
+    assert len({first.id, second.id, queued.id}) == 3
     later = NOW + timedelta(seconds=1)
-    assert sorted(service.quarantine_on_startup(now=later)) == sorted([first.id, second.id])
+    assert sorted(service.quarantine_on_startup(now=later)) == sorted([queued.id, first.id, second.id])
     assert rows(path, "SELECT id,state FROM member_stage_jobs ORDER BY id") == sorted(
-        [(first.id, "quarantined"), (second.id, "quarantined")])
+        [(queued.id, "quarantined"), (first.id, "quarantined"), (second.id, "quarantined")])
     assert service.claim(workspace_id=WS, actor_id=ACTOR, now=later) is None
+    assert events(path, queued.id) == [("member_stage_job.queued",), ("member_stage_job.quarantined",)]
+
+
+def test_restart_leaves_terminal_receipts_untouched(tmp_path):
+    path, _, _, service = build(tmp_path)
+    done, done_claim = claimed(service)
+    service.submit_result(job_id=done.id, workspace_id=WS, actor_id=ACTOR, nonce=done_claim.lease_nonce,
+                          context_digest="ctx-1", payload=good_payload(), now=NOW)
+    cancelled = open_job(service, request_id="req-cancelled")
+    service.request_cancel(job_id=cancelled.id, workspace_id=WS, actor_id=ACTOR, now=NOW)
+    failed, failed_claim = claimed(service, request_id="req-failed")
+    service.submit_failure(job_id=failed.id, workspace_id=WS, actor_id=ACTOR, nonce=failed_claim.lease_nonce,
+                           context_digest="ctx-1", error={"code": "cli_exit", "message": "boom"}, now=NOW)
+    before = rows(path, "SELECT id,state,result_digest,result_payload,last_error,updated_at FROM member_stage_jobs "
+                        "ORDER BY id")
+    timeline = rows(path, "SELECT event_type FROM events ORDER BY sequence")
+    assert service.quarantine_on_startup(now=NOW + timedelta(seconds=1)) == []
+    assert rows(path, "SELECT id,state,result_digest,result_payload,last_error,updated_at FROM member_stage_jobs "
+                      "ORDER BY id") == before
+    assert rows(path, "SELECT event_type FROM events ORDER BY sequence") == timeline
+    assert sorted(row[1] for row in before) == ["cancelled", "done", "quarantined"]
 
 
 def test_cancellation_requires_the_job_actor(tmp_path):

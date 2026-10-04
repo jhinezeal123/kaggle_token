@@ -15,9 +15,12 @@ from agent_platform.ports.agent_runtime import (
     RuntimeRequest,
     RuntimeResult,
 )
-from agent_platform.ports.member_jobs import MemberJobConflict, MemberJobsStore
+from agent_platform.ports.member_jobs import MEMBER_WORKER_HINT, MemberJobConflict, MemberJobsStore
 
 DEFAULT_POLL_SECONDS = 0.5
+# How long one stage waits for a member connector to claim it before the request is handed back to
+# its author with the one action that unblocks it; the unclaimed job is quarantined for review.
+DEFAULT_CLAIM_WAIT_SECONDS = 30.0
 CANCEL_ACK_SECONDS = 5.0
 LOCAL_ROOT_PLACEHOLDER = "."
 
@@ -53,6 +56,7 @@ class MemberCliRuntime:
 
     def __init__(self, *, workspace_id: str, requests: RequestLookup, service: MemberJobService,
                  store: MemberJobsStore, poll_seconds: float = DEFAULT_POLL_SECONDS,
+                 claim_wait_seconds: float = DEFAULT_CLAIM_WAIT_SECONDS,
                  sleep: Callable[[float], None] = time.sleep,
                  monotonic: Callable[[], float] = time.monotonic) -> None:
         self._workspace_id = workspace_id
@@ -60,6 +64,7 @@ class MemberCliRuntime:
         self._service = service
         self._store = store
         self._poll_seconds = poll_seconds
+        self._claim_wait_seconds = claim_wait_seconds
         self._sleep = sleep
         self._monotonic = monotonic
 
@@ -94,6 +99,7 @@ class MemberCliRuntime:
         progress(RuntimeProgress(stage=request.role, message="waiting for the member CLI worker"))
 
         started = self._monotonic()
+        claim_horizon = min(self._claim_wait_seconds, float(request.timeout_seconds))
         while True:
             state = self._service.metadata(job_id=job.id, workspace_id=self._workspace_id, actor_id=assignee)
             job_state = state["state"]
@@ -105,13 +111,21 @@ class MemberCliRuntime:
                 raise RuntimePermissionRequired("member-local stage is uncertain")
             if cancelled():
                 self._handle_cancel(job.id, assignee, request, started, progress)
-            if self._monotonic() - started >= request.timeout_seconds:
+            elapsed = self._monotonic() - started
+            if elapsed >= request.timeout_seconds:
                 if job_state in ("claimed", "cancelling"):
                     self._uncertain(job.id, assignee, progress,
                                     "the claimed stage stopped responding; review the member CLI run")
                     raise RuntimePermissionRequired("member-local stage is uncertain")
                 self._quarantine(job.id, assignee, "stage deadline exceeded before any claim")
                 raise TimeoutError("member-local stage exceeded its absolute deadline")
+            if job_state == "queued" and elapsed >= claim_horizon:
+                # No member connector claimed this stage. Nothing in this process would ever consume
+                # a result for it, so the outstanding job is quarantined for review instead of being
+                # left claimable as an orphan, and the request goes back to its author with the one
+                # honest action: start the connector, then submit again. Nothing ran here.
+                self._quarantine(job.id, assignee, "no member connector claimed this stage in time")
+                raise RuntimePermissionRequired(MEMBER_WORKER_HINT)
             self._sleep(self._poll_seconds)
 
     # -- cancellation ----------------------------------------------------------

@@ -248,6 +248,7 @@ def test_settings_default_and_byo_config_contract(tmp_path):
                      dict(agent_cli_enabled=True, agent_cli_executable="relative/python.exe"),
                      dict(agent_cli_executable=sys.executable, agent_cli_profile="bad profile"),
                      dict(agent_cli_executable=sys.executable, agent_cli_profile="codex-local"),
+                     dict(agent_cli_executable=sys.executable, agent_cli_profile="member-local"),
                      dict(agent_cli_executable=sys.executable, agent_cli_args=("ok", "bad\x00arg")),
                      dict(agent_cli_executable=sys.executable, agent_cli_env_passthrough=("BAD-NAME",)),
                      dict(agent_cli_executable=sys.executable, agent_cli_max_minutes=0),

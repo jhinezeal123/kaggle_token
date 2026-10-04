@@ -23,6 +23,7 @@ from agent_platform.application.research_execution_reports import ResearchExecut
 from agent_platform.execution.bundle import RECIPES, load_verified, sha256
 from agent_platform.domain.enums import RunStatus
 from agent_platform.ports.errors import ApplicationError, ConflictError, NotFoundError, PermissionDeniedError
+from agent_platform.ports.member_jobs import MEMBER_LOCAL_PROFILE
 
 
 # The only log-mirror fields any response may carry. The durable row also holds the
@@ -188,6 +189,31 @@ def _can_create_workspace(settings, actor_id: str) -> bool:
     return True
 
 
+def _member_worker_connected(platform, workspace_id: str, actor_id: str, member_owned: bool):
+    """This actor's own live member-connector presence, read only for a member-local request.
+
+    A pure read of the process-local mark for exactly this (workspace, actor) pair: it resolves no
+    runtime, launches nothing and writes nothing. `False` parks the request before any stage job
+    exists; for every other profile the admission question does not exist and stays unanswered.
+    """
+    if not member_owned:
+        return None
+    return platform.member_status(workspace_id, actor_id)["connected"]
+
+
+def _research_for(runtime, profile: str):
+    """One explicit agent profile selects one research service, or nothing changes.
+
+    The member-local profile is served only by the workspace's member-local research service: there
+    is no fallback to the coordinator's runtime, so a member request can never spend a coordinator
+    CLI. The second answer says whether this is that member-owned service, which is what keeps the
+    coordinator's shared-credential owner rule off a stage the member's own machine runs.
+    """
+    if profile == MEMBER_LOCAL_PROFILE:
+        return runtime.member_research, True
+    return runtime.research, False
+
+
 from agent_platform.apps.api.member_jobs import router as member_jobs_router  # noqa: E402
 
 
@@ -291,6 +317,8 @@ def create_app(*, platform=None, settings=None, github_identity=None):
             "coordinator": current.scheduler.health_snapshot(),
             "jobs": runtime.jobs.counts_by_state(),
             "accounts": accounts,
+            # This caller's own member-local state only: a pure read of the process-local mark.
+            "member_cli": current.member_status(workspace_id, who.id),
         })
 
     def require_machine_owner(current, who):
@@ -394,7 +422,10 @@ def create_app(*, platform=None, settings=None, github_identity=None):
                 "runtime": {**platform.agent_runtime_descriptor(),
                             "owner_allowed": _is_machine_owner(platform.settings, who.id)},
                 "capabilities": {"can_admin_accounts": _is_machine_owner(platform.settings, who.id),
-                                 "can_create_workspace": _can_create_workspace(platform.settings, who.id)}}
+                                 "can_create_workspace": _can_create_workspace(platform.settings, who.id)},
+                # Whether this coordinator serves the member-local profile at all. No actor's
+                # last-seen mark, stage job or workspace state is exposed here.
+                "member_cli_enabled": bool(platform.settings.member_cli_enabled)}
 
     @app.get("/v1/workspaces")
     def list_workspaces(request: Request, who: Actor = Depends(actor)):
@@ -493,17 +524,22 @@ def create_app(*, platform=None, settings=None, github_identity=None):
                        who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who, write=True)
         profile = body.agent_profile.strip()
+        service, member_owned = _research_for(rt, profile)
         runtime_kind = body.runtime_kind or (
-            "cli" if profile == "codex-local" or rt.research.selects_authorized_runtime(profile, "cli") else "")
-        if rt.research.selects_authorized_runtime(profile, runtime_kind):
+            "cli" if member_owned or profile == "codex-local"
+            or service.selects_authorized_runtime(profile, "cli") else "")
+        # A member-local stage is spent on the member's own machine, so the coordinator's
+        # shared-credential owner rule does not apply to it; every coordinator runtime keeps it.
+        if not member_owned and service.selects_authorized_runtime(profile, runtime_kind):
             require_shared_credential_owner(request.app.state.platform, who)
-        result=rt.research.submit(who.id, body.text, body.task_kind, profile,
+        result=service.submit(who.id, body.text, body.task_kind, profile,
             runtime_kind=runtime_kind, endpoint=body.endpoint, credential_env=body.credential_env,
             budget=body.budget, autonomy=body.autonomy, baseline_id=body.baseline_id,
-            data_spec=body.data_spec, evaluation=body.evaluation,idempotency_key=idempotency_key)
+            data_spec=body.data_spec, evaluation=body.evaluation,idempotency_key=idempotency_key,
+            member_worker_connected=_member_worker_connected(request.app.state.platform, workspace_id, who.id, member_owned))
         replay=result.pop("_idempotent_replay",False)
         if result.get("status")=="PENDING" and not replay:
-            background.add_task(rt.research.run_fixture_or_authorized,result["id"])
+            background.add_task(service.run_fixture_or_authorized,result["id"])
         return result
 
     @app.get("/v1/workspaces/{workspace_id}/requests")
@@ -953,14 +989,17 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     def command(workspace_id: str, body: AskCreate, request: Request, who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who, write=True)
         profile = body.agent_profile.strip()
+        service, member_owned = _research_for(rt, profile)
         runtime_kind = body.runtime_kind or (
-            "cli" if profile == "codex-local" or rt.research.selects_authorized_runtime(profile, "cli") else "")
-        if rt.research.selects_authorized_runtime(profile, runtime_kind):
+            "cli" if member_owned or profile == "codex-local"
+            or service.selects_authorized_runtime(profile, "cli") else "")
+        if not member_owned and service.selects_authorized_runtime(profile, runtime_kind):
             require_shared_credential_owner(request.app.state.platform, who)
-        return rt.research.submit(who.id, body.text, body.task_kind, profile,
+        return service.submit(who.id, body.text, body.task_kind, profile,
             runtime_kind=runtime_kind, endpoint=body.endpoint, credential_env=body.credential_env,
             budget=body.budget, autonomy=body.autonomy, baseline_id=body.baseline_id,
-            data_spec=body.data_spec, evaluation=body.evaluation)
+            data_spec=body.data_spec, evaluation=body.evaluation,
+            member_worker_connected=_member_worker_connected(request.app.state.platform, workspace_id, who.id, member_owned))
 
     return app
 

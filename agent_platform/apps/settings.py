@@ -6,6 +6,8 @@ from pathlib import Path
 import re
 from urllib.parse import urlsplit
 
+from agent_platform.ports.member_jobs import MEMBER_LOCAL_PROFILE
+
 TAILSCALE_ACTOR_PREFIX = "tailscale:"
 TAILSCALE_LOGIN_MAX = 320
 RESERVED_AGENT_CLI_PROFILE = "codex-local"
@@ -197,8 +199,8 @@ class Settings:
             raise ValueError("AGENT_CODEX_CLI_ENABLED and AGENT_CLI_ENABLED cannot both authorize a runtime")
         if not isinstance(self.agent_cli_profile, str) or not _AGENT_CLI_PROFILE.fullmatch(self.agent_cli_profile):
             raise ValueError("AGENT_CLI_PROFILE must be 1-120 characters of letters, digits, dot, dash or underscore")
-        if self.agent_cli_profile == RESERVED_AGENT_CLI_PROFILE:
-            raise ValueError("AGENT_CLI_PROFILE is reserved for the existing Codex composition")
+        if self.agent_cli_profile in {RESERVED_AGENT_CLI_PROFILE, MEMBER_LOCAL_PROFILE}:
+            raise ValueError("AGENT_CLI_PROFILE is reserved for an existing composition")
         if not isinstance(self.agent_cli_executable, str) or "\x00" in self.agent_cli_executable:
             raise ValueError("AGENT_CLI_EXECUTABLE must be a string without NUL")
         if self.agent_cli_enabled and not self.agent_cli_executable.strip():

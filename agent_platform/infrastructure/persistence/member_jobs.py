@@ -215,10 +215,16 @@ class SqliteMemberJobsStore:
                 )
         return ids
 
-    def quarantine_live_on_startup(self, reason: str, *, now: str) -> list[str]:
+    def quarantine_outstanding_on_startup(self, reason: str, *, now: str) -> list[str]:
+        """Every still-outstanding job becomes reviewable; a restart never leaves one claimable.
+
+        A queued job is included: once its parent request has been parked by the restart, nothing in
+        this process will run that stage, so an unclaimed row would only sit there waiting for a
+        worker that must not pick it up. Terminal rows are never touched.
+        """
         with self._session.transaction(), self._session.connection() as connection:
             rows = connection.execute(
-                f"SELECT id FROM {TABLE} WHERE state IN ('claimed','cancelling')"
+                f"SELECT id FROM {TABLE} WHERE state IN ('queued','claimed','cancelling')"
             ).fetchall()
             ids = [row["id"] for row in rows]
             for job_id in ids:

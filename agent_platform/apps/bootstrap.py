@@ -49,7 +49,9 @@ from agent_platform.infrastructure.persistence.repositories import (
     CommentRepository, EventStore, ExperimentRepository, RunRepository,
 )
 from agent_platform.application.member_job_service import MemberJobService
+from agent_platform.infrastructure.member_cli_runtime import MemberCliRuntime
 from agent_platform.infrastructure.persistence.member_jobs import SqliteMemberJobsStore
+from agent_platform.ports.member_jobs import MEMBER_LOCAL_PROFILE, MEMBER_WORKER_HINT
 from agent_platform.infrastructure.persistence.session import SQLiteSession
 from agent_platform.infrastructure.persistence.workbench import WorkbenchStore
 from agent_platform.infrastructure.persistence.tracking_cache import SQLiteTrackingCache
@@ -61,6 +63,8 @@ from agent_platform.infrastructure.wandb_reader import WandbSdkProcessReader
 from agent_platform.apps.settings import tailscale_actor_id
 
 logger = logging.getLogger(__name__)
+# How long one member worker's last-seen mark counts as connected for the workspace health read.
+MEMBER_PRESENCE_TTL_SECONDS = 15.0
 _NOTION_JOB_MAX_SECONDS = 50.0
 _NOTION_JOB_FINALIZATION_MARGIN_SECONDS = 10.0
 # The one Notion lane serves exactly these durable kinds; anything else fails
@@ -310,6 +314,7 @@ class WorkspaceRuntime:
     notion_logs: NotionLogService
     notion_notes: NotionNotesService
     member_jobs: MemberJobService | None = None
+    member_research: ResearchService | None = None
 
 
 class _WorkspaceEvents:
@@ -440,6 +445,11 @@ class Platform:
             for workspace_id in self.catalog.ready_workspace_ids():
                 runtime = self.workspace(workspace_id)
                 runtime.research.recover_interrupted()
+                # No request in this process is running the stages of a pre-restart job, so every
+                # still-outstanding member job (queued included) is quarantined for review in the
+                # same transaction that records its event; terminal rows are never touched.
+                if runtime.member_jobs is not None:
+                    runtime.member_jobs.quarantine_on_startup(now=datetime.now(timezone.utc))
                 runtime.tracking.recover_interrupted()
             if self.settings.auth_mode == "local":
                 self.catalog.ensure_user(self.settings.local_user, self.settings.local_user)
@@ -501,6 +511,30 @@ class Platform:
                 "max_minutes": decision.max_minutes, "max_repairs": decision.max_repairs,
                 "unavailable_reason": decision.unavailable_reason}
 
+    def member_status(self, workspace_id: str, actor_id: str, *, now: datetime | None = None) -> dict:
+        """This one actor's own member-local state in one workspace; a pure read.
+
+        It projects the process-local last-seen mark of exactly this (workspace, actor) pair and
+        never another actor's, resolves no runtime, probes nothing, starts nothing, takes no lease
+        and writes no row, event or mark. `connected` is that mark inside a short fixed window, so a
+        restart (empty marks) honestly reports not connected.
+        """
+        stamp = self.member_presence.get((workspace_id, actor_id))
+        moment = datetime.now(timezone.utc) if now is None else now
+        connected = False
+        if isinstance(stamp, str):
+            try:
+                connected = (moment - datetime.fromisoformat(stamp)).total_seconds() <= MEMBER_PRESENCE_TTL_SECONDS
+            except ValueError:
+                connected = False
+        decision = self._agent_runtime_decision
+        minutes, repairs = ((decision.max_minutes, decision.max_repairs) if decision is not None
+                            else (int(self.settings.codex_max_minutes), int(self.settings.codex_max_repairs)))
+        enabled = bool(self.settings.member_cli_enabled)
+        return {"enabled": enabled, "profile": MEMBER_LOCAL_PROFILE, "last_seen": stamp,
+                "connected": connected, "max_minutes": minutes, "max_repairs": repairs,
+                "hint": MEMBER_WORKER_HINT if enabled else ""}
+
     def workspace(self, workspace_id):
         path = self.catalog.workspace_path(workspace_id)
         session = SQLiteSession(path, workspace_id, busy_timeout_ms=self.settings.busy_timeout_ms)
@@ -532,8 +566,24 @@ class Platform:
         notion_notes = NotionNotesService(workspace_id, SQLiteNotionNotesStore(session, jobs),
                                           self.notion_transport,
                                           owner_probe=self._notion_owner_probe(workspace_id))
+        # The member-local profile is one more ResearchService over the same workbench, artifact
+        # root, proposal inputs and owner caps: the member stage jobs and this service share the
+        # workspace session, and the runtime that carries them is composed only when the owner has
+        # explicitly enabled the connector. With it disabled the service still exists, so an
+        # explicit member-local request parks in WAITING_USER with the enable action instead of
+        # falling back to any coordinator runtime.
+        member_jobs_store = SqliteMemberJobsStore(session)
+        member_jobs = MemberJobService(session, member_jobs_store)
+        member_runtime = (MemberCliRuntime(workspace_id=workspace_id, requests=workbench,
+                                           service=member_jobs, store=member_jobs_store)
+                          if self.settings.member_cli_enabled else None)
+        member_research = ResearchService(workspace_id, workbench, self.catalog.data_dir / "research",
+                                          member_runtime, authorized_profile=MEMBER_LOCAL_PROFILE,
+                                          max_minutes_cap=decision.max_minutes,
+                                          max_repair_cap=decision.max_repairs,
+                                          proposal_inputs=proposal_inputs)
         return WorkspaceRuntime(session, experiments, runs, collaboration, events, jobs, run_repo, workbench, execution, research, tracking, notion, notion_logs, notion_notes,
-                              MemberJobService(session, SqliteMemberJobsStore(session)))
+                              member_jobs, member_research)
 
     def _notion_owner_probe(self, workspace_id):
         """Read-only permission probe for one workspace: `actor_id -> bool`.
