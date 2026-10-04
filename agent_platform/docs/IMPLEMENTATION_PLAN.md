@@ -182,7 +182,7 @@ Earlier M2 verification runs, 2026-10-01 (partial runs superseded by final accep
 - [ ] Narrow execution/inventory contracts, actual Local/Kaggle adapters; no empty future providers.
 - [ ] Legacy account/auth/quota/session reuse; snapshot + async refresh and explicit errors.
 - [ ] Fixed account grant, pinned bundle, exact kernel/version/session handle.
-- [ ] Persist intent before launch; reconcile uncertain submission, never blindly retry.
+- [x] Persist intent before launch; reconcile uncertain submission, never blindly retry.
 - [ ] Query exact/historical terminal state, never infer from active-list absence.
 - [ ] Verify cancel, collect logs/outputs/telemetry without requiring localhost callbacks.
 - [ ] Recover after offline coordinator without duplicate submission.
@@ -190,10 +190,38 @@ Earlier M2 verification runs, 2026-10-01 (partial runs superseded by final accep
 - [ ] Default MCP 7 tools; bounded cursor log section/get_log compatibility; legacy entrypoints until parity.
 - [ ] SQLite delta log ingestion, replay/repeated-lines/rotation/gap/restart/multi-reader/flood tests.
 - [ ] No 30-second log read or synchronous status on GET; bounded reusable upstream collector.
-- [ ] KRun-style project packaging, per-child account credentials, exact handle and outputs validated.
+- [x] KRun-style project packaging, per-child account credentials, exact handle and outputs validated.
+- [x] Live delta ingestion on a real session: first read persisted rows + watermark, immediate reread added 0.
 - [ ] Measure refresh/submit/status latency before/after real upstream operations.
 - [ ] Contract suite plus authorized credentialed smoke run/cancel/collect.
 - [x] Record legacy test_sessions.py and test_proxy_pool.py results.
+
+**M3 scoped live receipt — 2026-10-04 (source `ac6c2e1`, tree `cb0fd4d8`):** one bounded
+production reconciliation cycle ran against an existing private live run
+(`run_13ef567a6fa7404882bb654d062f11a2`, account `cnghunhtrung`) through the ordinary
+service path `runtime.execution.monitor`, using the durable handle exactly as stored. No
+Save/POST, no new launch, no cancellation, no manual SQL or receipt adoption.
+
+- Missing-ACK recovery: `SUBMISSION_UNCERTAIN` → `SUCCEEDED` through the existing
+  `_recover_save_receipt` path. Provider identity recovered and integrity-checked in the
+  production-written `receipt.json`: version 1, kernel 136982660, session 355058895,
+  script version 216340773, ref `cnghunhtrung/ailab-13ef567a…`; receipt hash bound to the
+  immutable intent and to the protected source hash.
+- Live delta: first read persisted 18 log rows (1466 chars) and watermark
+  `2232:89bc17fdc7730563` under generation `…:v1:s355058895`; immediate reread added 0 rows
+  with no duplicate sequences. The cursor matches an independent read-only probe of the
+  same session.
+- Result collection: primary metric `mse=1.2809149409224787`, progress 1.0, error null, and
+  7 newly collected artifacts (checkpoint, report, result, preflight, completion, log,
+  telemetry) whose hashes and sizes match the actual files.
+
+Bounded at 29.7 s of a 120 s ceiling and 2 of 32 reserved upstream operations. The exact
+underlying HTTP count was not observable with the instrumentation used and is not claimed.
+
+**Stays OPEN:** M3 overall; real native (no-internet) run; second-device verification;
+uncertain-submission cancellation reconciliation; `run.remote_ref`/`remote_run_id` remain
+null after recovery (follow-up). The earlier single-row Notion note proof and the historical
+W&B reader proof remain labelled separately and are not this run's W&B result.
 
 **G1-A manual — completed 2026-10-01:** using the already registered account in the M3 worktree,
 `python -m agent_platform.apps.cli --project <M3-worktree> --json kaggle verify iyppxm.txt` returned
