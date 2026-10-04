@@ -5,7 +5,8 @@ import json
 import uuid
 from typing import Any
 
-from agent_platform.ports.member_jobs import MemberStageJob, WorkspaceUnitOfWork
+from agent_platform.infrastructure.persistence.session import SQLiteSession
+from agent_platform.ports.member_jobs import MemberStageJob
 
 TABLE = "member_stage_jobs"
 COLUMNS = (
@@ -20,7 +21,7 @@ def _dumps(value: Any) -> str:
 
 
 class SqliteMemberJobsStore:
-    def __init__(self, session: WorkspaceUnitOfWork) -> None:
+    def __init__(self, session: SQLiteSession) -> None:
         self._session = session
 
     @staticmethod

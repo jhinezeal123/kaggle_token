@@ -14,8 +14,8 @@ from agent_platform.ports.member_jobs import (
     MemberJobConflict,
     MemberJobsStore,
     MemberStageJob,
-    WorkspaceUnitOfWork,
 )
+from agent_platform.ports.transactions import UnitOfWork
 
 DEFAULT_PROMPT_MAX_BYTES = 64 * 1024
 DEFAULT_RESULT_MAX_BYTES = 256 * 1024
@@ -54,11 +54,11 @@ def safe_relative_name(value: object) -> bool:
 
 
 class MemberJobService:
-    def __init__(self, session: WorkspaceUnitOfWork, store: MemberJobsStore, *,
+    def __init__(self, uow: UnitOfWork, store: MemberJobsStore, *,
                  prompt_max_bytes: int = DEFAULT_PROMPT_MAX_BYTES,
                  result_max_bytes: int = DEFAULT_RESULT_MAX_BYTES,
                  lease_seconds: int = DEFAULT_LEASE_SECONDS) -> None:
-        self._session = session
+        self._uow = uow
         self._store = store
         self._prompt_max = prompt_max_bytes
         self._result_max = result_max_bytes
@@ -79,7 +79,7 @@ class MemberJobService:
             actor_id=assignee_actor_id, prompt=prompt, context_digest=context_digest,
             deadline_at=deadline_at, state="queued", created_at=stamp, updated_at=stamp,
         )
-        with self._session.transaction():
+        with self._uow.transaction():
             self._store.insert(job, now=stamp)
             self._store.append_event(job.id, event_type="member_stage_job.queued",
                                      actor_id=assignee_actor_id,
@@ -89,7 +89,7 @@ class MemberJobService:
     def request_cancel(self, *, job_id: str, workspace_id: str, actor_id: str, now: datetime) -> dict:
         job = self._visible(job_id, workspace_id, actor_id)
         stamp = iso(now)
-        with self._session.transaction():
+        with self._uow.transaction():
             if job.state == "queued" and job.lease_nonce is None:
                 done = self._store.cancel_unclaimed(job_id, now=stamp)
                 if done is None:
@@ -106,7 +106,7 @@ class MemberJobService:
 
     def quarantine_expired(self, *, now: datetime) -> list[str]:
         stamp = iso(now)
-        with self._session.transaction():
+        with self._uow.transaction():
             ids = self._store.quarantine_expired(stamp)
             for job_id in ids:
                 self._store.append_event(job_id, event_type="member_stage_job.quarantined", actor_id=None,
@@ -116,7 +116,7 @@ class MemberJobService:
     def quarantine_on_startup(self, *, now: datetime) -> list[str]:
         stamp = iso(now)
         reason = "claim survived a coordinator restart; review required"
-        with self._session.transaction():
+        with self._uow.transaction():
             ids = self._store.quarantine_live_on_startup(reason, now=stamp)
             for job_id in ids:
                 self._store.append_event(job_id, event_type="member_stage_job.quarantined", actor_id=None,
@@ -181,7 +181,7 @@ class MemberJobService:
         text = _validated_result(payload, job, self._result_max)
         stamp = iso(now)
         digest = canonical_digest(payload)
-        with self._session.transaction():
+        with self._uow.transaction():
             stored, replayed = self._store.finish(job_id, nonce=nonce, now=stamp, digest=digest, payload=text)
             if stored is None:
                 raise MemberJobConflict("result is fenced: wrong nonce, expired lease or cancelled job")
@@ -195,7 +195,7 @@ class MemberJobService:
         if job.state != "cancelling":
             raise MemberJobConflict("cancel was not requested for this job")
         stamp = iso(now)
-        with self._session.transaction():
+        with self._uow.transaction():
             done = self._store.confirm_cancel(job_id, nonce=nonce, now=stamp)
             if done is None:
                 raise MemberJobConflict("stop acknowledgement does not match the held lease")
@@ -206,7 +206,7 @@ class MemberJobService:
     def quarantine(self, *, job_id: str, workspace_id: str, actor_id: str, reason: str, now: datetime) -> dict:
         self._visible(job_id, workspace_id, actor_id)
         stamp = iso(now)
-        with self._session.transaction():
+        with self._uow.transaction():
             job = self._store.quarantine(job_id, reason, now=stamp)
             if job is None:
                 raise MemberJobConflict("job cannot be quarantined from its current state")

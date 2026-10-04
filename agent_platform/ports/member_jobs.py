@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, ContextManager, Protocol
+from typing import Any, Protocol
 
 MEMBER_JOB_STATES = ("queued", "claimed", "cancelling", "cancelled", "done", "quarantined")
 STAGE_ROLES = ("planner", "coder", "checker", "analyst")
@@ -41,12 +41,6 @@ class MemberStageJob:
     created_at: str = ""
     updated_at: str = ""
 
-
-class WorkspaceUnitOfWork(Protocol):
-    """The existing workspace transaction boundary (`SQLiteSession` satisfies this)."""
-
-    def transaction(self) -> ContextManager[Any]: ...
-    def connection(self) -> ContextManager[Any]: ...
 
 
 class MemberJobsStore(Protocol):
