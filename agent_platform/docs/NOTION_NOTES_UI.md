@@ -1,34 +1,37 @@
 # Notion team notes in the run inspector — operator note
 
-Reading is local and passive: the panel shows the **cached** copy this workspace already imported
-for the selected run. It never reads Notion itself, never writes anything, and nothing here claims a
-live Notion page was read or accepted. Producer, queue and lane: `NOTION_HUMAN_NOTES.md`.
+The panel shows the **cached** copy already imported for the selected run. It never reads Notion or
+writes, and claims no live page read. Producer, queue and lane: `NOTION_HUMAN_NOTES.md`.
 
 ## Inspecting the cached notes
 
-1. Open the workspace, click the run row, and find **Notion team notes** in the run inspector. It is
-   **collapsed by default**; the summary line already names the import state and last attempt.
-2. Expand it to see the accepted revision, its author line, the last attempt observed, and whether
-   local run notes changed since the import. The accepted text is shown as it was imported.
-3. **Observed revision history** lists the revisions that were read, oldest first, 20 per page.
-   **Load next revisions (20 later ones)** pages through them; the panel stops at 100 rows and says
-   so rather than offering more. Nothing is reordered, merged or rewritten.
-4. Truth kept deliberately: an unknown author reads **Unknown — never inferred**, a missing attempt
-   is not recorded, and accepted text is never replaced by a guess when a later read fails.
+1. Click the run row and find **Notion team notes**; it is **collapsed by default**, its summary
+   naming the import state and the last attempt.
+2. Expand it for the accepted revision, author line, last attempt, and any local change since;
+   accepted text stays as imported, never rewritten.
+3. **Observed revision history** lists what was read, oldest first, 20 per page; **Load next revisions
+   (20 later ones)** pages it and stops at 100 rows with a note. Nothing is reordered, merged or
+   rewritten.
+4. Truth kept deliberately: an unknown author reads **Unknown — never inferred**, a missing attempt is
+   not recorded, and accepted text is never replaced by a guess.
 
-## Refreshing (owner or coordinator)
+## Refreshing (workspace owner with coordinator capability)
 
-- **Refresh queued** queues exactly one durable import job for this run and returns immediately; the
-  coordinator lane performs it. The control is disabled while a job is pending, so a double click
-  cannot queue a second one.
-- The panel then reads the cached record every 3 s, for at most 60 s. At the end of that budget it
-  stops on its own and states that the queued import is **neither cancelled nor failed** — the job
-  keeps its own state under the lane.
-- **Check status** performs one manual cached read at any time, including after that budget. It
-  never queues another job and never contacts the provider.
+Queueing spends the shared credential, so the control needs **both** the workspace role owner **and**
+the configured coordinator integration capability.
 
-## Limits
+- **Refresh from Notion** queues one bounded, coalescing import and returns immediately; the
+  coordinator lane performs it. **Refresh queued** in the summary is the job *status*, not an action.
+- Disabled while queueing and during the bounded polling window below; once it ends the button works
+  again, so a new refresh can be coalesced while the earlier job is pending.
+- Cached reads then run every 3 s, at most 60 s; the panel stops itself, saying the import is
+  **neither cancelled nor failed** and keeps its state under the lane.
+- **Check status** is offered while polling and after the budget: one manual cached read, no
+  additional import queued.
 
-Cached-only by design: no auto-sync loop, no comment merging, no provider call from the panel, no
-live Notion acceptance claim. A capability the signed-in actor lacks keeps the refresh control
-disabled with its truthful reason instead of failing at the click.
+## Who sees the control
+
+Without both requirements it is not offered at all — no disabled button — and a truthful note says
+why: an owner without the capability reads that queueing spends the shared credential only the
+coordinator owner may use. A disabled **Refresh from Notion** is different: the binding is off, and
+the note points at the run mirror.
