@@ -79,10 +79,16 @@ class MemberWorker:
         self._workspace_id, self._profile, self._runtime = workspace_id, profile, runtime
         self._client, self._project, self._as_json = client, project, as_json
         self._out = out if out is not None else sys.stdout
+        # `_stop` ends the connector, `_interrupted` is the operator stop and is monotonic: it is never
+        # cleared, so a Ctrl+C that lands between a claim and the local call can never be erased.
         self._stop = threading.Event()
+        self._interrupted = threading.Event()
+        self._job_stop = threading.Event()
         self._beat_stop = threading.Event()
         self._reason: str | None = None
         self._heartbeat: threading.Thread | None = None
+        self._beat_job: str | None = None
+        self._uncertain = False
         self._job: dict | None = None
         self._log_path: Path | None = None
 
@@ -114,7 +120,8 @@ class MemberWorker:
                 continue
             if self._run_job(job) == "uncertain":
                 return EXIT_UNCERTAIN
-        return EXIT_INTERRUPTED if self._reason == "interrupt" else EXIT_OK
+        # The operator stop is monotonic and survives the per-job reason reset, so it decides the code.
+        return EXIT_INTERRUPTED if self._interrupted.is_set() else EXIT_OK
 
     def _check_enabled(self) -> None:
         identity = self._client.call("GET", "/v1/me")
@@ -134,17 +141,27 @@ class MemberWorker:
     def _halt(self, reason: str) -> None:
         if self._reason is None:
             self._reason = reason
-        self._stop.set()
+        self._job_stop.set()
         self._beat_stop.set()
+        if reason == "interrupt":
+            # The operator stop is monotonic: it survives the next job's per-job reset.
+            self._interrupted.set()
+        self._stop.set()
 
     # -- one leased job ---------------------------------------------------------
     def _run_job(self, job: dict) -> str:
         """Run one claimed stage and answer the outcome whose receipt was sent, or "uncertain"."""
-        self._stop.clear()
+        self._job_stop.clear()
         self._beat_stop.clear()
         self._reason = None
         job_id, role, nonce = str(job.get("job_id") or ""), str(job.get("role") or ""), str(job.get("lease_nonce") or "")
         self._job = job
+        if self._interrupted.is_set() or self._stop.is_set():
+            # A stop that arrived after the claim but before this boundary must never be erased, and no
+            # local agent call is made for it: the lease is left to its deadline instead.
+            self._log("a foreground stop arrived before this stage was invoked; no local agent call was made")
+            self._say("stopped", "the stop arrived before this stage started; no local agent call was made")
+            return "stopped"
         self._say("working", f"claimed stage {role} of job {job_id}")
         try:
             context, workdir, request = self._prepare(job, role)
@@ -157,43 +174,60 @@ class MemberWorker:
         self._log_path = workdir / "worker.log"
         self._log(f"stage {role} of request {context['request_id']} prepared in {workdir.name}")
         self._heartbeat = self._start_heartbeat(job, nonce)
+        outcome: tuple[str, str | None] | str
+        result = None
         try:
             result = self._runtime.run(request, self._progress, self._cancelled)
+            outcome = "done"
         except RuntimeUncertain as exc:
             # The local CLI could not be confirmed stopped: nothing is acknowledged and no receipt is
             # sent, because an attempt that may still be running has no known result.
             self._log(f"the local agent CLI could not be confirmed stopped: {exc}")
             self._say("uncertain", "the local agent process could not be confirmed stopped; no cancellation "
                                    "was acknowledged and no result was reported")
-            return "uncertain"
+            outcome = "uncertain"
         except RuntimeCancelled as exc:
             self._log(f"the local agent CLI stopped: {exc}")
             if self._reason == "deadline":
-                self._receipt_failed(job, "cli_timeout")
-                return "failed"
-            if self._reason == "connector":
-                return "stopped"
-            # The coordinator or the operator asked for this stop and the runtime proved the process
-            # is dead, so the stop itself may be acknowledged.
-            self._receipt(job, {"outcome": "cancelled", "nonce": nonce})
-            return "cancelled"
+                outcome = ("failed", "cli_timeout")
+            elif self._reason == "connector":
+                outcome = ("stopped", None)
+            else:
+                # The coordinator or the operator asked for this stop and the runtime proved the
+                # process is dead, so the stop itself may be acknowledged.
+                outcome = ("cancelled", None)
         except TimeoutError:
             self._log("the local agent CLI passed this stage's timeout")
-            self._receipt_failed(job, "cli_timeout")
-            return "failed"
+            outcome = ("failed", "cli_timeout")
         except RuntimePermissionRequired:
             self._log("the local agent CLI asked for a permission decision this worker cannot make")
-            self._receipt_failed(job, "worker_error")
-            return "failed"
+            outcome = ("failed", "worker_error")
         except (ValueError, RuntimeError) as exc:
             # The exception type alone is logged: a local CLI message may embed raw output, and no
             # raw agent text may reach the console, a row, an event, the job log or the coordinator.
             code = "invalid_output" if isinstance(exc, ValueError) else "cli_exit"
             self._log(f"the local agent CLI failed ({code}: {type(exc).__name__})")
+            outcome = ("failed", code)
+        if not self._stop_heartbeat():
+            # A heartbeat thread that outlives its stage could still renew or halt this lease and its
+            # late callback must never land on another stage, so nothing is reported and nothing else
+            # is claimed: the connector exits uncertain instead.
+            self._uncertain = True
+            self._log("the stage heartbeat did not stop within its bound; no result was reported")
+            self._say("uncertain", "the lease heartbeat did not finish in time: no result was reported "
+                                   "and no further stage will be claimed")
+            return "uncertain"
+        if isinstance(outcome, tuple):
+            kind, code = outcome
+            if kind == "cancelled":
+                self._receipt(job, {"outcome": "cancelled", "nonce": nonce})
+                return "cancelled"
+            if kind == "stopped":
+                return "stopped"
             self._receipt_failed(job, code)
             return "failed"
-        finally:
-            self._stop_heartbeat()
+        if outcome != "done":
+            return outcome
         refusal = self._refuse_payload(role, result)
         if refusal is not None:
             self._log(f"the finished stage result was not sent: {refusal}")
@@ -266,7 +300,7 @@ class MemberWorker:
     # -- local call, lease and receipts -----------------------------------------
     def _cancelled(self) -> bool:
         """The runtime's cancellation signal: coordinator stop, operator interrupt or stage deadline."""
-        if not self._stop.is_set():
+        if not self._job_stop.is_set() and not self._interrupted.is_set():
             job = self._job if isinstance(self._job, dict) else {}
             try:
                 expired = _moment(job.get("deadline_at"), "invalid deadline") <= datetime.now(timezone.utc)
@@ -274,26 +308,39 @@ class MemberWorker:
                 expired = False
             if expired:
                 self._halt("deadline")
-        return self._stop.is_set()
+        return self._job_stop.is_set() or self._interrupted.is_set()
 
     def _progress(self, event: RuntimeProgress) -> None:
         self._log(f"{event.stage}: {event.message}")
 
     def _start_heartbeat(self, job: dict, nonce: str) -> threading.Thread:
         """Renew the lease while the local call runs, and stop it if the coordinator says so."""
+        job_id = str(job.get("job_id"))
+        self._beat_job = job_id
+
         def beat():
             while not self._beat_stop.wait(HEARTBEAT_SECONDS):
+                # Every halt is bound to the stage this thread was started for: a late callback can
+                # never stop a stage that came after it.
+                if self._beat_job != job_id:
+                    return
                 try:
-                    state = self._client.member_heartbeat(self._workspace_id, str(job.get("job_id")), nonce)
+                    state = self._client.member_heartbeat(self._workspace_id, job_id, nonce)
                 except ApiError as exc:
+                    if self._beat_job != job_id:
+                        return
                     self._halt("connector")
                     self._log(f"lease renewal refused (HTTP {exc.status}); stopping the local CLI")
                     return
                 except OSError as exc:
+                    if self._beat_job != job_id:
+                        return
                     self._halt("connector")
                     self._log(f"the coordinator became unreachable ({type(exc).__name__}); stopping the local CLI")
                     return
                 if state.get("cancel_requested") or state.get("state") in CONNECTOR_STATES:
+                    if self._beat_job != job_id:
+                        return
                     self._halt("coordinator")
                     self._log("the coordinator asked this stage to stop; stopping the local CLI")
                     return
@@ -301,11 +348,20 @@ class MemberWorker:
         thread.start()
         return thread
 
-    def _stop_heartbeat(self) -> None:
+    def _stop_heartbeat(self) -> bool:
+        """Stop the stage heartbeat and report whether it really finished.
+
+        The join is bounded by the heartbeat's own HTTP timeout plus one interval, so a renewal that
+        is blocked in the client is either waited out or reported as unfinished. An unfinished
+        heartbeat is never treated as stopped: the caller reports nothing and claims nothing.
+        """
         self._beat_stop.set()
         thread, self._heartbeat = self._heartbeat, None
-        if thread is not None:
-            thread.join(timeout=HEARTBEAT_SECONDS + 5)
+        self._beat_job = None
+        if thread is None:
+            return True
+        thread.join(timeout=HTTP_TIMEOUT_SECONDS + HEARTBEAT_SECONDS + 2.0)
+        return not thread.is_alive()
 
     def _receipt(self, job: dict, body: dict) -> bool:
         """Send one frozen receipt. Retries reuse the same body; the local CLI is never re-run."""

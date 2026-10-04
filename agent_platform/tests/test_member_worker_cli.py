@@ -394,6 +394,67 @@ def _worker(tmp_path, client, runtime, *, as_json=True):
                         project=tmp_path / "project", as_json=as_json, out=io.StringIO())
 
 
+class _BlockedHeartbeatClient(_ScriptedClient):
+    """A renewal that is still blocked in the client when its stage ends, and answers late."""
+
+    def __init__(self, gate):
+        super().__init__()
+        self.gate, self.entered, self.heartbeats_seen = gate, threading.Event(), 0
+
+    def member_heartbeat(self, workspace_id, job_id, nonce):
+        self.heartbeats_seen += 1
+        if self.heartbeats_seen == 1:
+            self.entered.set()
+            self.gate.wait(30)
+            # The late answer of a stage that is already over: it would stop a later stage if the
+            # heartbeat callback were not bound to the stage it was started for.
+            return {"state": "cancelled", "cancel_requested": True}
+        return {"state": "claimed", "cancel_requested": False}
+
+
+class _LongRuntime(_StubRuntime):
+    """A local call that lasts long enough for one renewal to be in flight when it ends."""
+
+    def __init__(self, entered, **kwargs):
+        super().__init__(**kwargs)
+        self.entered = entered
+
+    def run(self, request, progress, cancelled):
+        assert self.entered.wait(5), "the stage heartbeat never entered its renewal"
+        return super().run(request, progress, cancelled)
+
+
+# -- an operator stop and a heartbeat are both monotonic -------------------------
+
+def test_an_interrupt_between_the_claim_and_the_local_call_is_never_erased(tmp_path):
+    """Ctrl+C after the claim but before the local call means no call at all, and no receipt either."""
+    client, runtime = _ScriptedClient(), _StubRuntime(result=RuntimeResult(text="fixture text"))
+    worker = _worker(tmp_path, client, runtime)
+    worker._halt("interrupt")          # the handler ran after the claim and before this stage started
+    assert worker._run_job(_job()) == "stopped"
+    assert runtime.calls == [] and client.receipts == []
+    # The per-job reason is reset by the next job; the operator flag is not, and it decides the code.
+    assert worker._interrupted.is_set() and worker._reason is None
+
+
+def test_a_heartbeat_that_outlives_its_stage_reports_nothing_and_never_stops_the_next_one(
+        tmp_path, monkeypatch):
+    """An unfinished renewal is uncertain: no result, no next claim, and no stale callback."""
+    monkeypatch.setattr(member_worker, "HEARTBEAT_SECONDS", 0.05)
+    monkeypatch.setattr(member_worker, "HTTP_TIMEOUT_SECONDS", 0.2)
+    gate = threading.Event()
+    client = _BlockedHeartbeatClient(gate)
+    runtime = _LongRuntime(client.entered, result=RuntimeResult(text="fixture text"))
+    worker = _worker(tmp_path, client, runtime)
+    assert worker._run_job(_job()) == "uncertain"
+    assert client.receipts == [] and worker._uncertain is True
+    gate.set()                                    # the stale renewal finally answers "cancel requested"
+    assert worker._run_job(_job("coder", job_id="job-second")) == "done"
+    # Only the stage that ran after it reported, and the late answer stopped nothing.
+    assert [body["outcome"] for body in client.receipts] == ["done"]
+    assert worker._reason is None and [call.role for call in runtime.calls] == ["planner", "coder"]
+
+
 # -- local validation happens before any network or native call ------------------
 def test_member_work_validates_project_workspace_url_and_profile_before_any_call(tmp_path, monkeypatch, capsys):
     """A missing or wrong selection is refused locally: no HTTP request and no child process."""
