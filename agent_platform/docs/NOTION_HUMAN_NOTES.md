@@ -84,12 +84,14 @@ creates no job row.
   click, a different kind, a different run — neither reads the provider nor touches
   the row, so a superseded import can never overwrite the newer intent.
 * **A cached read never touches comment bodies.** The local conflict baseline is
-  the run's own bounded note text plus a cheap watermark of the append-only comment
-  history (count, insertion order, latest timestamp) served from the existing
-  `comments(run_id, created_at)` index. Comment bodies are never read or parsed by
-  a status read, so polling the cached state stays cheap however long the
-  discussion grows. Comments are append-only — there is no edit or delete route —
-  and every supported append changes the marker.
+  the run's own bounded note text plus a cheap watermark of **this app's own** local
+  `comments` table — its append-only history (count, insertion order, latest
+  timestamp) served from the existing `comments(run_id, created_at)` index. That
+  table is created by this app and offers no edit or delete operation, so every
+  supported local append changes the marker; the Notion API's own comment endpoints
+  (which do have update and delete routes) are not this surface and are not read
+  here. Comment bodies are never read or parsed by a status read, so polling the
+  cached state stays cheap however long the discussion grows.
 * **`page_editor_id` is the page editor, not the notes author.** No author is
   recorded or inferred, and no provider user is mapped to a team identity
   (`notes_author` is always `unknown`).
@@ -137,11 +139,15 @@ creates no job row.
   to, or guessed as, a platform member or display name, and the body is text, never
   HTML: imported discussion text never becomes an instruction, run state, metric,
   approval or run-owner change.
-* The provider returns only **un-resolved** comments: resolved threads are never listed
-  by that endpoint, so the imported discussion does not cover them and the snapshot does
-  not claim to. A discussion longer than one page is labelled
-  `first N, more available in Notion`, and an entry the adapter could not read is counted
-  as `N entries omitted`, so the section never reads as the whole discussion.
+* Provider contract: `GET /v1/comments` —
+  <https://developers.notion.com/reference/list-comments> — **returns un-resolved
+  comments only** and requires the connection's read-comment capability. Resolved
+  threads are never listed by that endpoint, so the imported discussion does not cover
+  them, and the section is labelled `unresolved` for that reason: a complete snapshot
+  still never claims to cover every comment on the page. A discussion longer than one
+  page is labelled `first N, more available in Notion`, and an entry the adapter could
+  not read is counted as `N entries omitted`, so the section never reads as the whole
+  discussion either.
 * The discussion shares the notes bound, and the snapshot never hides what it could not
   hold: when the whole section does not fit, the stored value keeps the notes excerpt,
   keeps as many comments as fit, states the count it really holds (`K of N shown`,
@@ -180,9 +186,10 @@ creates no job row.
   response that cannot return the `Notes` value in full (at the documented
   25-mention limit, an `incomplete` request status, or a `has_more` value) is
   treated as *not complete* rather than being silently truncated.
-* The comment watermark covers the released append-only comment surface. If an
-  edit or delete route for comments is ever added, that marker must be revisited in
-  the same change.
+* The comment watermark covers **this app's own** local `comments` table (its
+  create-only append surface), not the vendor API. If this app ever adds an edit or
+  delete operation for its own comments, that marker must be revisited in the same
+  change; the provider's comment update/delete endpoints are outside it either way.
 
 ## Reproducing the checks
 

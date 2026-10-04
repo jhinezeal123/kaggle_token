@@ -1600,7 +1600,7 @@ def test_comments_are_imported_into_the_snapshot_with_their_own_ids_author_and_t
     text = status["current_text"]
     assert status["state"] == "IMPORTED" and status["notes_author"] == "unknown"
     assert "first human note" in text
-    assert "### Notion comments (imported read-only, first 2)" in text
+    assert "### Notion comments (unresolved, imported read-only, first 2)" in text
     assert "cmt-1" in text and "cmt-2" in text and "second thought" in text
     assert "user user-external-1" in text and "user user-external-2" in text and NOW in text
     assert status["current_chars"] == len(text) <= MAX_NOTES_CHARS

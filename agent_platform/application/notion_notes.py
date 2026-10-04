@@ -53,7 +53,7 @@ ACTION_COMMENTS_PARTIAL = ("The provider returned only part of this run page's d
 ACTION_COMMENTS_OVERSIZED = (f"The imported notes and discussion together are longer than the platform's "
                              f"{MAX_NOTES_CHARS}-character snapshot bound, so the discussion is kept as a "
                              "bounded excerpt; shorten the notes or resolve some comments in Notion, then refresh")
-COMMENTS_TITLE = "### Notion comments (imported read-only"
+COMMENTS_TITLE = "### Notion comments (unresolved, imported read-only"
 COMMENTS_TRUNCATED = "NOTION_NOTES_COMMENTS_OVERSIZED"
 # Reasons a discussion read is not a complete one, in the provider's own words: an
 # unreadable discussion keeps the failure category, a partially returned one is the
