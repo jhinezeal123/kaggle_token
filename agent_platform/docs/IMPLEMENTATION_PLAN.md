@@ -1472,3 +1472,38 @@ is claimed, and the live preview, the user's database and its ports were not tou
 - Contract and CLI flow: `agent_platform/docs/WORKLOAD_CONTRACT.md`.
 - Still OPEN, unchanged here: Research custom-module proposals, Training metric runs, GPU
   execution and live Kaggle dispatch. M3, M4 and M5 are not complete.
+## Coordinator runtime descriptor for the request GUI (A2)
+
+- **Accepted source.** `codex/gui-agent-profile-integration` replays reviewed `9840f36`, `7db34f5`
+  and `01cee67` onto this main's `3746214`; content-identical to accepted `3cb723b`: all eight A blobs
+  and the accepted build's eight `dist` files are byte-identical (reused, not rebuilt). Evidence is
+  the raw and LF pins in `.receipts/final6-guard.json`; the accepted QA report's own head
+  field names its dirty parent, not this integration.
+
+- **Additive contract.** `GET /v1/me` also projects one cached coordinator runtime descriptor: the
+  decision is taken at most once per process and reused by `/me` and every workspace (a read never
+  probes or spawns). `configured` requires a resolved executable, well-formed caps (whole positive
+  minutes, nonnegative whole repairs) and a real Boolean authority flag; a neutral save stays open to
+  every writer on the descriptor's cap or the server fallback, while the shared `cli` profile is
+  owner-only.
+
+- **Fences and keys.** Selection, workspace and descriptor-availability changes advance one dispatch
+  epoch, so a response landing after its authority was withdrawn cannot clear the draft or announce
+  the withdrawn profile, and a later successful read cannot revive it. Request idempotency keys live
+  for the page lifetime and are never evicted; too many unsaved intents for a workspace refuse a new
+  intent instead of dropping a key.
+
+- **Local evidence.** 30 passed, exit 0, PID 13948: 13 descriptor, 10 BYO profile, 6 CLI-execution
+  and 1 architecture test; 9 passed, 12 deselected (Codex/profile/runtime, PID 20156); 4 passed
+  (Processing and Training admission nodes, PID 20360); served `owner_choice` smoke on temporary
+  SQLite, 47 checks, 0 failed, PID 4712. Only affected suites ran; the 236-check matrix and backend
+  receipts still cover their own versions, and superseded logs (`final4-qa.log`, `final5-qa.log`) are
+  kept.
+
+- **Local fixture, not native.** Only the coordinator-owned local Python stdio fixture ran, under a
+  scrubbed environment; no vendor CLI, model, provider, credential or remote service ran.
+
+- **Still OPEN.** Second peer review DEFERRED (no second human peer; none simulated). The full
+  runtime matrix, member-local connector, API/ACP composition, live Notion evidence and remote quota
+  failover are not claimed. The two BYO documentation sentences changed after the guarded build are
+  documentation review, not executed proof.
