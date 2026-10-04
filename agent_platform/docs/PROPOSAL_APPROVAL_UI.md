@@ -16,6 +16,9 @@ run, and what the screen can and cannot prove about it.
   the gates below. Rows for `EDA`/`Testing`, requests still waiting, unpinned or non propose-only
   requests show a one-line reason instead — it is not a control every arbitrary request can use. The
   **Runs** panel beside the queue is the execution list, and a run opens there or from `View run`.
+- The request type list labels `EDA`, `Testing` and `Other` as **proposal only**, for the same reason:
+  approval is offered for `TRAINING` and `Processing` only, so those kinds are saved as proposals.
+  To execute one, create a **New experiment** with Notebook type **ETC** and the matching subtype.
 
 ## Proposal, execution and measured result are different things
 
