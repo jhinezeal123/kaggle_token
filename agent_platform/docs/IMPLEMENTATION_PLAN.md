@@ -183,11 +183,12 @@ Earlier M2 verification runs, 2026-10-01 (partial runs superseded by final accep
 - [ ] Legacy account/auth/quota/session reuse; snapshot + async refresh and explicit errors.
 - [ ] Fixed account grant, pinned bundle, exact kernel/version/session handle.
 - [x] Persist intent before launch; reconcile uncertain submission, never blindly retry.
+- [x] Observed remote identity is transactional: immutable provider IDs are committed with the run, UNKNOWN is absent rather than guessed, and stale, future or racing observations fail closed (source-specific 25 integration + 1 architecture case; live new-run identity proof and any backfill of historical `13ef` remain open).
 - [ ] Query exact/historical terminal state, never infer from active-list absence.
 - [ ] Verify cancel, collect logs/outputs/telemetry without requiring localhost callbacks.
 - [ ] Recover after offline coordinator without duplicate submission.
 - [ ] Account GUI parity and CLI list/refresh/recovery; no secrets in responses/errors.
-- [ ] Default MCP 7 tools; bounded cursor log section/get_log compatibility; legacy entrypoints until parity.
+- [x] Default MCP 7 tools; bounded cursor log section/get_log compatibility; legacy entrypoints until parity (7 tools over real stdio at `8eac7bc8`, bounded `run_get`; no live-cancel claim).
 - [ ] SQLite delta log ingestion, replay/repeated-lines/rotation/gap/restart/multi-reader/flood tests.
 - [ ] No 30-second log read or synchronous status on GET; bounded reusable upstream collector.
 - [x] KRun-style project packaging, per-child account credentials, exact handle and outputs validated.
@@ -1580,3 +1581,9 @@ scope are reused, not rerun; this note and the doc typo fix are doc-only edits a
 - [x] Scoped local fixture evidence only: 8 nodes passed at `cd98230` (PID 21756) and 8 at the integration tree `b7125d3` (PID 19212); 25 passed with the official `agent_platform/tests/test_architecture.py` at `ffe6189` (PID 17356). The 84 (`29416e5`), 73 and 169 (`b2444fb`) runs are reused pre-versions only.
 - [x] Recorded: the human-selected MEMBER-LOCAL CLI is required, with B's implementation in progress — not deferred.
 - [ ] Live read-comment capability, live comments, a native run, a second device and the live cancellation remain open; the existing Notes panel is reused unchanged and M3/M4/M5 stay open.
+
+### Kaggle observed-identity checkpoint (2026-10-04, source `1880711c460a91e33ed2038ec7841e98c097b953`, tree `d36b6401bd562f2d13b4c07325f88c084d6272ce`, base `cdae3b72a4e87733238379740825fe798e2cce22`)
+- Observed remote identity is transactional and fails closed; 25 integration + 1 architecture case at the reviewed source `3233d7a`. Live new-run identity proof and historical `13ef` backfill remain open.
+- Slim MCP inventory marked against the real stdio 7-tool proof at `8eac`; this checkpoint changes no MCP code.
+- Real Notion comments read capability recorded at `cdae3b7`: two real GETs, owned empty page, ledger 24→26/30; populated human-comment import, any capability gate and UI collapse proof stay open.
+- M3/M4/M5 overall, native budget 0, physical second device, real ablation and live cancel remain open. B member-local APIs in progress (runtime `bf966d6`, local only).
