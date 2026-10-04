@@ -244,50 +244,61 @@ class KaggleLaunchGate:
                     or config.get("step_delay_seconds",0)!=0 or manifest.get("resume_checkpoint") is not None))):
             raise RuntimeError("G1 permits only the built-in CPU synthetic training smoke")
         self.reservations.mkdir(parents=True, exist_ok=True)
-        reservation = self.reservations / (self._reservation_name(account_ref)+"."+run_id+".json")
-        lock_path=self.reservations/(self._reservation_name(account_ref)+".lock")
-        try: lock_fd=os.open(lock_path,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
-        except FileExistsError as exc:raise RuntimeError("G1 run allowance is being reserved; retry only after explicit reconciliation") from exc
-        os.close(lock_fd)
+        reservation,lock_path=self._reservation_paths(self.reservations,account_ref,run_id)
+        self._acquire_reservation_lock(lock_path,"G1 run allowance is being reserved; retry only after explicit reconciliation")
         is_probe=runtime_probe
         if is_probe and self._used(account_ref)>=1:
-            try:lock_path.unlink()
-            except OSError:pass
+            self._release_lock(lock_path)
             raise RuntimeError("The one-time runtime diagnostic is already reserved; reconcile its exact attempt without retry")
         record_value={"account_ref": account_ref, "username": username, "run_id": run_id,
             "policy_version": 1,"kind":"runtime_probe" if is_probe else "smoke",
             "manifest_sha256":manifest_sha256,"source_sha256":source.get("sha256"),
             "kernel_slug":f"{username}/ailab-{run_id[4:]}"}
-        record = json.dumps(record_value, sort_keys=True)
         try:
             if self._used(account_ref)>=policy["max_runs"]:
                 raise RuntimeError("The configured G1 smoke run allowance is consumed; reconcile it before further work")
-            fd = os.open(reservation, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                stream.write(record)
-                stream.flush()
-                os.fsync(stream.fileno())
+            self._write_reservation(reservation,record_value)
         finally:
-            try:lock_path.unlink()
-            except OSError:pass
+            self._release_lock(lock_path)
         return policy
 
-    def _runtime_profile_matches(self,policy):
+    def _verified_runtime_profile(self,account_ref,username):
+        """The validated runtime-diagnostic profile for one exact account identity, or None.
+
+        This is read-only local evidence that a reviewed diagnostic already proved:
+        the exact account and username, one pinned Python version, the provider
+        kernel/script/session identity and the three recorded digests. No caller
+        supplies any of these values, and both the smoke policy and the custom
+        workload policy accept a target Python only through this exact record.
+        """
         try:profile=json.loads((self.runtime_dir/"kaggle-runtime-profile.json").read_text(encoding="utf-8"))
-        except (OSError,ValueError):return False
-        return (isinstance(profile,dict) and profile.get("account_ref")==policy.get("account_ref")
-            and profile.get("username")==policy.get("username")
-            and profile.get("python")==policy.get("target_python")
-            and type(profile.get("version")) is int and profile["version"]>0
+        except (OSError,ValueError):return None
+        if not isinstance(profile,dict):return None
+        if (profile.get("account_ref")!=account_ref or profile.get("username")!=username
+                or not isinstance(profile.get("python"),str)
+                or not re.fullmatch(r"\d{1,2}\.\d{1,2}(?:\.\d{1,3})?",profile["python"])
+                or type(profile.get("version")) is not int or profile["version"]<=0
+                or not isinstance(profile.get("kernel_id"),str) or not profile["kernel_id"]
+                or type(profile.get("script_version_id")) is not int or profile["script_version_id"]<=0
+                or type(profile.get("session_id")) is not int or profile["session_id"]<=0
+                or not isinstance(profile.get("source_sha256"),str)
+                or not re.fullmatch(r"[a-f0-9]{64}",profile["source_sha256"])
+                or not isinstance(profile.get("manifest_sha256"),str)
+                or not re.fullmatch(r"[a-f0-9]{64}",profile["manifest_sha256"])
+                or not isinstance(profile.get("result_sha256"),str)
+                or not re.fullmatch(r"[a-f0-9]{64}",profile["result_sha256"])
+                or not isinstance(profile.get("run_id"),str)
+                or not re.fullmatch(r"run_[a-f0-9]{32}",profile["run_id"])):
+            return None
+        return profile
+
+    def _runtime_profile_matches(self,policy):
+        if not isinstance(policy,dict):return False
+        profile=self._verified_runtime_profile(policy.get("account_ref"),policy.get("username"))
+        return bool(profile is not None and profile.get("python")==policy.get("target_python")
             and self._probe_refs_match(profile,policy)
-            and isinstance(profile.get("kernel_id"),str) and profile["kernel_id"]
-            and type(profile.get("script_version_id")) is int and profile["script_version_id"]>0
-            and type(profile.get("session_id")) is int and profile["session_id"]>0
-            and isinstance(profile.get("source_sha256"),str) and re.fullmatch(r"[a-f0-9]{64}",profile["source_sha256"])
             and profile.get("run_id")==policy.get("runtime_probe_run_id")
-            and profile.get("manifest_sha256")==policy.get("runtime_probe_manifest_sha256")
-            and isinstance(profile.get("manifest_sha256"),str) and re.fullmatch(r"[a-f0-9]{64}",profile["manifest_sha256"])
-            and isinstance(profile.get("result_sha256"),str) and re.fullmatch(r"[a-f0-9]{64}",profile["result_sha256"]))
+            and profile.get("manifest_sha256")==policy.get("runtime_probe_manifest_sha256"))
 
     @staticmethod
     def _probe_refs_match(profile,policy):
@@ -423,16 +434,49 @@ class KaggleLaunchGate:
         import hashlib
         return hashlib.sha256(account_ref.encode()).hexdigest() + ".json"
 
+    @staticmethod
+    def _reservation_paths(directory: Path, account_ref: str, run_id: str) -> tuple[Path, Path]:
+        """The one-use reservation file and its exclusive lock, inside one policy's own directory."""
+        name=KaggleLaunchGate._reservation_name(account_ref)
+        return directory/(name+"."+run_id+".json"), directory/(name+".lock")
+
+    @staticmethod
+    def _acquire_reservation_lock(lock_path: Path, busy_message: str) -> None:
+        try: lock_fd=os.open(lock_path,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
+        except FileExistsError as exc: raise RuntimeError(busy_message) from exc
+        os.close(lock_fd)
+
+    @staticmethod
+    def _release_lock(lock_path: Path) -> None:
+        try:lock_path.unlink()
+        except OSError:pass
+
+    @staticmethod
+    def _write_reservation(reservation: Path, record_value: dict[str, Any]) -> None:
+        record=json.dumps(record_value,sort_keys=True)
+        fd = os.open(reservation, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(record)
+            stream.flush()
+            os.fsync(stream.fileno())
+
     def _used(self, account_ref: str) -> int:
-        if not self._safe_identity(account_ref) or not self.reservations.is_dir():return 0
+        return self._used_in(self.reservations, account_ref)
+
+    def _used_in(self, directory: Path, account_ref: str) -> int:
+        """One allowance is counted per policy directory, so two policies never share a spend."""
+        if not self._safe_identity(account_ref) or not directory.is_dir():return 0
         prefix=self._reservation_name(account_ref)+".run_"
-        return sum(1 for path in self.reservations.glob(prefix+"*.json") if path.is_file())
+        return sum(1 for path in directory.glob(prefix+"*.json") if path.is_file())
 
     def release_proven_unsent(self, account_ref: str, run_id: str) -> bool:
         """Release only a matching reservation when the final guard refused before POST."""
+        return self._release_reservation(self.reservations, account_ref, run_id)
+
+    def _release_reservation(self, directory: Path, account_ref: str, run_id: str) -> bool:
         if not self._safe_identity(account_ref) or not re.fullmatch(r"run_[a-f0-9]{32}",str(run_id)):
             return False
-        path=self.reservations/(self._reservation_name(account_ref)+"."+run_id+".json")
+        path=directory/(self._reservation_name(account_ref)+"."+run_id+".json")
         try:
             record=json.loads(path.read_text(encoding="utf-8"))
             if record.get("account_ref")!=account_ref or record.get("run_id")!=run_id:return False
