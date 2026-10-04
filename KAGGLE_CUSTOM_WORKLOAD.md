@@ -211,3 +211,17 @@ generated four protected cells from an extracted deployment copy, so the pinned
 CSV is processed by the same archive and runner the remote kernel would use. No
 test contacts the vendor, and every account fixture is an obviously fake
 `KGAT_fixture...` value.
+
+## Plan receipt (integration, 2026-10-04)
+
+* Proven leaf: only the focused nodes actually executed in this integration worktree - the
+  cross-author Processing approval through a real temporary database and two Tailscale
+  actors, the queued-attempt policy-pin refusal, the bounds on every custom status path,
+  replay after a policy edit, the GPU ask with a fail-closed CPU refusal, and the
+  architecture node. No fake-fixture "full integration" claim is made.
+* Open and unproved: M3, M4 and M5 macro goals remain open; the native current-AI budget is
+  unspent and unproved; no live GPU attempt has been made; mounted competition/dataset
+  input, custom resume/checkpoint and a terminal cancel proof are absent, so the cancel
+  acknowledgement stays active; the physical second device is unproved.
+* No vendor or model calls were made for this packet, and no Save, reservation or live
+  cancel mutation was performed.
