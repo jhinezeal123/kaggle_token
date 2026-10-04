@@ -136,6 +136,7 @@ class Settings:
     codex_max_repairs: int = 0
     agent_cli_enabled: bool = False
     agent_cli_profile: str = "local-cli"
+    member_cli_enabled: bool = False
     agent_cli_executable: str = ""
     agent_cli_args: tuple[str, ...] = ()
     agent_cli_env_passthrough: tuple[str, ...] = ()
@@ -255,6 +256,7 @@ class Settings:
             codex_max_repairs=int(env.get("AGENT_CODEX_MAX_REPAIRS", "0")),
             agent_cli_enabled=env.get("AGENT_CLI_ENABLED", "false").lower() == "true",
             agent_cli_profile=env.get("AGENT_CLI_PROFILE", "local-cli").strip(),
+            member_cli_enabled=env.get("MEMBER_CLI_ENABLED", "false").lower() == "true",
             agent_cli_executable=env.get("AGENT_CLI_EXECUTABLE", ""),
             agent_cli_args=_agent_cli_argv(env.get("AGENT_CLI_ARGS", "")),
             agent_cli_env_passthrough=tuple(x.strip() for x in env.get("AGENT_CLI_ENV_PASSTHROUGH", "").split(",") if x.strip()),

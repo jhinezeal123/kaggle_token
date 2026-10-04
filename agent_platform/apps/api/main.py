@@ -188,6 +188,9 @@ def _can_create_workspace(settings, actor_id: str) -> bool:
     return True
 
 
+from agent_platform.apps.api.member_jobs import router as member_jobs_router  # noqa: E402
+
+
 def create_app(*, platform=None, settings=None, github_identity=None):
     @asynccontextmanager
     async def lifespan(app):
@@ -222,6 +225,7 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=True,
                        allow_methods=["GET", "POST", "PUT", "OPTIONS"], allow_headers=["Content-Type", "X-AI-Lab-CSRF", "Idempotency-Key"])
     app.include_router(auth_router())
+    app.include_router(member_jobs_router())
     frontend = Path(__file__).resolve().parents[2] / "frontend" / "dist"
     if (frontend / "assets").is_dir():
         app.mount("/assets", StaticFiles(directory=frontend / "assets"), name="ui-assets")
