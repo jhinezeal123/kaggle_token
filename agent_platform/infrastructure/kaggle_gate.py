@@ -14,6 +14,30 @@ from pathlib import Path
 from typing import Any
 
 
+def safe_identity(value: Any) -> bool:
+    """Exact shape of a local account or workspace identity recorded in the runtime directory."""
+    return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", value)) and "KGAT_" not in value
+
+
+def policy_is_valid(value: Any) -> bool:
+    """Structure of a local G1 Kaggle smoke policy; shared with the offline backup validator."""
+    return (isinstance(value, dict) and value.get("version") == 1
+            and type(value.get("enabled")) is bool and type(value.get("launch_authorized")) is bool
+            and safe_identity(value.get("account_ref"))
+            and safe_identity(value.get("username")) and value.get("private") is True
+            and (value.get("target_python") is None or isinstance(value.get("target_python"),str)
+                 and (re.fullmatch(r"\d{1,2}\.\d{1,2}(?:\.\d{1,3})?",value["target_python"])
+                      or value["target_python"]=="discover"))
+            and value.get("accelerator") == "CPU" and value.get("data_scope") == "synthetic-only"
+            and type(value.get("max_runs")) is int and 1 <= value["max_runs"] <= 3
+            and type(value.get("max_runtime_seconds")) is int
+            and 60 <= value["max_runtime_seconds"] <= 900 and type(value.get("max_package_bytes")) is int
+            and 1024 <= value["max_package_bytes"] <= 1_000_000
+            and (value.get("target_python")!="discover" or (value.get("max_runs") in {1,3}
+                and value.get("max_runtime_seconds")==60 and value.get("max_package_bytes")==1_000_000))
+            and value.get("allowed_competitions") == [] and value.get("allowed_datasets") == [])
+
+
 class KaggleLaunchGate:
     def __init__(self, runtime_dir: Path, project_root: Path, account_root: Path | None = None) -> None:
         self.runtime_dir = runtime_dir.resolve()
@@ -398,7 +422,7 @@ class KaggleLaunchGate:
 
     @staticmethod
     def _safe_identity(value: str) -> bool:
-        return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", value)) and "KGAT_" not in value
+        return safe_identity(value)
 
     def _read_valid(self) -> dict[str, Any]:
         try: value = json.loads(self.path.read_text(encoding="utf-8"))
@@ -408,18 +432,4 @@ class KaggleLaunchGate:
 
     @classmethod
     def _valid(cls, value: Any) -> bool:
-        return (isinstance(value, dict) and value.get("version") == 1
-                and type(value.get("enabled")) is bool and type(value.get("launch_authorized")) is bool
-                and cls._safe_identity(value.get("account_ref"))
-                and cls._safe_identity(value.get("username")) and value.get("private") is True
-                and (value.get("target_python") is None or isinstance(value.get("target_python"),str)
-                     and (re.fullmatch(r"\d{1,2}\.\d{1,2}(?:\.\d{1,3})?",value["target_python"])
-                          or value["target_python"]=="discover"))
-                and value.get("accelerator") == "CPU" and value.get("data_scope") == "synthetic-only"
-                and type(value.get("max_runs")) is int and 1 <= value["max_runs"] <= 3
-                and type(value.get("max_runtime_seconds")) is int
-                and 60 <= value["max_runtime_seconds"] <= 900 and type(value.get("max_package_bytes")) is int
-                and 1024 <= value["max_package_bytes"] <= 1_000_000
-                and (value.get("target_python")!="discover" or (value.get("max_runs") in {1,3}
-                    and value.get("max_runtime_seconds")==60 and value.get("max_package_bytes")==1_000_000))
-                and value.get("allowed_competitions") == [] and value.get("allowed_datasets") == [])
+        return policy_is_valid(value)
