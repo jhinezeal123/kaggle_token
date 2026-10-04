@@ -304,6 +304,15 @@ class KaggleNotebookEnv:
                 or not isinstance(account.get("username"), str) or account.get("username") != pinned_username):
             raise RuntimeError("The selected account metadata does not match; verify its exact token identity before submission")
         package = build_private_package(bundle_ref, manifest_sha256, account["username"], run_id)
+        custom = None
+        if self.launch_gate is not None:
+            # The package carries the digest-verified deployment manifest, so the
+            # owner-declared custom contract is revalidated here - before any
+            # credential, client or network use - and its exact policy digest is
+            # pinned into the durable intent below. A policy edited after this point
+            # refuses the launch instead of retargeting the queued attempt.
+            custom = self.launch_gate.custom_context(account_ref, pinned_username,
+                                                     package["manifest"], manifest_sha256)
         attempt_id = uuid.uuid4().hex
         destination = (self.package_root / attempt_id).resolve()
         if destination.parent != self.package_root:
@@ -325,6 +334,8 @@ class KaggleNotebookEnv:
                  "package_sha256": __import__("hashlib").sha256(package["text"].encode("utf-8")).hexdigest(),
                  "private": True, "version": None, "kernel_id": None, "session_id": None,
                  "logs_capability": "PAGINATED_REPLAY", "checkpoint_capability": "POST_TERMINAL_ONLY"}
+        if custom is not None:
+            value["custom_policy_sha256"] = custom["policy_sha256"]
         self._save_intent(value)
         return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
@@ -335,8 +346,11 @@ class KaggleNotebookEnv:
             # acknowledging the app job. Reuse that exact attempt; never SAVE again.
             return LaunchReceipt(value["run_id"],json.dumps(value,sort_keys=True,separators=(",",":")),
                                  datetime.now(timezone.utc))
-        if not self._remote_enabled():
-            raise RuntimeError("Remote Kaggle submission is disabled until the owner completes the G1 policy gate")
+        custom_policy_sha256 = value.get("custom_policy_sha256")
+        if not self._remote_enabled(custom_policy_sha256 is not None):
+            raise RuntimeError("Remote Kaggle submission is disabled until the owner completes the G1 policy gate"
+                               if custom_policy_sha256 is None else
+                               "Remote Kaggle submission is disabled until the owner enables the custom Kaggle workload policy")
         credential = self.credential_resolver(value["account_ref"])
         if (not isinstance(credential, dict)
                 or not isinstance(credential.get("api_token"), str) or not credential["api_token"]):
@@ -354,9 +368,17 @@ class KaggleNotebookEnv:
             if self.launch_gate is None:
                 raise RuntimeError("No local G1 policy gate is configured")
             package=build_private_package(value["bundle_ref"],value["manifest_sha256"],value["username"],value["run_id"])
-            policy=self.launch_gate.authorize(value["account_ref"],value["username"],value["run_id"],
-                                               package["archive_size_bytes"],package["manifest"],
-                                               manifest_sha256=value["manifest_sha256"])
+            if custom_policy_sha256 is None:
+                policy=self.launch_gate.authorize(value["account_ref"],value["username"],value["run_id"],
+                                                   package["archive_size_bytes"],package["manifest"],
+                                                   manifest_sha256=value["manifest_sha256"])
+            else:
+                # The intent's own policy digest is required: an edited policy refuses
+                # this attempt before the one mutating request instead of retargeting it.
+                policy=self.launch_gate.authorize_custom(value["account_ref"],value["username"],value["run_id"],
+                                                         package["archive_size_bytes"],package["manifest"],
+                                                         manifest_sha256=value["manifest_sha256"],
+                                                         pinned_policy_sha256=custom_policy_sha256)
             request = {"slug": value["slug"], "new_title": value.get("new_title") or f"AILab {value['run_id'][-8:]}",
                        "text": Path(value["package_path"]).read_text(encoding="utf-8"),
                        "kernel_type": "notebook", "language": "python", "is_private": True,
@@ -371,7 +393,10 @@ class KaggleNotebookEnv:
                 except BaseException:
                     # The final durable guard proved no provider POST was
                     # attempted, so this exact local allowance can be freed.
-                    self.launch_gate.release_proven_unsent(value["account_ref"],value["run_id"])
+                    if custom_policy_sha256 is None:
+                        self.launch_gate.release_proven_unsent(value["account_ref"],value["run_id"])
+                    else:
+                        self.launch_gate.release_proven_unsent_custom(value["account_ref"],value["run_id"])
                     raise
             response = client.save_kernel(request)  # exactly one mutating request; never retried here
         finally:
@@ -799,8 +824,12 @@ class KaggleNotebookEnv:
             raise RuntimeError("The Kaggle token identity changed after this run was pinned")
         return client
 
-    def _remote_enabled(self):
+    def _remote_enabled(self, custom: bool = False):
         if self.launch_gate is not None:
+            if custom:
+                # A custom attempt is enabled by its own explicit document only;
+                # the G1 smoke policy is never widened to cover it.
+                return self.launch_gate.custom_status().get("enabled") is True
             return self.launch_gate.status().get("enabled") is True
         return self.remote_launch_enabled
 

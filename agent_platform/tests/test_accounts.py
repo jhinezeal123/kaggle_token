@@ -1173,6 +1173,7 @@ def test_kaggle_submit_enriches_exact_session_from_account_bound_resolver(tmp_pa
         def status(self):return {"enabled":True}
         def authorize(self,*args,**kwargs):return {"max_runtime_seconds":60}
         def release_proven_unsent(self,*args):raise AssertionError("the successful save must retain its reservation")
+        def custom_context(self,*args,**kwargs):return None
     resolved={"kernel_id":91,"kernel_version_number":7,"script_version_id":7123,"kernel_session_id":812}
     monkeypatch.setattr(adapter,"_bounded_child_call",lambda target,args,timeout:
         calls.append((target,args,timeout)) or (True,resolved))
