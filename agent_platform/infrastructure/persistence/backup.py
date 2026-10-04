@@ -18,6 +18,7 @@ from .schema import (
     known_workspace_version, migrate_catalog, migrate_workspace,
 )
 from .session import connect, transaction
+from ..kaggle_gate import policy_is_valid, safe_identity
 
 
 _FORMAT = "agent-platform-local-backup"
@@ -27,6 +28,30 @@ _REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\Z")
 _ACCOUNT_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _ACTIVE_RUN_STATES = {"PENDING", "QUEUED", "STARTING", "RUNNING", "CANCEL_REQUESTED"}
+# The exact non-secret local Kaggle operational state. It is not free-form
+# data-directory content: the gate derives the launch allowance from the number
+# of reservation files, and reconciliation resolves an exact attempt through its
+# package journal, so these paths are archived by name and verified by content.
+_KAGGLE_STATE_FILES = (
+    ("kaggle-smoke-policy.json", "kaggle_policy"),
+    ("kaggle-verified-identity.json", "kaggle_identity"),
+    ("kaggle-runtime-profile.json", "kaggle_runtime_profile"),
+)
+_KAGGLE_PACKAGE_FILES = (
+    ("intent.json", "kaggle_package_intent"),
+    ("receipt.json", "kaggle_package_receipt"),
+    ("kernel.ipynb", "kaggle_package_kernel"),
+)
+_KAGGLE_STATE_KINDS = dict(_KAGGLE_STATE_FILES)
+_KAGGLE_PACKAGE_KINDS = dict(_KAGGLE_PACKAGE_FILES)
+_KAGGLE_RESERVATIONS = "kaggle-smoke-reservations"
+_KAGGLE_PACKAGES = "kaggle-packages"
+# Written locks and partial writes are transient platform files, never state.
+_KAGGLE_TRANSIENT_SUFFIXES = (".lock", ".tmp")
+_RESERVATION_FILE = re.compile(r"([0-9a-f]{64})\.json\.(run_[0-9a-f]{32})\.json\Z")
+_ATTEMPT_ID = re.compile(r"[0-9a-f]{32}\Z")
+_RUN_ID = re.compile(r"run_[0-9a-f]{32}\Z")
+_KAGGLE_PATH_FIELDS = ("bundle_ref", "package_path")
 _SAFE_ACCOUNT_FIELDS = {
     "account_ref", "provider", "state", "identity_verified", "credential_present",
     "alias", "username", "observed_at", "required_action", "refresh_detail",
@@ -91,6 +116,8 @@ class LocalBackup:
                             continue
                         copied = self._copy_file(path, stage, relative)
                         file_records.append(self._file_record(copied, relative, "research_artifact"))
+
+            file_records.extend(self._kaggle_state_records(source, stage))
 
             file_records.sort(key=lambda item: item["path"])
             self._verify_report_artifacts(stage, inventory["requests"])
@@ -173,7 +200,15 @@ class LocalBackup:
                     WORKSPACE_VERSION,
                     f"restored workspace {workspace['id']}",
                 )
+            # A restored directory must never be launchable on its own: the policy
+            # flags are cleared (every limit is retained), then the copied package
+            # journals are rebound to the restored paths and the staged state is
+            # re-verified against the restored root before publication.
+            policy_state = self._disable_staged_policy(stage)
+            journals = self._rebase_kaggle_journals(stage, target)
             self._rebase_bundle_references(stage, target, catalog_inventory["workspaces"])
+            self._verify_staged_kaggle_handles(stage, target, catalog_inventory["workspaces"])
+            kaggle_state = self._verify_operational_state(stage, required_root=target)
             for workspace in catalog_inventory["workspaces"]:
                 self._verify_database(
                     stage.joinpath(*PurePosixPath(workspace["path"]).parts),
@@ -188,6 +223,15 @@ class LocalBackup:
                 "workspace_count": len(inventory["workspaces"]),
                 "request_count": len(inventory["requests"]),
                 "scheduler_started": False,
+                "kaggle_state": {
+                    "policy_present": policy_state["policy_present"],
+                    "policy_enabled": kaggle_state["policy_enabled"],
+                    "policy_changed_fields": policy_state["policy_changed_fields"],
+                    "retained_limits": policy_state["limits"],
+                    "reservations_preserved": kaggle_state["reservations"],
+                    "packages_preserved": kaggle_state["packages"],
+                    "journals_rebased": journals,
+                },
             }
         finally:
             if stage is not None:
@@ -369,37 +413,343 @@ class LocalBackup:
                 ).fetchall()
                 for run_id, raw in rows:
                     handle = self._json_object(raw, "run execution handle")
+                    changed = False
                     bundle_ref = handle.get("bundle_ref")
-                    if not bundle_ref:
-                        continue
-                    if not isinstance(bundle_ref, str):
-                        raise ValueError(f"Run {run_id} has a malformed bundle reference")
-                    # Remote references and opaque runtime handles are preserved. A local
-                    # artifact reference is rebased only when its path shape and pinned
-                    # bundle manifest identify the copied, run-owned artifact directory.
-                    if "://" in bundle_ref:
-                        continue
-                    expected_name = str(run_id)
-                    source_ref = Path(bundle_ref)
-                    if not source_ref.is_absolute() or source_ref.name != expected_name or source_ref.parent.name != "artifacts":
-                        continue
-                    copied_root = data_dir / "artifacts" / expected_name
-                    self._reject_link(copied_root, f"run {run_id} artifact directory")
-                    expected_manifest = handle.get("manifest_sha256")
-                    manifest_path = copied_root / "manifest.json"
-                    self._regular_file(manifest_path, f"run {run_id} artifact manifest")
-                    if (
-                        not isinstance(expected_manifest, str)
-                        or not _SHA256.fullmatch(expected_manifest)
-                        or self._sha256(manifest_path) != expected_manifest
-                    ):
-                        raise ValueError(f"Run {run_id} local bundle does not match its pinned manifest hash")
-                    handle["bundle_ref"] = str((target / "artifacts" / expected_name).resolve())
-                    connection.execute(
-                        "UPDATE run_execution SET handle=? WHERE run_id=?",
-                        (json.dumps(handle, sort_keys=True, allow_nan=False), run_id),
-                    )
+                    if bundle_ref:
+                        if not isinstance(bundle_ref, str):
+                            raise ValueError(f"Run {run_id} has a malformed bundle reference")
+                        # Remote references and opaque runtime handles are preserved. A local
+                        # artifact reference is rebased only when its path shape and pinned
+                        # bundle manifest identify the copied, run-owned artifact directory.
+                        if "://" not in bundle_ref:
+                            expected_name = str(run_id)
+                            source_ref = Path(bundle_ref)
+                            if (source_ref.is_absolute() and source_ref.name == expected_name
+                                    and source_ref.parent.name == "artifacts"):
+                                copied_root = data_dir / "artifacts" / expected_name
+                                self._reject_link(copied_root, f"run {run_id} artifact directory")
+                                expected_manifest = handle.get("manifest_sha256")
+                                manifest_path = copied_root / "manifest.json"
+                                self._regular_file(manifest_path, f"run {run_id} artifact manifest")
+                                if (
+                                    not isinstance(expected_manifest, str)
+                                    or not _SHA256.fullmatch(expected_manifest)
+                                    or self._sha256(manifest_path) != expected_manifest
+                                ):
+                                    raise ValueError(f"Run {run_id} local bundle does not match its pinned manifest hash")
+                                handle["bundle_ref"] = str((target / "artifacts" / expected_name).resolve())
+                                changed = True
+                    # A provider handle nested in the row carries the same two local
+                    # path fields, so it is rebound with the same bounded rule.
+                    if self._rebase_handle_paths(handle, data_dir, target):
+                        changed = True
+                    if changed:
+                        connection.execute(
+                            "UPDATE run_execution SET handle=? WHERE run_id=?",
+                            (json.dumps(handle, sort_keys=True, allow_nan=False), run_id),
+                        )
                 connection.commit()
+
+    def _rebase_handle_paths(self, handle: dict, data_dir: Path, target: Path) -> bool:
+        """Rebind the two known local path fields of one handle; every other field is untouched."""
+        changed = False
+        for key in _KAGGLE_PATH_FIELDS:
+            value = handle.get(key)
+            if isinstance(value, str):
+                rebound = self._rebound_local_path(value, data_dir, target)
+                if rebound is not None and rebound != value:
+                    handle[key] = rebound
+                    changed = True
+        nested = handle.get("handle")
+        if isinstance(nested, str):
+            try:
+                inner = json.loads(nested)
+            except ValueError:
+                return changed
+            if isinstance(inner, dict) and self._rebase_handle_paths(inner, data_dir, target):
+                handle["handle"] = json.dumps(inner, sort_keys=True, allow_nan=False)
+                changed = True
+        return changed
+
+    def _rebound_local_path(self, value: str, data_dir: Path, target: Path) -> str | None:
+        """Map a copied local run path to its restored location, or None when it is not one."""
+        if "://" in value:
+            return None
+        path = Path(value)
+        if not path.is_absolute():
+            return None
+        if (path.name == "kernel.ipynb" and _ATTEMPT_ID.fullmatch(path.parent.name)
+                and path.parent.parent.name == _KAGGLE_PACKAGES):
+            copied = data_dir / _KAGGLE_PACKAGES / path.parent.name / "kernel.ipynb"
+            if copied.exists():
+                return str((target / _KAGGLE_PACKAGES / path.parent.name / "kernel.ipynb").resolve())
+            return None
+        if path.parent.name == "artifacts" and _RUN_ID.fullmatch(path.name):
+            if (data_dir / "artifacts" / path.name).exists():
+                return str((target / "artifacts" / path.name).resolve())
+            return None
+        return None
+
+    def _kaggle_state_records(self, source: Path, stage: Path) -> list[dict]:
+        """Archive only the exact known local Kaggle state files, never other data-directory content."""
+        records = []
+        for name, kind in _KAGGLE_STATE_FILES:
+            path = source / name
+            if not path.exists():
+                continue
+            self._regular_file(path, f"local Kaggle state {name}")
+            records.append(self._file_record(self._copy_file(path, stage, name), name, kind))
+        records.extend(self._reservation_records(source, stage))
+        records.extend(self._package_records(source, stage))
+        return records
+
+    def _reservation_records(self, source: Path, stage: Path) -> list[dict]:
+        root = source / _KAGGLE_RESERVATIONS
+        if not root.exists():
+            return []
+        self._reject_link(root, "local Kaggle reservation directory")
+        if not root.is_dir():
+            raise ValueError("Local Kaggle reservation state must be a directory")
+        records = []
+        for entry in sorted(os.scandir(root), key=lambda item: item.name):
+            if entry.name.endswith(_KAGGLE_TRANSIENT_SUFFIXES):
+                continue
+            path = Path(entry.path)
+            self._reject_link(path, "local Kaggle reservation")
+            if not entry.is_file(follow_symlinks=False):
+                raise ValueError(f"Local Kaggle reservation state has a non-file entry: {entry.name}")
+            if not _RESERVATION_FILE.fullmatch(entry.name):
+                raise ValueError(f"Unexpected file in the local Kaggle reservation directory: {entry.name}")
+            relative = f"{_KAGGLE_RESERVATIONS}/{entry.name}"
+            copied = self._copy_file(path, stage, relative)
+            records.append(self._file_record(copied, relative, "kaggle_reservation"))
+        return records
+
+    def _package_records(self, source: Path, stage: Path) -> list[dict]:
+        root = source / _KAGGLE_PACKAGES
+        if not root.exists():
+            return []
+        self._reject_link(root, "local Kaggle package directory")
+        if not root.is_dir():
+            raise ValueError("Local Kaggle package state must be a directory")
+        records = []
+        for attempt in sorted(os.scandir(root), key=lambda item: item.name):
+            if attempt.name.endswith(_KAGGLE_TRANSIENT_SUFFIXES):
+                continue
+            attempt_root = Path(attempt.path)
+            self._reject_link(attempt_root, "local Kaggle package attempt")
+            if not attempt.is_dir(follow_symlinks=False) or not _ATTEMPT_ID.fullmatch(attempt.name):
+                raise ValueError(f"Unexpected entry in the local Kaggle package directory: {attempt.name}")
+            for name, kind in _KAGGLE_PACKAGE_FILES:
+                path = attempt_root / name
+                if not path.exists():
+                    continue
+                relative = f"{_KAGGLE_PACKAGES}/{attempt.name}/{name}"
+                copied = self._copy_file(path, stage, relative)
+                records.append(self._file_record(copied, relative, kind))
+            for entry in sorted(os.scandir(attempt_root), key=lambda item: item.name):
+                if entry.name in _KAGGLE_PACKAGE_KINDS or entry.name.endswith(_KAGGLE_TRANSIENT_SUFFIXES):
+                    continue
+                raise ValueError(f"Unexpected file in a local Kaggle package attempt: {entry.name}")
+        return records
+
+    def _verify_operational_state(self, data_dir: Path, *, required_root: Path | None = None) -> dict:
+        """Validate the known local Kaggle state; damaged, unexpected or escaped state is refused."""
+        state = {"policy_present": False, "policy_enabled": False, "max_runs": None,
+                 "reservations": 0, "packages": 0}
+        policy_path = data_dir / "kaggle-smoke-policy.json"
+        if policy_path.exists():
+            self._regular_file(policy_path, "local Kaggle smoke policy")
+            policy = self._json_object(policy_path.read_text(encoding="utf-8"), "local Kaggle smoke policy")
+            if not policy_is_valid(policy):
+                raise ValueError("Local Kaggle smoke policy is invalid")
+            state["policy_present"] = True
+            state["policy_enabled"] = bool(policy["enabled"])
+            state["max_runs"] = policy["max_runs"]
+        for name in ("kaggle-verified-identity.json", "kaggle-runtime-profile.json"):
+            path = data_dir / name
+            if path.exists():
+                self._regular_file(path, f"local Kaggle state {name}")
+                self._json_object(path.read_text(encoding="utf-8"), f"local Kaggle state {name}")
+        reservations_root = data_dir / _KAGGLE_RESERVATIONS
+        if reservations_root.is_dir():
+            for entry in sorted(os.scandir(reservations_root), key=lambda item: item.name):
+                if entry.name.endswith(_KAGGLE_TRANSIENT_SUFFIXES):
+                    continue
+                if not _RESERVATION_FILE.fullmatch(entry.name):
+                    raise ValueError(f"Unexpected file in the local Kaggle reservation directory: {entry.name}")
+                self._verify_reservation(Path(entry.path), entry.name)
+                state["reservations"] += 1
+        packages_root = data_dir / _KAGGLE_PACKAGES
+        if packages_root.is_dir():
+            for attempt in sorted(os.scandir(packages_root), key=lambda item: item.name):
+                if attempt.name.endswith(_KAGGLE_TRANSIENT_SUFFIXES):
+                    continue
+                if not _ATTEMPT_ID.fullmatch(attempt.name):
+                    raise ValueError(f"Unexpected entry in the local Kaggle package directory: {attempt.name}")
+                self._verify_package_journal(data_dir, attempt.name, required_root=required_root)
+                state["packages"] += 1
+        return state
+
+    def _verify_reservation(self, path: Path, name: str) -> dict:
+        """A reservation keeps the gate's exact filename contract: it is the spent allowance."""
+        self._regular_file(path, f"local Kaggle reservation {name}")
+        match = _RESERVATION_FILE.fullmatch(name)
+        record = self._json_object(path.read_text(encoding="utf-8"), f"local Kaggle reservation {name}")
+        account_ref = record.get("account_ref")
+        run_id = record.get("run_id")
+        if (match is None or record.get("policy_version") != 1
+                or record.get("kind") not in {"smoke", "runtime_probe"}
+                or not safe_identity(account_ref) or not isinstance(run_id, str)
+                or not _RUN_ID.fullmatch(run_id) or run_id != match.group(2)
+                or hashlib.sha256(account_ref.encode()).hexdigest() != match.group(1)):
+            raise ValueError(f"Local Kaggle reservation {name} does not match its account and run identity")
+        return record
+
+    def _verify_package_journal(self, data_dir: Path, attempt_id: str,
+                                *, required_root: Path | None = None) -> dict:
+        """Verify one package attempt against its immutable intent and pinned run bundle."""
+        attempt_root = data_dir / _KAGGLE_PACKAGES / attempt_id
+        self._reject_link(attempt_root, "local Kaggle package attempt")
+        if not any((attempt_root / name).exists() for name, _ in _KAGGLE_PACKAGE_FILES):
+            return {}
+        intent_path = attempt_root / "intent.json"
+        if not intent_path.exists():
+            raise ValueError(f"Kaggle package attempt {attempt_id} has no durable submission intent")
+        intent = self._json_object(intent_path.read_text(encoding="utf-8"), "Kaggle submission intent")
+        run_id = intent.get("run_id")
+        if intent.get("attempt_id") != attempt_id or not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
+            raise ValueError(f"Kaggle submission intent {attempt_id} does not match its attempt directory")
+        self._verify_self_digest(intent, "intent_sha256", "Kaggle submission intent")
+        for key in _KAGGLE_PATH_FIELDS:
+            value = intent.get(key)
+            if not isinstance(value, str) or "://" in value or not Path(value).is_absolute():
+                raise ValueError(f"Kaggle submission intent {attempt_id} has no local {key}")
+            if required_root is not None and not Path(value).is_relative_to(required_root):
+                raise ValueError(f"Kaggle submission intent {attempt_id} {key} escapes the restored data directory")
+        package_path = Path(intent["package_path"])
+        if (package_path.name != "kernel.ipynb" or package_path.parent.name != attempt_id
+                or package_path.parent.parent.name != _KAGGLE_PACKAGES):
+            raise ValueError(f"Kaggle submission intent {attempt_id} package path is outside its private attempt directory")
+        bundle_ref = Path(intent["bundle_ref"])
+        if bundle_ref.name != run_id or bundle_ref.parent.name != "artifacts":
+            raise ValueError(f"Kaggle submission intent {attempt_id} bundle reference is not the run artifact directory")
+        if package_path.parent.parent.parent != bundle_ref.parent.parent:
+            raise ValueError(f"Kaggle submission intent {attempt_id} references two different local data directories")
+        kernel = attempt_root / "kernel.ipynb"
+        self._regular_file(kernel, f"Kaggle package {attempt_id}")
+        if self._sha256(kernel) != intent.get("package_sha256"):
+            raise ValueError("Kaggle package changed after the durable submission intent was recorded")
+        manifest_path = data_dir / "artifacts" / run_id / "manifest.json"
+        self._regular_file(manifest_path, f"Kaggle package {attempt_id} run bundle manifest")
+        if self._sha256(manifest_path) != intent.get("manifest_sha256"):
+            raise ValueError(f"Kaggle package {attempt_id} run bundle does not match its pinned manifest hash")
+        receipt_path = attempt_root / "receipt.json"
+        if receipt_path.exists():
+            receipt = self._json_object(receipt_path.read_text(encoding="utf-8"), "Kaggle provider receipt")
+            self._verify_self_digest(receipt, "receipt_sha256", "Kaggle provider receipt")
+            if receipt.get("intent_sha256") != intent.get("intent_sha256"):
+                raise ValueError("Kaggle provider receipt belongs to a different immutable attempt intent")
+        return intent
+
+    def _verify_staged_kaggle_handles(self, data_dir: Path, target: Path, workspaces: list[dict]) -> None:
+        """A restored provider handle must match its journal and resolve inside the restored root."""
+        for workspace in workspaces:
+            db_path = data_dir.joinpath(*PurePosixPath(workspace["path"]).parts)
+            with self._readonly(db_path) as connection:
+                for row in connection.execute("SELECT run_id,handle FROM run_execution ORDER BY run_id"):
+                    handle = self._json_object(row["handle"], "run execution handle")
+                    nested = handle.get("handle")
+                    if not isinstance(nested, str):
+                        continue
+                    try:
+                        value = json.loads(nested)
+                    except ValueError:
+                        continue
+                    if not isinstance(value, dict) or value.get("adapter") != "kaggle-v1":
+                        continue
+                    attempt_id = value.get("attempt_id")
+                    if not isinstance(attempt_id, str) or not _ATTEMPT_ID.fullmatch(attempt_id):
+                        raise ValueError(f"Restored run {row['run_id']} has a malformed Kaggle attempt identity")
+                    intent_path = data_dir / _KAGGLE_PACKAGES / attempt_id / "intent.json"
+                    if not intent_path.exists():
+                        # An archive without the optional package journals stays
+                        # restorable; its untouched handle is simply not usable.
+                        continue
+                    intent = self._json_object(intent_path.read_text(encoding="utf-8"), "Kaggle submission intent")
+                    for key in _KAGGLE_PATH_FIELDS + ("adapter", "attempt_id", "run_id", "account_ref",
+                                                      "username", "slug", "manifest_sha256", "package_sha256"):
+                        if value.get(key) != intent.get(key):
+                            raise ValueError(
+                                f"Restored run {row['run_id']} handle differs from its durable submission intent")
+                    for key in _KAGGLE_PATH_FIELDS:
+                        if not Path(value[key]).is_relative_to(target):
+                            raise ValueError(
+                                f"Restored run {row['run_id']} handle {key} is outside the restored data directory")
+
+    def _disable_staged_policy(self, data_dir: Path) -> dict:
+        """Clear only the launch flags of a restored policy, keeping every recorded limit."""
+        path = data_dir / "kaggle-smoke-policy.json"
+        if not path.exists():
+            return {"policy_present": False, "policy_changed_fields": [], "limits": None}
+        policy = self._json_object(path.read_text(encoding="utf-8"), "restored Kaggle smoke policy")
+        if not policy_is_valid(policy):
+            raise ValueError("Restored Kaggle smoke policy is invalid")
+        limits = {key: policy.get(key) for key in (
+            "account_ref", "username", "max_runs", "max_runtime_seconds", "max_package_bytes",
+            "target_python", "accelerator", "data_scope")}
+        policy["enabled"] = False
+        policy["launch_authorized"] = False
+        if not policy_is_valid(policy):
+            raise ValueError("Restored Kaggle smoke policy cannot be disabled without changing its limits")
+        path.write_text(json.dumps(policy, sort_keys=True, indent=2), encoding="utf-8")
+        return {"policy_present": True, "policy_changed_fields": ["enabled", "launch_authorized"],
+                "limits": limits}
+
+    def _rebase_kaggle_journals(self, data_dir: Path, target: Path) -> list[dict]:
+        """Rebind the two known local path fields of each copied package journal, then reseal it."""
+        root = data_dir / _KAGGLE_PACKAGES
+        if not root.is_dir():
+            return []
+        rebased = []
+        for attempt in sorted(os.scandir(root), key=lambda item: item.name):
+            attempt_root = Path(attempt.path)
+            intent_path = attempt_root / "intent.json"
+            if not intent_path.exists():
+                continue
+            intent = self._json_object(intent_path.read_text(encoding="utf-8"), "Kaggle submission intent")
+            previous = {key: intent.get(key) for key in _KAGGLE_PATH_FIELDS}
+            attempt_id = attempt.name
+            intent["package_path"] = str((target / _KAGGLE_PACKAGES / attempt_id / "kernel.ipynb").resolve())
+            intent["bundle_ref"] = str((target / "artifacts" / intent["run_id"]).resolve())
+            intent.pop("intent_sha256", None)
+            intent["intent_sha256"] = self._canonical_digest(intent)
+            intent_path.write_text(
+                json.dumps(intent, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+            entry = {"attempt_id": attempt_id, "changed_fields": list(_KAGGLE_PATH_FIELDS),
+                     "previous": previous, "intent_sha256": intent["intent_sha256"]}
+            receipt_path = attempt_root / "receipt.json"
+            if receipt_path.exists():
+                receipt = self._json_object(receipt_path.read_text(encoding="utf-8"), "Kaggle provider receipt")
+                receipt["intent_sha256"] = intent["intent_sha256"]
+                receipt.pop("receipt_sha256", None)
+                receipt["receipt_sha256"] = self._canonical_digest(receipt)
+                receipt_path.write_text(
+                    json.dumps(receipt, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+                entry["receipt_sha256"] = receipt["receipt_sha256"]
+            rebased.append(entry)
+        return rebased
+
+    @staticmethod
+    def _verify_self_digest(value: dict, field: str, label: str) -> None:
+        body = {key: item for key, item in value.items() if key != field}
+        if value.get(field) != LocalBackup._canonical_digest(body):
+            raise ValueError(f"{label} failed its integrity check")
+
+    @staticmethod
+    def _canonical_digest(value: dict) -> str:
+        return hashlib.sha256(
+            json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
     def _verify_bundle(self, backup: Path) -> dict:
         manifest_path = backup / "manifest.json"
@@ -472,6 +822,12 @@ class LocalBackup:
                 valid = kind == "run_artifact"
             elif len(parts) >= 3 and parts[0] == "research":
                 valid = kind == "research_artifact" and parts[1] in request_ids
+            elif relative in _KAGGLE_STATE_KINDS:
+                valid = kind == _KAGGLE_STATE_KINDS[relative]
+            elif len(parts) == 2 and parts[0] == _KAGGLE_RESERVATIONS:
+                valid = kind == "kaggle_reservation" and bool(_RESERVATION_FILE.fullmatch(parts[1]))
+            elif len(parts) == 3 and parts[0] == _KAGGLE_PACKAGES and _ATTEMPT_ID.fullmatch(parts[1]):
+                valid = kind == _KAGGLE_PACKAGE_KINDS.get(parts[2], "")
             else:
                 valid = False
             if not valid or relative in seen_paths:
@@ -501,6 +857,7 @@ class LocalBackup:
                 f"backup workspace {workspace['id']}",
             )
         self._verify_report_artifacts(backup, requests)
+        self._verify_operational_state(backup)
         return manifest
 
     @staticmethod
