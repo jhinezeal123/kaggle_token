@@ -32,6 +32,28 @@ class RunExecutionService:
             return
         self.launch_access.require_launch(run.workspace_id,run.requested_by,run.provider,run.account_ref)
 
+    def _require_approval_access(self,run,spec):
+        """Re-authorize the pinned approver of an owner-approved proposal at queued execution.
+
+        The frozen spec pins who approved (`approved_by`) and in which role (`approval_scope`). The
+        approval marker alone is never trusted here: a queued attempt must still be launched by that
+        same pinned actor -- the rebuilt spec can only equal the frozen one then -- and that actor is
+        re-authorized through the same existing launch policy, so a revoked membership refuses the
+        queued attempt instead of riding on the marker. The policy is composed only where a second
+        actor can exist; an author approval needs no override and is left to `_require_access`.
+        """
+        proposal = spec.get("research_proposal")
+        if not isinstance(proposal, dict) or proposal.get("approval_scope") != "owner":
+            return
+        approved_by = proposal.get("approved_by")
+        if not isinstance(approved_by, str) or not approved_by.strip():
+            raise PermissionDeniedError("Queued owner approval is missing its approving actor")
+        if approved_by != run.requested_by:
+            raise PermissionDeniedError("Queued owner approval does not belong to the launching actor")
+        if self.launch_access is None:
+            raise PermissionDeniedError("Queued owner approval cannot be re-authorized here")
+        self.launch_access.require_launch(run.workspace_id, approved_by, run.provider, run.account_ref)
+
     # A proposal resume may add only this linkage/progress envelope to the frozen
     # approved specification. Every other field, and every other config key, stays
     # byte-identical to the persisted parent intent.
@@ -367,6 +389,7 @@ class RunExecutionService:
             # Authorization is checked before any bundle or environment work is
             # started, using the durable run intent rather than this claim.
             try:
+                self._require_approval_access(run, spec)
                 self._require_access(run)
             except PermissionDeniedError as exc:
                 self._deny_access(run_id,job,None,None,str(exc))

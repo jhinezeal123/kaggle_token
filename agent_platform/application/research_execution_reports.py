@@ -238,7 +238,9 @@ def _approved_attempt(run: Run, request: dict[str, Any], request_id: str, worksp
         return False
     if run.experiment_id != request.get("baseline_id"):
         return False
-    if proposal.get("approved_by") != request.get("created_by"):
+    # The author pin is never rewritten; the approval pin records who approved, and an approval by
+    # anyone other than the author only verifies when the frozen spec says an owner override did it.
+    if proposal.get("approved_by") != request.get("created_by") and proposal.get("approval_scope") != "owner":
         return False
     if proposal.get("context_sha256") != request.get("context_sha256"):
         return False

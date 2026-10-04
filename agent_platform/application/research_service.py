@@ -22,6 +22,21 @@ from agent_platform.ports.errors import PermissionDeniedError
 
 _ID=re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$")
 _TASKS={"TRAINING","EDA","Processing","Testing","Other"}
+# Who may approve a saved proposal, pinned into its frozen execution spec. The author always may;
+# an owner override is only reachable from the approval route, which already proves workspace
+# ownership and the shared machine credential before it asks for the spec, and it never rewrites
+# the recorded author of the request.
+_APPROVAL_SCOPES=("author","owner")
+
+
+def _approval_scope(request, actor_id, *, authorized_owner):
+    """The frozen approval role of this actor for this request, or a refusal."""
+    if request.get("created_by") == actor_id:
+        return "author"
+    if authorized_owner:
+        return "owner"
+    raise PermissionDeniedError(
+        "Only the request's author or an authorized workspace and machine owner may approve its saved proposal")
 # An approved Training proposal reuses the existing built-in synthetic CPU recipe
 # and the existing pinned evaluation contract; it declares no new recipe,
 # provider, dependency or dataset.
@@ -79,10 +94,12 @@ class ResearchService:
         self.max_repair_cap=max_repair_cap
         self.proposal_inputs=proposal_inputs
 
-    def build_processing_execution_spec(self, request_id: str, actor_id: str, experiment) -> dict[str, Any]:
+    def build_processing_execution_spec(self, request_id: str, actor_id: str, experiment, *,
+                                        authorized_owner: bool = False) -> dict[str, Any]:
         """Validate an explicit owner approval and return a pinned local ETC run spec."""
         return self._processing_execution_spec(
             request_id, actor_id, experiment.id, experiment.workspace_id, experiment.config,
+            authorized_owner=authorized_owner,
         )
 
     def validate_processing_execution_spec(self, spec: dict[str, Any], *, actor_id: str,
@@ -92,21 +109,28 @@ class ResearchService:
         proposal = spec.get("research_proposal") if isinstance(spec, dict) else None
         if not isinstance(proposal, dict) or not isinstance(proposal.get("request_id"), str):
             raise ValueError("Queued research proposal provenance is missing")
+        scope = proposal.get("approval_scope")
+        if scope not in _APPROVAL_SCOPES:
+            raise ValueError("Queued research proposal approval scope is missing or unknown")
         rebuilt = self._processing_execution_spec(
             proposal["request_id"], actor_id, experiment_id, workspace_id,
-            experiment_snapshot.get("config"),
+            experiment_snapshot.get("config"), authorized_owner=(scope == "owner"),
         )
         if rebuilt != spec:
             raise ValueError("Queued proposal or pinned scope changed after owner approval")
 
-    def build_proposal_execution_spec(self, request_id: str, actor_id: str, experiment) -> dict[str, Any]:
+    def build_proposal_execution_spec(self, request_id: str, actor_id: str, experiment, *,
+                                      authorized_owner: bool = False) -> dict[str, Any]:
         """Validate an explicit owner approval and return the pinned local spec for the request's task."""
         request = self.workbench.get_request(self.workspace_id, request_id)
         if request.get("task_kind") == "TRAINING":
             return self._training_execution_spec(
                 request_id, actor_id, experiment.id, experiment.workspace_id, experiment.config,
+                authorized_owner=authorized_owner,
             )
-        return self.build_processing_execution_spec(request_id, actor_id, experiment)
+        return self.build_processing_execution_spec(
+            request_id, actor_id, experiment, authorized_owner=authorized_owner,
+        )
 
     def validate_proposal_execution_spec(self, spec: dict[str, Any], *, actor_id: str,
                                          experiment_id: str, workspace_id: str,
@@ -115,10 +139,13 @@ class ResearchService:
         proposal = spec.get("research_proposal") if isinstance(spec, dict) else None
         if not isinstance(proposal, dict) or not isinstance(proposal.get("request_id"), str):
             raise ValueError("Queued research proposal provenance is missing")
+        scope = proposal.get("approval_scope")
+        if scope not in _APPROVAL_SCOPES:
+            raise ValueError("Queued research proposal approval scope is missing or unknown")
         if spec.get("notebook_type") == "TRAINING":
             rebuilt = self._training_execution_spec(
                 proposal["request_id"], actor_id, experiment_id, workspace_id,
-                experiment_snapshot.get("config"),
+                experiment_snapshot.get("config"), authorized_owner=(scope == "owner"),
             )
             if rebuilt != spec:
                 raise ValueError("Queued proposal or pinned scope changed after owner approval")
@@ -129,14 +156,14 @@ class ResearchService:
         )
 
     def _processing_execution_spec(self, request_id: str, actor_id: str, experiment_id: str,
-                                   workspace_id: str, experiment_config: Any) -> dict[str, Any]:
+                                   workspace_id: str, experiment_config: Any, *,
+                                   authorized_owner: bool = False) -> dict[str, Any]:
         if self.proposal_inputs is None:
             raise ValueError("Research proposal execution is unavailable")
         if workspace_id != self.workspace_id or not isinstance(experiment_config, dict):
             raise ValueError("Research proposal workspace or baseline snapshot is invalid")
         request = self.workbench.get_request(self.workspace_id, request_id)
-        if request.get("created_by") != actor_id:
-            raise PermissionDeniedError("Only the request owner may approve its saved proposal")
+        approval_scope = _approval_scope(request, actor_id, authorized_owner=authorized_owner)
         if (request.get("status") != "SUCCEEDED" or request.get("task_kind") != "Processing"
                 or request.get("autonomy") != "propose_only" or request.get("baseline_id") != experiment_id
                 or request.get("evaluation") is not None or request.get("metrics_allowed") is not False):
@@ -256,7 +283,7 @@ class ResearchService:
                 json.dumps(experiment_config, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
             ).hexdigest(),
             "research_proposal": {
-                "request_id": request_id, "approved_by": actor_id,
+                "request_id": request_id, "approved_by": actor_id, "approval_scope": approval_scope,
                 "context_sha256": request["context_sha256"],
                 "diff_sha256": report["diff_sha256"], "source_sha256": source_digest,
                 "data_sha256": digest,
@@ -274,15 +301,15 @@ class ResearchService:
         return hashlib.sha256(json.dumps(pin, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
     def _training_execution_spec(self, request_id: str, actor_id: str, experiment_id: str,
-                                 workspace_id: str, experiment_config: Any) -> dict[str, Any]:
+                                 workspace_id: str, experiment_config: Any, *,
+                                 authorized_owner: bool = False) -> dict[str, Any]:
         """Validate an owner approval and return a pinned, explicitly synthetic local Training spec."""
         if self.proposal_inputs is None:
             raise ValueError("Research proposal execution is unavailable")
         if workspace_id != self.workspace_id or not isinstance(experiment_config, dict):
             raise ValueError("Research proposal workspace or baseline snapshot is invalid")
         request = self.workbench.get_request(self.workspace_id, request_id)
-        if request.get("created_by") != actor_id:
-            raise PermissionDeniedError("Only the request owner may approve its saved proposal")
+        approval_scope = _approval_scope(request, actor_id, authorized_owner=authorized_owner)
         evaluation = request.get("evaluation")
         if (request.get("status") != "SUCCEEDED" or request.get("task_kind") != "TRAINING"
                 or request.get("autonomy") != "propose_only" or request.get("baseline_id") != experiment_id
@@ -458,7 +485,7 @@ class ResearchService:
                 json.dumps(experiment_config, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
             ).hexdigest(),
             "research_proposal": {
-                "request_id": request_id, "approved_by": actor_id,
+                "request_id": request_id, "approved_by": actor_id, "approval_scope": approval_scope,
                 "context_sha256": request["context_sha256"],
                 "diff_sha256": report["diff_sha256"], "source_sha256": source_digest,
                 "data_sha256": data_digest,

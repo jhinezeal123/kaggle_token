@@ -587,7 +587,11 @@ def create_app(*, platform=None, settings=None, github_identity=None):
         experiment = rt.experiments.require(proposal.get("baseline_id", ""))
         if experiment.workspace_id != workspace_id:
             raise NotFoundError("Pinned baseline experiment not found in this workspace")
-        execution_spec = rt.research.build_proposal_execution_spec(request_id, who.id, experiment)
+        # The two lines above are the approval authority: this caller is a workspace owner and is
+        # the shared machine owner, so it may approve another member's frozen proposal. The request's
+        # recorded author is never rewritten; the pin records who actually approved.
+        execution_spec = rt.research.build_proposal_execution_spec(request_id, who.id, experiment,
+                                                                  authorized_owner=True)
         run = rt.runs.launch(experiment.id, provider="local", actor_id=who.id,
                              request_key=idempotency_key, execution_spec=execution_spec)
         return jsonable_encoder(run)
