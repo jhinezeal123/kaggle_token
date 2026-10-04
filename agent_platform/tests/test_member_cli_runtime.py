@@ -38,7 +38,7 @@ class FixtureRequestStore:
         return dict(record)
 
 
-def build(tmp_path, records=None):
+def build(tmp_path, records=None, **runtime_kwargs):
     path = tmp_path / "workspaces" / "ws.sqlite3"
     migration = connect(path)
     migrate_workspace(migration, 12)
@@ -49,7 +49,7 @@ def build(tmp_path, records=None):
     requests = FixtureRequestStore(records if records is not None else {
         "req-1": {"id": "req-1", "workspace_id": WS, "created_by": OWNER, "status": "RUNNING"}})
     runtime = MemberCliRuntime(workspace_id=WS, requests=requests, service=service, store=store,
-                               poll_seconds=0.01)
+                               poll_seconds=0.01, **runtime_kwargs)
     return path, store, service, runtime
 
 
@@ -259,6 +259,38 @@ def test_confirmed_stop_ack_raises_runtime_cancelled(tmp_path, monkeypatch):
     assert isinstance(holder["error"], RuntimeCancelled)
     assert rows(path, "SELECT state,result_digest FROM member_stage_jobs") == [("cancelled", None)]
 
+
+def test_late_cancel_still_waits_for_the_stop_ack(tmp_path, monkeypatch):
+    """A cancel observed long after the stage started must still get a real ack window."""
+    monkeypatch.setattr(runtime_module, "CANCEL_ACK_SECONDS", 5.0)
+    clock = {"now": 0.0}
+
+    def monotonic():
+        return clock["now"]
+
+    def sleep(seconds):
+        clock["now"] += seconds
+
+    path, _, service, runtime = build(tmp_path, monotonic=monotonic, sleep=sleep)
+    flag = {"cancelled": False}
+    request = RuntimeRequest("req-1", "coder", "p", Path(COORDINATOR_ROOT), timeout_seconds=600,
+                             max_output_bytes=1000)
+    thread, holder, _ = run_in_thread(runtime, request, lambda: flag["cancelled"])
+    claim = claim_when_queued(service)
+    assert claim is not None
+    clock["now"] = 30.0
+    flag["cancelled"] = True
+    horizon = _time.monotonic() + 10
+    while _time.monotonic() < horizon:
+        if rows(path, "SELECT state FROM member_stage_jobs") == [("cancelling",)]:
+            break
+        _time.sleep(0.01)
+    assert service.confirm_cancel(job_id=claim.id, workspace_id=WS, actor_id=OWNER,
+                                  nonce=claim.lease_nonce, now=datetime.now(timezone.utc)) == {"state": "cancelled"}
+    thread.join(timeout=15)
+    assert isinstance(holder["error"], RuntimeCancelled)
+    assert clock["now"] >= 30.0
+    assert rows(path, "SELECT state,result_digest FROM member_stage_jobs") == [("cancelled", None)]
 
 def test_injected_transaction_failure_never_reports_a_saved_outcome(tmp_path, monkeypatch):
     path, _, service, runtime = build(tmp_path)

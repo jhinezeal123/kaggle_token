@@ -117,11 +117,12 @@ class MemberCliRuntime:
     # -- cancellation ----------------------------------------------------------
     def _handle_cancel(self, job_id: str, assignee: str, request: RuntimeRequest, started: float,
                        progress: Callable[[RuntimeProgress], None]) -> None:
+        cancelled_at = self._monotonic()
         outcome, detail = self._request_cancel(job_id, assignee)
         if outcome == "confirmed":
             raise RuntimeCancelled("the member-local stage stopped with confirmation")
         if outcome == "cancelling":
-            if self._await_stop_ack(job_id, assignee, request, started):
+            if self._await_stop_ack(job_id, assignee, started, cancelled_at, request.timeout_seconds):
                 raise RuntimeCancelled("the member CLI acknowledged the stop")
             self._uncertain(job_id, assignee, progress,
                             "cancellation was requested but no stop acknowledgement arrived")
@@ -147,9 +148,16 @@ class MemberCliRuntime:
             return "cancelling", detail
         return "unconfirmed", state
 
-    def _await_stop_ack(self, job_id: str, assignee: str, request: RuntimeRequest, started: float) -> bool:
-        horizon = min(request.timeout_seconds, CANCEL_ACK_SECONDS)
-        while self._monotonic() - started < horizon:
+    def _await_stop_ack(self, job_id: str, assignee: str, started: float, cancelled_at: float,
+                        timeout_seconds: int) -> bool:
+        """Wait for the stop acknowledgement from the moment cancellation was observed.
+
+        The acknowledgement window is relative to cancellation time and is clamped by the stage's
+        original absolute deadline, so a cancellation that arrives late in a long stage still gets
+        its full acknowledgement window instead of a zero-length one.
+        """
+        horizon = min(cancelled_at + CANCEL_ACK_SECONDS, started + timeout_seconds)
+        while self._monotonic() < horizon:
             state = self._service.metadata(job_id=job_id, workspace_id=self._workspace_id,
                                            actor_id=assignee)["state"]
             if state == "cancelled":
