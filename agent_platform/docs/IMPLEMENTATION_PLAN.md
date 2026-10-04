@@ -1422,3 +1422,20 @@ is claimed, and the live preview, the user's database and its ports were not tou
   a 600 s deadline. Full-row dumps of the actual owned-server SQLite files (request/stage, run, job, event
   payloads) were byte-identical before and after four CLI child invocations. The earlier 22 CLI checks and
   the architecture check stay accepted; four environment/live gates stay open.
+
+### Cached imported team notes in the run inspector — integration checkpoint
+
+- **Integrated.** Notes GUI cherry-picked onto `a17479a` (tree `83c7d1f`) as `81669a0` then
+  `6bd0d2d`; the five reviewed frontend/QA blobs equal `93acf00`, no backend file differs from
+  `a17479a` (its only backend movement over the tested `52b6170` baseline is the read-only
+  measured-report endpoint plus the CLI), and the validated bundle was reused, not rebuilt.
+- **Accepted.** Notes matrix **312 checks, OS exit 0, 296.56 s** of 600 s; proposal regression
+  **288 passed, OS exit 0, 238.24 s**; build 16.14 s of 420 s.
+- **Combined.** `test_notion_notes.py` plus six CLI executions: **69 passed, OS exit 0, 51.68 s**;
+  one focused `--only complete`: **58 passed, OS exit 0, 27.61 s**/180 s.
+- **Scoped.** Panels keyed `workspace:run:actor`, so a parent refresh cannot collide two panels on
+  one key and orphan pollers; cached reads stop at the panel's own 60 s budget, saying so locally;
+  the new actor's fresh read, demand-only history and stale held response are asserted.
+- **Still OPEN.** Nothing live: no Notion credential/page/acceptance, provider, agent runtime or
+  remote compute. Local offline evidence only; M3/M4/M5 and unpassed items keep state, as does the
+  UNVERIFIED manual-stop anomaly.
