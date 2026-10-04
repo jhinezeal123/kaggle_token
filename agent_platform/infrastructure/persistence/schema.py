@@ -1,7 +1,7 @@
 """Small, app-managed SQLite migrations using only Python's sqlite3 module."""
 
 CATALOG_VERSION = 4
-WORKSPACE_VERSION = 11
+WORKSPACE_VERSION = 12
 
 # Catalog schema versions this application can verify or restore: the current
 # version plus the immediately previous released one, whose archives stay
@@ -16,7 +16,7 @@ if SUPPORTED_CATALOG_VERSIONS[-1] != CATALOG_VERSION:
 # workspace step is additive, and a restore advances only its own staged copy.
 # Both previously released versions stay listed, so a v9 or v10 archive is still
 # verifiable and restorable instead of being cut off by the new v11 step.
-SUPPORTED_WORKSPACE_VERSIONS = (9, 10, 11)
+SUPPORTED_WORKSPACE_VERSIONS = (9, 10, 11, 12)
 if SUPPORTED_WORKSPACE_VERSIONS[-1] != WORKSPACE_VERSION:
     raise RuntimeError("Supported workspace versions must end at the current workspace version")
 
@@ -397,6 +397,29 @@ WORKSPACE_MIGRATIONS = [
             PRIMARY KEY(binding_version, local_run_id, revision)
         )""",
         "CREATE INDEX notion_run_note_revisions_page ON notion_run_note_revisions(binding_version, local_run_id, revision)",
+    ],
+    [
+        """CREATE TABLE member_stage_jobs (
+            id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            actor_id TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            context_digest TEXT NOT NULL,
+            deadline_at TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('queued','claimed','cancelling','cancelled','done','quarantined')),
+            lease_nonce TEXT,
+            leased_until TEXT,
+            result_digest TEXT,
+            result_payload TEXT,
+            cancel_requested INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )""",
+        "CREATE INDEX member_stage_jobs_claim ON member_stage_jobs(workspace_id, actor_id, state, created_at)",
+        "CREATE INDEX member_stage_jobs_lease ON member_stage_jobs(state, leased_until)",
     ],
 ]
 
