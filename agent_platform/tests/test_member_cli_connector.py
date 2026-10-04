@@ -1,6 +1,7 @@
 """Focused storage/service cases for the member-local CLI connector (phase 1, corrected)."""
 from __future__ import annotations
 
+import base64
 import json
 import sqlite3
 import threading
@@ -8,7 +9,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from agent_platform.application.member_job_service import MemberJobService, canonical_digest
+from agent_platform.application.member_job_service import (FAILURE_HINTS, MemberJobService, canonical_digest,
+                                                           failure_text)
 from agent_platform.infrastructure.persistence.member_jobs import SqliteMemberJobsStore
 from agent_platform.infrastructure.persistence.schema import migrate_workspace
 from agent_platform.infrastructure.persistence.session import SQLiteSession, connect
@@ -300,27 +302,29 @@ def test_claimed_cancel_needs_the_worker_stop_ack_and_fences_late_results(tmp_pa
 def test_failed_receipt_quarantines_once_and_never_becomes_done(tmp_path):
     path, _, _, service = build(tmp_path)
     job, claim = claimed(service)
+    raw = {"code": "cli_exit", "message": "boom"}
     first = service.submit_failure(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce,
-                                   context_digest="ctx-1", error={"code": "cli_exit", "message": "boom"}, now=NOW)
+                                   context_digest="ctx-1", error=raw, now=NOW)
     assert first["state"] == "quarantined" and first["replayed"] is False
-    assert first["error"] == "cli_exit: boom"
+    assert first["code"] == "cli_exit" and first["hint"] == FAILURE_HINTS["cli_exit"]
     stored = rows(path, "SELECT state,result_digest,result_payload,last_error FROM member_stage_jobs WHERE id=?",
                   (job.id,))[0]
     assert stored[0] == "quarantined" and stored[1] == first["result_digest"]
-    assert stored[3] == "cli_exit: boom"
-    assert json.loads(stored[2]) == {"error": "cli_exit: boom", "outcome": "failed", "role": "coder"}
+    assert stored[3] == failure_text("cli_exit")
+    assert json.loads(stored[2]) == {"outcome": "failed", "code": "cli_exit",
+                                     "hint": FAILURE_HINTS["cli_exit"]}
     assert events(path, job.id) == [("member_stage_job.queued",), ("member_stage_job.quarantined",)]
     before = rows(path, "SELECT state,result_digest,result_payload,last_error,updated_at FROM member_stage_jobs "
                         "WHERE id=?", (job.id,))
     replay = service.submit_failure(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce,
-                                    context_digest="ctx-1", error={"code": "cli_exit", "message": "boom"},
-                                    now=NOW + timedelta(hours=4))
+                                    context_digest="ctx-1", error=dict(raw), now=NOW + timedelta(hours=4))
     assert replay["replayed"] is True and replay["result_digest"] == first["result_digest"]
     assert rows(path, "SELECT state,result_digest,result_payload,last_error,updated_at FROM member_stage_jobs "
                       "WHERE id=?", (job.id,)) == before
     for error, context, nonce in (
         ({"code": "cli_timeout", "message": "boom"}, "ctx-1", claim.lease_nonce),
-        ({"code": "cli_exit", "message": "different"}, "ctx-1", claim.lease_nonce),
+        ({"code": "cli_exit", "message": "boom "}, "ctx-1", claim.lease_nonce),
+        ({"code": "cli_exit"}, "ctx-1", claim.lease_nonce),
         ({"code": "cli_exit", "message": "boom"}, "ctx-2", claim.lease_nonce),
         ({"code": "cli_exit", "message": "boom"}, "ctx-1", "other"),
     ):
@@ -333,7 +337,31 @@ def test_failed_receipt_quarantines_once_and_never_becomes_done(tmp_path):
     assert service.claim(workspace_id=WS, actor_id=ACTOR, now=NOW) is None
 
 
-def test_failed_receipt_requires_a_live_claim_and_a_bounded_error(tmp_path):
+def test_the_worker_message_is_hashed_for_fencing_and_never_persisted(tmp_path):
+    path, _, _, service = build(tmp_path)
+    job, claim = claimed(service)
+    secret = "api_key=fixture-secret-value-12345"
+    raw = {"code": "cli_exit", "message": f"Traceback\n  File \"C:/member/run.py\"\n  {secret}"}
+    receipt = service.submit_failure(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce,
+                                     context_digest="ctx-1", error=raw, now=NOW)
+    assert receipt["hint"] == FAILURE_HINTS["cli_exit"]
+    dump = json.dumps({"rows": rows(path, "SELECT * FROM member_stage_jobs"),
+                       "events": rows(path, "SELECT * FROM events"), "receipt": receipt})
+    assert secret not in dump and "Traceback" not in dump and "C:/member/run.py" not in dump
+    # The digest still fences the exact raw receipt: identical replays, a different message conflicts.
+    assert service.submit_failure(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce,
+                                  context_digest="ctx-1", error=dict(raw), now=NOW)["replayed"] is True
+    before = rows(path, "SELECT state,result_digest,result_payload,last_error,updated_at FROM member_stage_jobs "
+                        "WHERE id=?", (job.id,))
+    with pytest.raises(MemberJobConflict):
+        service.submit_failure(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce,
+                               context_digest="ctx-1",
+                               error={"code": "cli_exit", "message": f"{raw['message']}!"}, now=NOW)
+    assert rows(path, "SELECT state,result_digest,result_payload,last_error,updated_at FROM member_stage_jobs "
+                      "WHERE id=?", (job.id,)) == before
+
+
+def test_failed_receipt_requires_a_live_claim_and_a_documented_code(tmp_path):
     path, _, _, service = build(tmp_path)
     job, claim = claimed(service)
     later = NOW + timedelta(minutes=5)
@@ -342,8 +370,9 @@ def test_failed_receipt_requires_a_live_claim_and_a_bounded_error(tmp_path):
                                context_digest="ctx-1", error={"code": "cli_exit", "message": "late"},
                                now=later)
     for error in ("not an object", ["no"], {"code": "cli_exit", "message": "boom", "cmd": "run"},
-                  {"code": "CLI EXIT"}, {"message": "no code"}, {"code": "cli_exit", "message": 7},
-                  {"code": "x" * 65}):
+                  {"code": "CLI EXIT"}, {"message": "no code"}, {"code": "cli_killed"},
+                  {"code": "cli_exit\n"}, {"code": ""}, {"code": "cli_exit", "message": 7},
+                  {"code": "cli_exit", "message": "x" * 513}):
         with pytest.raises(MemberJobConflict):
             service.submit_failure(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce,
                                    context_digest="ctx-1", error=error, now=NOW)
@@ -358,11 +387,32 @@ def test_failed_receipt_while_cancelling_quarantines_instead_of_acking(tmp_path)
     service.request_cancel(job_id=job.id, workspace_id=WS, actor_id=ACTOR, now=NOW)
     outcome = service.submit_failure(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce,
                                      context_digest="ctx-1",
-                                     error={"code": "cli_killed", "message": "stopped"}, now=NOW)
+                                     error={"code": "worker_error", "message": "stopped"}, now=NOW)
     assert outcome["state"] == "quarantined" and outcome["replayed"] is False
     assert rows(path, "SELECT state,cancel_requested FROM member_stage_jobs WHERE id=?", (job.id,)) == [("quarantined", 1)]
     assert events(path, job.id) == [("member_stage_job.queued",), ("member_stage_job.cancel_requested",),
                                     ("member_stage_job.quarantined",)]
+
+
+def test_credential_material_in_a_result_never_reaches_the_row(tmp_path):
+    path, _, _, service = build(tmp_path)
+    job, claim = claimed(service)
+    key = "-----BEGIN RSA PRIVATE KEY-----"
+    for payload in (good_payload(text=f"here it is {key}"),
+                    good_payload(files={"proposal.py": base64.b64encode(f"key = '{key}'".encode()).decode()}),
+                    good_payload(files={"proposal.py": base64.b64encode(b"api_key=fixture-secret-value-12345").decode()}),
+                    good_payload(files={"proposal.py": "not base64 at all"})):
+        with pytest.raises(MemberJobConflict):
+            service.submit_result(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce,
+                                  context_digest="ctx-1", payload=payload, now=NOW)
+    assert rows(path, "SELECT state,result_digest,result_payload FROM member_stage_jobs WHERE id=?",
+                (job.id,)) == [("claimed", None, None)]
+    assert events(path, job.id) == [("member_stage_job.queued",)]
+    done = service.submit_result(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce,
+                                 context_digest="ctx-1", payload=good_payload(), now=NOW)
+    assert done["state"] == "done" and done["replayed"] is False
+    stored = rows(path, "SELECT state,result_payload FROM member_stage_jobs WHERE id=?", (job.id,))[0]
+    assert stored[0] == "done" and json.loads(stored[1]) == good_payload()
 
 
 def test_unsafe_file_names_and_shapes_are_refused(tmp_path):

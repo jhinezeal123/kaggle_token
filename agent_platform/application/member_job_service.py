@@ -1,13 +1,15 @@
 """Member-local stage job service: bounded, fenced, deadline-aware, single transaction per use case."""
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
-import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from agent_platform.domain.text_safety import SECRET_TEXT
 from agent_platform.ports.member_jobs import (
     LIVE_STATES,
     STAGE_ROLES,
@@ -197,21 +199,24 @@ class MemberJobService:
         """Record one fenced failed worker receipt: quarantine for review, never success.
 
         The receipt is accepted only from the actor that holds the live claim, with the frozen
-        context digest and an unexpired lease and absolute deadline. The worker error is reduced to
-        a bounded, control-free single line, the same receipt replays without a write, and nothing
-        here marks the job done, reports success or queues another attempt.
+        context digest and an unexpired lease and absolute deadline. The code must be one of the
+        documented ``FAILURE_CODES`` and the published record carries that code and its fixed
+        operator hint only: the worker's raw message is bounded and hashed for replay/conflict
+        fencing, and is never written to the job row, the timeline or the response. Nothing here
+        marks the job done, reports success or queues another attempt.
         """
         job = self._visible(job_id, workspace_id, actor_id)
         if not isinstance(context_digest, str) or not context_digest:
             raise MemberJobConflict("a frozen context digest is required")
         if job.context_digest != context_digest:
             raise MemberJobConflict("frozen request context changed")
-        text = failure_error_text(error)
-        receipt = {"outcome": "failed", "role": job.role, "error": text}
+        code, hint, digest = failure_receipt(error)
+        text = failure_text(code)
+        receipt = {"outcome": "failed", "code": code, "hint": hint}
         stamp = iso(now)
         with self._uow.transaction():
             stored, replayed = self._store.fail(job_id, nonce=nonce, context_digest=context_digest,
-                                                now=stamp, digest=canonical_digest(receipt),
+                                                now=stamp, digest=digest,
                                                 payload=_canonical_text(receipt), error=text)
             if stored is None:
                 raise MemberJobConflict(
@@ -220,9 +225,10 @@ class MemberJobService:
                 self._store.append_event(job_id, event_type="member_stage_job.quarantined",
                                          actor_id=actor_id,
                                          payload={"at": stamp, "reason": "worker reported a failed stage",
-                                                  "result_digest": stored.result_digest, "error": text})
-        return {"state": stored.state, "replayed": replayed,
-                "result_digest": stored.result_digest, "error": text}
+                                                  "result_digest": stored.result_digest, "code": code,
+                                                  "hint": hint})
+        return {"state": stored.state, "replayed": replayed, "result_digest": stored.result_digest,
+                "code": code, "hint": hint}
 
     def confirm_cancel(self, *, job_id: str, workspace_id: str, actor_id: str, nonce: str, now: datetime) -> dict:
         self._visible(job_id, workspace_id, actor_id)
@@ -270,6 +276,8 @@ def _validated_result(payload: Any, job: MemberStageJob, result_max_bytes: int) 
     text = payload.get("text", "")
     if not isinstance(text, str):
         raise MemberJobConflict("result text must be text")
+    if SECRET_TEXT.search(text):
+        raise MemberJobConflict("result text appears to carry a credential or private key")
     files = payload.get("files") or {}
     if not isinstance(files, dict):
         raise MemberJobConflict("result files must be an object")
@@ -278,6 +286,14 @@ def _validated_result(payload: Any, job: MemberStageJob, result_max_bytes: int) 
             raise MemberJobConflict("result carries an unsafe file name")
         if not isinstance(content, str):
             raise MemberJobConflict("result file contents must be encoded text")
+        # The same strict decode the runtime applies to the persisted payload, so nothing the
+        # coordinator stores can be content this guard never inspected.
+        try:
+            decoded = base64.b64decode(content, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise MemberJobConflict("result file contents are not valid base64") from exc
+        if SECRET_TEXT.search(decoded.decode("utf-8", errors="ignore")):
+            raise MemberJobConflict("a result file appears to carry a credential or private key")
     try:
         body = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     except (TypeError, ValueError) as exc:
@@ -287,38 +303,54 @@ def _validated_result(payload: Any, job: MemberStageJob, result_max_bytes: int) 
     return body
 
 
-FAILURE_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
-FAILURE_ERROR_MAX_BYTES = 512
-_CONTROLS = re.compile(r"[\x00-\x1f\x7f]")
+FAILURE_CODES = ("agent_not_authenticated", "cli_exit", "cli_timeout", "invalid_output", "worker_error")
+FAILURE_HINTS = {
+    "agent_not_authenticated": "the agent CLI is not signed in on the member machine",
+    "cli_exit": "the agent CLI exited with a failure status on the member machine",
+    "cli_timeout": "the agent CLI passed this stage's timeout on the member machine",
+    "invalid_output": "the agent CLI produced output this stage cannot accept",
+    "worker_error": "the member worker could not complete this stage",
+}
+FAILURE_MESSAGE_MAX_BYTES = 512
 
 
-def failure_error_text(error: object) -> str:
-    """Reduce one worker failure object to a bounded, control-free single line.
+def failure_code(error: object) -> str:
+    """Validate one failed worker receipt and answer its documented failure code.
 
-    The accepted shape is exactly ``{"code": "<slug>", "message": "<text>"}``; anything else is
-    refused before any write. The message keeps no control character and no run of whitespace, and
-    the returned line never exceeds ``FAILURE_ERROR_MAX_BYTES`` UTF-8 bytes. This is a bound, not a
-    redaction: at most that many bytes of worker text can reach the job row or the timeline event.
+    The accepted shape is exactly ``{"code": "<documented code>", "message": "<bounded raw text>"}``.
+    The code is matched by exact membership of ``FAILURE_CODES`` -- no pattern, so a trailing newline
+    or a near-miss spelling can never pass -- and the raw message is only bounded here; it is never
+    persisted, returned or published, so the worker's stderr stays on the member machine.
     """
     if not isinstance(error, dict):
         raise MemberJobConflict("failed receipt error must be an object")
     if set(error) - {"code", "message"}:
         raise MemberJobConflict("failed receipt error carries an unknown field")
     code = error.get("code")
-    if not isinstance(code, str) or not FAILURE_CODE.match(code):
-        raise MemberJobConflict("failed receipt error needs a bounded code")
+    if not isinstance(code, str) or code not in FAILURE_CODES:
+        raise MemberJobConflict("failed receipt error code is not one of the documented failure codes")
     message = error.get("message", "")
     if not isinstance(message, str):
         raise MemberJobConflict("failed receipt error message must be text")
-    cleaned = " ".join(_CONTROLS.sub(" ", message).split())
-    return _truncate(f"{code}: {cleaned}" if cleaned else code)
+    if len(message.encode("utf-8")) > FAILURE_MESSAGE_MAX_BYTES:
+        raise MemberJobConflict("failed receipt error message exceeds the bounded digest budget")
+    return code
 
 
-def _truncate(value: str) -> str:
-    encoded = value.encode("utf-8")
-    if len(encoded) <= FAILURE_ERROR_MAX_BYTES:
-        return value
-    return encoded[:FAILURE_ERROR_MAX_BYTES].decode("utf-8", errors="ignore")
+def failure_receipt(error: object) -> tuple[str, str, str]:
+    """``(documented code, fixed operator hint, digest of the bounded incoming error object)``.
+
+    The digest is computed over the worker's own bounded receipt, so an identical raw receipt replays
+    and a different raw receipt conflicts. Only the code and its fixed hint travel any further.
+    """
+    code = failure_code(error)
+    digest = canonical_digest({"outcome": "failed", "code": code, "message": error.get("message", "")})
+    return code, FAILURE_HINTS[code], digest
+
+
+def failure_text(code: str) -> str:
+    """The one safe operator line for a documented failure code."""
+    return f"{code}: {FAILURE_HINTS[code]}"
 
 
 def canonical_deadline(value: object) -> str:

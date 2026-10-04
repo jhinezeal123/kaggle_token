@@ -13,7 +13,11 @@ validated before it is parsed as JSON):
 * ``POST /member-jobs/{id}/heartbeat``             ``{"nonce"}``
 * ``POST /member-jobs/{id}/result``  outcome done  ``{"outcome","nonce","context_digest","payload"}``
 * ``POST /member-jobs/{id}/result``  outcome failed ``{"outcome","nonce","context_digest","error"}``
-  with ``error`` exactly ``{"code","message"}``
+  with ``error`` exactly ``{"code","message"}``: ``code`` must be one of the documented failure codes
+  (``agent_not_authenticated``, ``cli_exit``, ``cli_timeout``, ``invalid_output``, ``worker_error``)
+  and is matched by exact membership. ``message`` is optional bounded raw worker text that is only
+  hashed for replay/conflict fencing — it is never stored, returned or published, so raw stderr stays
+  on the member machine. The response carries the code and its fixed operator hint.
 * ``POST /member-jobs/{id}/result``  stop ack      ``{"outcome":"cancelled","nonce"}`` — the proven
   stop acknowledgement that ends a cancellation the coordinator requested; a replay from the same
   held nonce is idempotent and adds no second event
@@ -27,7 +31,7 @@ from typing import Any, Iterable
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from agent_platform.apps.api.auth import Actor, actor
-from agent_platform.application.member_job_service import failure_error_text
+from agent_platform.application.member_job_service import failure_code
 from agent_platform.ports.member_jobs import MemberJobBounds, MemberJobConflict
 
 MEMBER_BODY_LIMIT = 256 * 1024
@@ -94,7 +98,7 @@ def router() -> APIRouter:
         if outcome == "failed":
             error = body.get("error")
             try:
-                failure_error_text(error)
+                failure_code(error)
             except MemberJobConflict as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             receipt = _scoped(service.submit_failure, job_id=job_id, workspace_id=workspace_id,

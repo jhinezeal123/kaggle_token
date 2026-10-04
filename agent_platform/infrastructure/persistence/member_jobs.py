@@ -133,7 +133,9 @@ class SqliteMemberJobsStore:
 
         The compare-and-set requires the held nonce, the frozen context digest, a live lease and an
         unexpired absolute deadline, so a late or forged receipt writes nothing. An identical
-        terminal receipt replays without a write; the row never reaches `done`.
+        terminal receipt replays without a write; the row never reaches `done`. `digest` fences the
+        worker's bounded incoming receipt (identical replays, different conflicts) while `payload`
+        and `error` hold only the documented failure code and its fixed operator hint.
         """
         with self._session.transaction(), self._session.connection() as connection:
             current = self._one(connection, job_id)

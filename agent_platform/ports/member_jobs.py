@@ -1,8 +1,10 @@
 """Narrow member-local stage job port: storage, service contract and the transaction boundary.
 
-Every writing store method is a compare-and-set that answers `(job, replayed)`: the returned job
-is the persisted row, and `replayed` is true when the identical receipt was already recorded and
-nothing was written. A `None` job means the write was refused and the database is unchanged.
+The three terminal-receipt writes -- `finish`, `fail` and `confirm_cancel` -- are compare-and-set
+operations answering `(job, replayed)`: the returned job is the persisted row, and `replayed` is true
+when the identical receipt was already recorded and nothing was written. A `None` job means the write
+was refused and the database was left unchanged. Every other method keeps the plain return type
+declared below.
 """
 from __future__ import annotations
 

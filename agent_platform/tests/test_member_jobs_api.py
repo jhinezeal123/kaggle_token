@@ -8,6 +8,7 @@ reached.
 """
 from __future__ import annotations
 
+import base64
 import json
 import socket
 import sqlite3
@@ -23,7 +24,7 @@ from agent_platform.apps.api.main import create_app
 from agent_platform.apps.api.member_jobs import NOT_ENABLED, presence_snapshot
 from agent_platform.apps.bootstrap import Platform
 from agent_platform.apps.settings import Settings, tailscale_actor_id
-from agent_platform.application.member_job_service import MemberJobService
+from agent_platform.application.member_job_service import FAILURE_HINTS, MemberJobService, failure_text
 
 LOCAL = "local-user"
 TAILNET = "https://pc.tailnet.ts.net"
@@ -104,6 +105,10 @@ def _row(platform, workspace_id):
 
 def _events(platform, workspace_id):
     return [row[0] for row in _snapshot(platform, workspace_id)[1]]
+
+
+def _event_rows(platform, workspace_id):
+    return _snapshot(platform, workspace_id)[1]
 
 
 def _mutate(platform, workspace_id, sql, args):
@@ -369,40 +374,96 @@ def test_claim_heartbeat_done_receipt_and_pure_reads(tmp_path, monkeypatch):
         platform.close()
 
 
-def test_failed_receipt_quarantines_once_with_a_bounded_error(tmp_path, monkeypatch):
+def test_failed_receipt_quarantines_once_and_keeps_raw_worker_text_out(tmp_path, monkeypatch):
     platform = _platform(tmp_path, monkeypatch, member_cli_enabled=True)
     try:
         workspace = platform.workspaces.create(name="Local", slug="local", actor_id=LOCAL)
         job = _queued(platform, workspace.id, LOCAL)
-        noisy = "Traceback\x00\x07\r\n File \"C:/secret/token.py\"\n" + "x" * 900
+        secret = "fixture-secret-value-12345"
+        raw = f"Traceback\n File \"C:/secret/token.py\"\n api_key={secret}"
         with _client(platform) as client:
             nonce = client.post(_claim(workspace.id)).json()["job"]["lease_nonce"]
             first = client.post(_job_route(workspace.id, job.id, "result"),
-                                json=_failed_body(nonce, message=noisy))
+                                json=_failed_body(nonce, message=raw))
             assert first.status_code == 200
             receipt = first.json()
             assert receipt["state"] == "quarantined" and receipt["replayed"] is False
+            assert receipt["code"] == "cli_exit" and receipt["hint"] == FAILURE_HINTS["cli_exit"]
+            assert secret not in first.text and "Traceback" not in first.text
             stored = _row(platform, workspace.id)
-            assert stored[1] == "quarantined" and stored[6] == receipt["error"]
+            assert stored[1] == "quarantined" and stored[6] == failure_text("cli_exit")
             assert stored[4] == receipt["result_digest"] and stored[5]
-            assert len(receipt["error"].encode("utf-8")) <= 512
-            assert not any(ord(char) < 32 or ord(char) == 127 for char in receipt["error"])
-            assert "x" * 900 not in receipt["error"] and noisy not in receipt["error"]
-            assert receipt["error"].startswith('cli_exit: Traceback File "C:/secret/token.py"')
+            assert secret not in json.dumps(stored)
             assert _events(platform, workspace.id) == ["member_stage_job.queued",
                                                        "member_stage_job.quarantined"]
+            assert secret not in json.dumps(_event_rows(platform, workspace.id))
             failed = _snapshot(platform, workspace.id)
             assert client.post(_claim(workspace.id)).json() == {"job": None}
             replay = client.post(_job_route(workspace.id, job.id, "result"),
-                                 json=_failed_body(nonce, message=noisy))
+                                 json=_failed_body(nonce, message=raw))
             assert replay.status_code == 200 and replay.json()["replayed"] is True
             assert replay.json()["result_digest"] == receipt["result_digest"]
             assert _snapshot(platform, workspace.id) == failed
             conflict = client.post(_job_route(workspace.id, job.id, "result"),
-                                   json=_failed_body(nonce, message=noisy, code="cli_timeout"))
+                                   json=_failed_body(nonce, message=f"{raw}."))
             assert conflict.status_code == 409
             assert _snapshot(platform, workspace.id) == failed
         assert "member_stage_job.done" not in _events(platform, workspace.id)
+    finally:
+        platform.close()
+
+
+def test_unknown_failure_codes_and_oversize_messages_write_nothing(tmp_path, monkeypatch):
+    platform = _platform(tmp_path, monkeypatch, member_cli_enabled=True)
+    try:
+        workspace = platform.workspaces.create(name="Local", slug="local", actor_id=LOCAL)
+        job = _queued(platform, workspace.id, LOCAL)
+        calls = []
+        original = MemberJobService.submit_failure
+
+        def counted(*args, **kwargs):
+            calls.append("submit_failure")
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(MemberJobService, "submit_failure", counted)
+        with _client(platform) as client:
+            nonce = client.post(_claim(workspace.id)).json()["job"]["lease_nonce"]
+            before = _snapshot(platform, workspace.id)
+            for body in (_failed_body(nonce, code="exploded"), _failed_body(nonce, code="cli_exit\n"),
+                         _failed_body(nonce, code="cli_exit "), _failed_body(nonce, code=""),
+                         _failed_body(nonce, message="x" * 513),
+                         {**_failed_body(nonce), "error": {"code": "cli_exit", "message": "ok", "extra": 1}}):
+                assert client.post(_job_route(workspace.id, job.id, "result"), json=body).status_code == 400
+        assert calls == []
+        assert _snapshot(platform, workspace.id) == before
+        assert _events(platform, workspace.id) == ["member_stage_job.queued"]
+    finally:
+        platform.close()
+
+
+def test_credential_bearing_result_is_refused_before_anything_is_persisted(tmp_path, monkeypatch):
+    platform = _platform(tmp_path, monkeypatch, member_cli_enabled=True)
+    try:
+        workspace = platform.workspaces.create(name="Local", slug="local", actor_id=LOCAL)
+        job = _queued(platform, workspace.id, LOCAL)
+        key = "-----BEGIN RSA PRIVATE KEY-----"
+        with _client(platform) as client:
+            nonce = client.post(_claim(workspace.id)).json()["job"]["lease_nonce"]
+            before = _snapshot(platform, workspace.id)
+            leaked = client.post(_job_route(workspace.id, job.id, "result"),
+                                 json=_done_body(nonce, text=f"my key is {key}"))
+            assert leaked.status_code == 409 and key not in leaked.text
+            for content in (f"key = '{key}'", "api_key=fixture-secret-value-12345"):
+                body = _done_body(nonce)
+                body["payload"]["files"] = {"proposal.py": base64.b64encode(content.encode()).decode()}
+                assert client.post(_job_route(workspace.id, job.id, "result"), json=body).status_code == 409
+            assert _snapshot(platform, workspace.id) == before
+            assert _events(platform, workspace.id) == ["member_stage_job.queued"]
+            accepted = _done_body(nonce, text="diff --git a/x b/x")
+            accepted["payload"]["files"] = {"proposal.py": base64.b64encode(b"print('ok')").decode()}
+            done = client.post(_job_route(workspace.id, job.id, "result"), json=accepted)
+            assert done.status_code == 200 and done.json()["state"] == "done"
+        assert _events(platform, workspace.id) == ["member_stage_job.queued", "member_stage_job.done"]
     finally:
         platform.close()
 
