@@ -73,6 +73,7 @@ class MemberJobService:
             raise MemberJobBounds("prompt exceeds the bounded transfer budget")
         if role not in STAGE_ROLES:
             raise MemberJobConflict("unknown stage role")
+        deadline_at = canonical_deadline(deadline_at)
         stamp = iso(now)
         job = MemberStageJob(
             id=str(uuid.uuid4()), workspace_id=workspace_id, request_id=request_id, role=role,
@@ -248,6 +249,22 @@ def _validated_result(payload: Any, job: MemberStageJob, result_max_bytes: int) 
     if len(body.encode("utf-8")) > result_max_bytes:
         raise MemberJobBounds("result exceeds the bounded transfer budget")
     return body
+
+
+def canonical_deadline(value: object) -> str:
+    """Normalize an absolute stage deadline to the canonical UTC ISO form the SQL compares."""
+    if isinstance(value, datetime):
+        return iso(value)
+    if not isinstance(value, str) or not value:
+        raise MemberJobConflict("stage deadline is required")
+    text = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise MemberJobConflict("stage deadline is not a valid timestamp") from exc
+    if moment.tzinfo is None:
+        raise MemberJobConflict("stage deadline must carry a timezone")
+    return iso(moment)
 
 
 def _parse(value: str) -> datetime:
