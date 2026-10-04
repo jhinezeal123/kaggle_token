@@ -8,6 +8,7 @@ with real leases. Fixture text only: no vendor, agent CLI, provider or network c
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import sqlite3
 import sys
@@ -623,3 +624,155 @@ def test_real_restart_parks_the_request_and_quarantines_every_outstanding_job(tm
         assert resumed.member_status(workspace.id, TS_MEMBER_ID)["last_seen"] is None
     finally:
         resumed.close()
+
+
+PROCESSING_CSV = b"value\n1\n2\n3\n"
+PROCESSING_WORKLOAD = """import csv, json
+from pathlib import Path
+
+
+def preflight(context):
+    item = context["inputs"]["files"][0]["path"].split("/", 1)[1]
+    with (Path(context["input_dir"]) / item).open(encoding="utf-8", newline="") as stream:
+        rows = [int(row["value"]) for row in csv.DictReader(stream)]
+    return {"passed": rows == [1, 2, 3], "rows": len(rows)}
+
+
+def run(context):
+    item = context["inputs"]["files"][0]["path"].split("/", 1)[1]
+    with (Path(context["input_dir"]) / item).open(encoding="utf-8", newline="") as stream:
+        values = [int(row["value"]) for row in csv.DictReader(stream)]
+    output = Path(context["output_dir"])
+    output.mkdir(parents=True, exist_ok=True)
+    column = context["config"].get("output_column", "cumulative_processed_value")
+    total = 0
+    with (output / "processed.csv").open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["value", column])
+        for value in values:
+            total += value * 2
+            writer.writerow([value, total])
+    (output / "summary.json").write_text(json.dumps({"rows": len(values), "synthetic": False}), encoding="utf-8")
+    (output / "report.json").write_text(json.dumps({"task_subtype": "Processing"}), encoding="utf-8")
+    return {"measurements": {}, "payload": {"rows": len(values), "synthetic": False},
+            "artifacts": [{"kind": "dataset", "path": "processed.csv"},
+                          {"kind": "summary", "path": "summary.json"},
+                          {"kind": "report", "path": "report.json"}]}
+"""
+
+
+def test_an_owner_approves_another_members_processing_module_and_it_runs_locally(tmp_path, monkeypatch):
+    """Two real actors over one real workspace database: the member authors, the owner approves.
+
+    The member connector's own claim/result loop is already serving this workspace before the request
+    is posted, because the submission route drives the member pipeline inside background tasks that
+    the client waits for: a loop started afterwards would find every stage past its deadline and the
+    request parked in WAITING_USER. The module is the real Processing one, so the approved attempt
+    executes the pinned three-row CSV through four local cells instead of a synthetic placeholder.
+    """
+    monkeypatch.setattr(sys.modules[__name__], "WORKLOAD", PROCESSING_WORKLOAD)
+    settings = dict(member_cli_enabled=True, auth_mode="tailscale",
+                    tailscale_allowed_logins=(TS_OWNER, TS_MEMBER), tailscale_owner_login=TS_OWNER,
+                    public_url=TAILNET)
+    platform = _platform(tmp_path, monkeypatch, **settings)
+    try:
+        workspace = platform.workspaces.create(name="Shared processing", slug="shared-processing",
+                                               actor_id=TS_OWNER_ID)
+        platform.catalog.grant(workspace.id, TS_OWNER_ID, TS_MEMBER_ID, "member")
+        runtime = platform.workspace(workspace.id)
+        digest = hashlib.sha256(PROCESSING_CSV).hexdigest()
+        dataset = platform.catalog.data_dir / "datasets" / "proposal-fixture.csv"
+        dataset.parent.mkdir(parents=True, exist_ok=True)
+        dataset.write_bytes(PROCESSING_CSV)
+        runtime.workbench.save_config({"baseline": {}, "evaluation": {},
+                                       "data": {"path": "agent_platform/data/proposal-fixture.csv",
+                                                "version": "sha256:" + digest, "split": "fixed-three-row"}})
+        experiment = runtime.experiments.create(workspace_id=workspace.id, name="Pinned CSV processing",
+                                                objective="Process the pinned three-row CSV locally",
+                                                actor_id=TS_OWNER_ID,
+                                                config={"recipe": "etc.processing_csv",
+                                                        "run_config": {"output_column": "cumulative_processed_value"}})
+        experiment = runtime.experiments.attach_code(experiment.id, code_ref="baseline:verified",
+                                                     notebook_path="baseline.ipynb", actor_id=TS_OWNER_ID)
+        body = {"text": "produce one processing module for the pinned CSV", "task_kind": "Processing",
+                "agent_profile": MEMBER_LOCAL_PROFILE, "runtime_kind": "cli",
+                "budget": {"max_minutes": 2, "max_repair_attempts": 0}, "autonomy": "propose_only",
+                "baseline_id": experiment.id,
+                "data_spec": {"dataset_id": "sha256:" + digest, "sha256": digest, "name": dataset.name,
+                              "version": "sha256:" + digest, "notebook_type": "ETC", "official_score": False,
+                              "expected_outputs": ["output/processed.csv", "output/report.json"]}}
+        owner, member = {"tailscale-user-login": TS_OWNER}, {"tailscale-user-login": TS_MEMBER}
+        stop, seen, error = threading.Event(), [], []
+        with _client(platform, base_url=TAILNET) as worker:
+            # The member's connector registers, then keeps serving while the blocking POST runs. The
+            # login is a standing header because the claim loop posts without per-request headers.
+            worker.headers.update(member)
+            assert worker.post(_claim(workspace.id), headers=member).json() == {"job": None}
+            loop = threading.Thread(target=_run_worker, args=(worker, workspace.id),
+                                    kwargs={"stop": stop, "seen": seen, "error": error}, daemon=True)
+            loop.start()
+            try:
+                posted = worker.post(_requests(workspace.id),
+                                     headers={**member, "Idempotency-Key": "member-processing-1"}, json=body)
+                assert posted.status_code == 202, posted.text
+                request_id = posted.json()["id"]
+                record, bound = None, time.monotonic() + 90
+                while time.monotonic() < bound:
+                    record = _record(platform, workspace.id, request_id)
+                    if record["status"] in {"SUCCEEDED", "FAILED", "WAITING_USER"}:
+                        break
+                    time.sleep(0.05)
+                assert error == [], error
+                assert record["status"] == "SUCCEEDED", {
+                    "status": record["status"], "waiting_reason": record.get("waiting_reason"),
+                    "missing_items": record.get("missing_items"), "seen": seen}
+                assert seen == ["planner", "coder", "analyst"], seen
+                assert record["created_by"] == TS_MEMBER_ID
+                approval = f"/v1/workspaces/{workspace.id}/requests/{request_id}/run"
+                # A member cannot approve anything, not even the proposal it authored.
+                denied = worker.post(approval, headers={**member, "Idempotency-Key": "member-self-approval"},
+                                     json={"confirm": True})
+                assert denied.status_code == 403, denied.text
+                approved = worker.post(approval, headers={**owner, "Idempotency-Key": "owner-approval-1"},
+                                       json={"confirm": True})
+                assert approved.status_code == 202, approved.text
+                run_id = approved.json()["id"]
+                replayed = worker.post(approval, headers={**owner, "Idempotency-Key": "owner-approval-1"},
+                                       json={"confirm": True})
+                assert replayed.status_code == 202 and replayed.json()["id"] == run_id, replayed.text
+                job = runtime.jobs.dequeue(kind="run.submit", require_execution=True)
+                assert job is not None and job.payload["run_id"] == run_id
+                assert runtime.jobs.dequeue(kind="run.submit", require_execution=True) is None, "a replay queued work"
+                platform._process_submission(runtime, job)
+            finally:
+                stop.set()
+                loop.join(timeout=30)
+        run = runtime.runs.require(run_id)
+        assert str(getattr(run.status, "value", run.status)) == "SUCCEEDED", (run.status, run.error)
+        assert run.requested_by == TS_OWNER_ID
+        bundles = list((platform.catalog.data_dir / "artifacts").rglob("notebook.ipynb"))
+        assert len(bundles) == 1, bundles
+        bundle = bundles[0].parent
+        manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["research_proposal"]["request_id"] == request_id
+        assert manifest["recipe"] == "etc.processing_csv"
+        # Author and approver stay separate in the persisted execution facts: the member wrote the
+        # proposal and the owner is the actor who approved and launched it.
+        with _client(platform, base_url=TAILNET) as owner_client:
+            owner_client.headers.update(owner)
+            executions = owner_client.get(
+                f"/v1/workspaces/{workspace.id}/requests/{request_id}/executions").json()
+        entries = executions if isinstance(executions, list) else next(
+            (value for value in executions.values() if isinstance(value, list)), [])
+        attempt = next(item for item in entries if item.get("run_id") == run_id)
+        assert attempt["approved_by"] == attempt["launched_by"] == TS_OWNER_ID, attempt
+        assert _record(platform, workspace.id, request_id)["created_by"] == TS_MEMBER_ID
+        notebook = json.loads(bundles[0].read_text(encoding="utf-8"))
+        assert [cell["metadata"]["tags"][1] for cell in notebook["cells"]] == ["config", "install", "run", "result"]
+        output = bundle / "output"
+        result = json.loads((output / "result.json").read_text(encoding="utf-8"))
+        assert result["measurements"] == {} and result["payload"] == {"rows": 3, "synthetic": False}
+        assert result["execution_evidence"]["metrics_available"] is False
+        assert (output / "processed.csv").exists() and (output / "report.json").exists()
+    finally:
+        platform.close()
