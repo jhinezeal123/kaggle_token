@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -26,9 +27,12 @@ MAX_PATH = 180
 SAFE_METADATA_FIELDS = ("job_id", "state", "role", "request_id", "cancel_requested", "deadline_at", "updated_at")
 
 
+def _canonical_text(payload: object) -> str:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
 def canonical_digest(payload: object) -> str:
-    body = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+    return hashlib.sha256(_canonical_text(payload).encode("utf-8")).hexdigest()
 
 
 def iso(moment: datetime) -> str:
@@ -188,18 +192,50 @@ class MemberJobService:
                                          payload={"at": stamp, "result_digest": stored.result_digest})
         return {"state": stored.state, "replayed": replayed, "result_digest": stored.result_digest}
 
-    def confirm_cancel(self, *, job_id: str, workspace_id: str, actor_id: str, nonce: str, now: datetime) -> dict:
+    def submit_failure(self, *, job_id: str, workspace_id: str, actor_id: str, nonce: str,
+                       context_digest: str, error: Any, now: datetime) -> dict:
+        """Record one fenced failed worker receipt: quarantine for review, never success.
+
+        The receipt is accepted only from the actor that holds the live claim, with the frozen
+        context digest and an unexpired lease and absolute deadline. The worker error is reduced to
+        a bounded, control-free single line, the same receipt replays without a write, and nothing
+        here marks the job done, reports success or queues another attempt.
+        """
         job = self._visible(job_id, workspace_id, actor_id)
-        if job.state != "cancelling":
-            raise MemberJobConflict("cancel was not requested for this job")
+        if not isinstance(context_digest, str) or not context_digest:
+            raise MemberJobConflict("a frozen context digest is required")
+        if job.context_digest != context_digest:
+            raise MemberJobConflict("frozen request context changed")
+        text = failure_error_text(error)
+        receipt = {"outcome": "failed", "role": job.role, "error": text}
         stamp = iso(now)
         with self._uow.transaction():
-            done = self._store.confirm_cancel(job_id, nonce=nonce, now=stamp)
+            stored, replayed = self._store.fail(job_id, nonce=nonce, context_digest=context_digest,
+                                                now=stamp, digest=canonical_digest(receipt),
+                                                payload=_canonical_text(receipt), error=text)
+            if stored is None:
+                raise MemberJobConflict(
+                    "failed receipt is fenced: wrong nonce or context, or the claim is no longer live")
+            if not replayed:
+                self._store.append_event(job_id, event_type="member_stage_job.quarantined",
+                                         actor_id=actor_id,
+                                         payload={"at": stamp, "reason": "worker reported a failed stage",
+                                                  "result_digest": stored.result_digest, "error": text})
+        return {"state": stored.state, "replayed": replayed,
+                "result_digest": stored.result_digest, "error": text}
+
+    def confirm_cancel(self, *, job_id: str, workspace_id: str, actor_id: str, nonce: str, now: datetime) -> dict:
+        self._visible(job_id, workspace_id, actor_id)
+        stamp = iso(now)
+        with self._uow.transaction():
+            done, replayed = self._store.confirm_cancel(job_id, nonce=nonce, now=stamp)
             if done is None:
-                raise MemberJobConflict("stop acknowledgement does not match the held lease")
-            self._store.append_event(job_id, event_type="member_stage_job.cancelled", actor_id=actor_id,
-                                     payload={"at": stamp})
-        return {"state": done.state}
+                raise MemberJobConflict(
+                    "stop acknowledgement does not match a pending cancellation on the held lease")
+            if not replayed:
+                self._store.append_event(job_id, event_type="member_stage_job.cancelled", actor_id=actor_id,
+                                         payload={"at": stamp})
+        return {"state": done.state, "replayed": replayed}
 
     def quarantine(self, *, job_id: str, workspace_id: str, actor_id: str, reason: str, now: datetime) -> dict:
         self._visible(job_id, workspace_id, actor_id)
@@ -249,6 +285,40 @@ def _validated_result(payload: Any, job: MemberStageJob, result_max_bytes: int) 
     if len(body.encode("utf-8")) > result_max_bytes:
         raise MemberJobBounds("result exceeds the bounded transfer budget")
     return body
+
+
+FAILURE_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+FAILURE_ERROR_MAX_BYTES = 512
+_CONTROLS = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def failure_error_text(error: object) -> str:
+    """Reduce one worker failure object to a bounded, control-free single line.
+
+    The accepted shape is exactly ``{"code": "<slug>", "message": "<text>"}``; anything else is
+    refused before any write. The message keeps no control character and no run of whitespace, and
+    the returned line never exceeds ``FAILURE_ERROR_MAX_BYTES`` UTF-8 bytes. This is a bound, not a
+    redaction: at most that many bytes of worker text can reach the job row or the timeline event.
+    """
+    if not isinstance(error, dict):
+        raise MemberJobConflict("failed receipt error must be an object")
+    if set(error) - {"code", "message"}:
+        raise MemberJobConflict("failed receipt error carries an unknown field")
+    code = error.get("code")
+    if not isinstance(code, str) or not FAILURE_CODE.match(code):
+        raise MemberJobConflict("failed receipt error needs a bounded code")
+    message = error.get("message", "")
+    if not isinstance(message, str):
+        raise MemberJobConflict("failed receipt error message must be text")
+    cleaned = " ".join(_CONTROLS.sub(" ", message).split())
+    return _truncate(f"{code}: {cleaned}" if cleaned else code)
+
+
+def _truncate(value: str) -> str:
+    encoded = value.encode("utf-8")
+    if len(encoded) <= FAILURE_ERROR_MAX_BYTES:
+        return value
+    return encoded[:FAILURE_ERROR_MAX_BYTES].decode("utf-8", errors="ignore")
 
 
 def canonical_deadline(value: object) -> str:

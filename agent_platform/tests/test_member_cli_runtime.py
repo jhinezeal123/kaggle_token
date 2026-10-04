@@ -254,7 +254,8 @@ def test_confirmed_stop_ack_raises_runtime_cancelled(tmp_path, monkeypatch):
             break
         _time.sleep(0.01)
     assert service.confirm_cancel(job_id=claim.id, workspace_id=WS, actor_id=OWNER,
-                                  nonce=claim.lease_nonce, now=datetime.now(timezone.utc)) == {"state": "cancelled"}
+                                  nonce=claim.lease_nonce,
+                                  now=datetime.now(timezone.utc)) == {"state": "cancelled", "replayed": False}
     thread.join(timeout=15)
     assert isinstance(holder["error"], RuntimeCancelled)
     assert rows(path, "SELECT state,result_digest FROM member_stage_jobs") == [("cancelled", None)]
@@ -286,7 +287,8 @@ def test_late_cancel_still_waits_for_the_stop_ack(tmp_path, monkeypatch):
             break
         _time.sleep(0.01)
     assert service.confirm_cancel(job_id=claim.id, workspace_id=WS, actor_id=OWNER,
-                                  nonce=claim.lease_nonce, now=datetime.now(timezone.utc)) == {"state": "cancelled"}
+                                  nonce=claim.lease_nonce,
+                                  now=datetime.now(timezone.utc)) == {"state": "cancelled", "replayed": False}
     thread.join(timeout=15)
     assert isinstance(holder["error"], RuntimeCancelled)
     assert clock["now"] >= 30.0

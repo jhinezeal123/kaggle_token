@@ -287,8 +287,82 @@ def test_claimed_cancel_needs_the_worker_stop_ack_and_fences_late_results(tmp_pa
         service.confirm_cancel(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce="wrong", now=NOW)
     assert rows(path, "SELECT state FROM member_stage_jobs WHERE id=?", (job.id,)) == [("cancelling",)]
     assert service.confirm_cancel(job_id=job.id, workspace_id=WS, actor_id=ACTOR,
-                                  nonce=claim.lease_nonce, now=NOW) == {"state": "cancelled"}
+                                  nonce=claim.lease_nonce, now=NOW) == {"state": "cancelled", "replayed": False}
     assert rows(path, "SELECT state,result_digest FROM member_stage_jobs WHERE id=?", (job.id,)) == [("cancelled", None)]
+    acknowledged = rows(path, "SELECT state,updated_at FROM member_stage_jobs WHERE id=?", (job.id,))
+    assert service.confirm_cancel(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce,
+                                  now=NOW + timedelta(hours=1)) == {"state": "cancelled", "replayed": True}
+    assert rows(path, "SELECT state,updated_at FROM member_stage_jobs WHERE id=?", (job.id,)) == acknowledged
+    assert events(path, job.id) == [("member_stage_job.queued",), ("member_stage_job.cancel_requested",),
+                                    ("member_stage_job.cancelled",)]
+
+
+def test_failed_receipt_quarantines_once_and_never_becomes_done(tmp_path):
+    path, _, _, service = build(tmp_path)
+    job, claim = claimed(service)
+    first = service.submit_failure(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce,
+                                   context_digest="ctx-1", error={"code": "cli_exit", "message": "boom"}, now=NOW)
+    assert first["state"] == "quarantined" and first["replayed"] is False
+    assert first["error"] == "cli_exit: boom"
+    stored = rows(path, "SELECT state,result_digest,result_payload,last_error FROM member_stage_jobs WHERE id=?",
+                  (job.id,))[0]
+    assert stored[0] == "quarantined" and stored[1] == first["result_digest"]
+    assert stored[3] == "cli_exit: boom"
+    assert json.loads(stored[2]) == {"error": "cli_exit: boom", "outcome": "failed", "role": "coder"}
+    assert events(path, job.id) == [("member_stage_job.queued",), ("member_stage_job.quarantined",)]
+    before = rows(path, "SELECT state,result_digest,result_payload,last_error,updated_at FROM member_stage_jobs "
+                        "WHERE id=?", (job.id,))
+    replay = service.submit_failure(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce,
+                                    context_digest="ctx-1", error={"code": "cli_exit", "message": "boom"},
+                                    now=NOW + timedelta(hours=4))
+    assert replay["replayed"] is True and replay["result_digest"] == first["result_digest"]
+    assert rows(path, "SELECT state,result_digest,result_payload,last_error,updated_at FROM member_stage_jobs "
+                      "WHERE id=?", (job.id,)) == before
+    for error, context, nonce in (
+        ({"code": "cli_timeout", "message": "boom"}, "ctx-1", claim.lease_nonce),
+        ({"code": "cli_exit", "message": "different"}, "ctx-1", claim.lease_nonce),
+        ({"code": "cli_exit", "message": "boom"}, "ctx-2", claim.lease_nonce),
+        ({"code": "cli_exit", "message": "boom"}, "ctx-1", "other"),
+    ):
+        with pytest.raises(MemberJobConflict):
+            service.submit_failure(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=nonce,
+                                   context_digest=context, error=error, now=NOW)
+    assert rows(path, "SELECT state,result_digest,result_payload,last_error,updated_at FROM member_stage_jobs "
+                      "WHERE id=?", (job.id,)) == before
+    assert events(path, job.id) == [("member_stage_job.queued",), ("member_stage_job.quarantined",)]
+    assert service.claim(workspace_id=WS, actor_id=ACTOR, now=NOW) is None
+
+
+def test_failed_receipt_requires_a_live_claim_and_a_bounded_error(tmp_path):
+    path, _, _, service = build(tmp_path)
+    job, claim = claimed(service)
+    later = NOW + timedelta(minutes=5)
+    with pytest.raises(MemberJobConflict):
+        service.submit_failure(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce,
+                               context_digest="ctx-1", error={"code": "cli_exit", "message": "late"},
+                               now=later)
+    for error in ("not an object", ["no"], {"code": "cli_exit", "message": "boom", "cmd": "run"},
+                  {"code": "CLI EXIT"}, {"message": "no code"}, {"code": "cli_exit", "message": 7},
+                  {"code": "x" * 65}):
+        with pytest.raises(MemberJobConflict):
+            service.submit_failure(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce,
+                                   context_digest="ctx-1", error=error, now=NOW)
+    assert rows(path, "SELECT state,result_digest,last_error FROM member_stage_jobs WHERE id=?",
+                (job.id,)) == [("claimed", None, None)]
+    assert events(path, job.id) == [("member_stage_job.queued",)]
+
+
+def test_failed_receipt_while_cancelling_quarantines_instead_of_acking(tmp_path):
+    path, _, _, service = build(tmp_path)
+    job, claim = claimed(service)
+    service.request_cancel(job_id=job.id, workspace_id=WS, actor_id=ACTOR, now=NOW)
+    outcome = service.submit_failure(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce,
+                                     context_digest="ctx-1",
+                                     error={"code": "cli_killed", "message": "stopped"}, now=NOW)
+    assert outcome["state"] == "quarantined" and outcome["replayed"] is False
+    assert rows(path, "SELECT state,cancel_requested FROM member_stage_jobs WHERE id=?", (job.id,)) == [("quarantined", 1)]
+    assert events(path, job.id) == [("member_stage_job.queued",), ("member_stage_job.cancel_requested",),
+                                    ("member_stage_job.quarantined",)]
 
 
 def test_unsafe_file_names_and_shapes_are_refused(tmp_path):

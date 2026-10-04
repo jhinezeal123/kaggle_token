@@ -127,16 +127,65 @@ class SqliteMemberJobsStore:
                 return None, False
             return self._one(connection, job_id), False
 
-    def confirm_cancel(self, job_id: str, *, nonce: str, now: str) -> MemberStageJob | None:
+    def fail(self, job_id: str, *, nonce: str, context_digest: str, now: str, digest: str, payload: str,
+             error: str) -> tuple[MemberStageJob | None, bool]:
+        """Fenced failed receipt: the claim must still be live, and the outcome is quarantine only.
+
+        The compare-and-set requires the held nonce, the frozen context digest, a live lease and an
+        unexpired absolute deadline, so a late or forged receipt writes nothing. An identical
+        terminal receipt replays without a write; the row never reaches `done`.
+        """
         with self._session.transaction(), self._session.connection() as connection:
+            current = self._one(connection, job_id)
+            if current is None:
+                return None, False
+            if self._is_identical_failure(current, nonce=nonce, digest=digest):
+                return current, True
+            updated = connection.execute(
+                f"UPDATE {TABLE} SET state='quarantined',result_digest=?,result_payload=?,last_error=?,updated_at=? "
+                "WHERE id=? AND lease_nonce=? AND context_digest=? AND state IN ('claimed','cancelling') "
+                "AND leased_until>? AND deadline_at>?",
+                (digest, payload, error, now, job_id, nonce, context_digest, now, now),
+            )
+            if updated.rowcount != 1:
+                latest = self._one(connection, job_id)
+                if latest is not None and self._is_identical_failure(latest, nonce=nonce, digest=digest):
+                    return latest, True
+                return None, False
+            return self._one(connection, job_id), False
+
+    @staticmethod
+    def _is_identical_failure(job: MemberStageJob, *, nonce: str, digest: str) -> bool:
+        return (job.state == "quarantined" and job.lease_nonce == nonce
+                and job.result_digest == digest)
+
+    def confirm_cancel(self, job_id: str, *, nonce: str, now: str) -> tuple[MemberStageJob | None, bool]:
+        """The worker's proven stop acknowledgement, recorded once.
+
+        A second acknowledgement from the same held nonce is a replay: the persisted cancellation is
+        returned without another write, so a retrying worker cannot duplicate the terminal event.
+        """
+        with self._session.transaction(), self._session.connection() as connection:
+            current = self._one(connection, job_id)
+            if current is None:
+                return None, False
+            if self._already_acknowledged(current, nonce=nonce):
+                return current, True
             updated = connection.execute(
                 f"UPDATE {TABLE} SET state='cancelled',updated_at=? WHERE id=? AND state='cancelling' "
                 "AND lease_nonce=?",
                 (now, job_id, nonce),
             )
             if updated.rowcount != 1:
-                return None
-            return self._one(connection, job_id)
+                latest = self._one(connection, job_id)
+                if latest is not None and self._already_acknowledged(latest, nonce=nonce):
+                    return latest, True
+                return None, False
+            return self._one(connection, job_id), False
+
+    @staticmethod
+    def _already_acknowledged(job: MemberStageJob, *, nonce: str) -> bool:
+        return job.state == "cancelled" and job.lease_nonce == nonce and bool(job.cancel_requested)
 
     def quarantine(self, job_id: str, reason: str, *, now: str) -> MemberStageJob | None:
         with self._session.transaction(), self._session.connection() as connection:
