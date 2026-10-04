@@ -148,7 +148,7 @@ def custom_bundle(project_root: Path, artifacts: Path, *, contract: dict, run_id
                   preflight: bool = True, python: str = PROVEN_PYTHON,
                   evaluation: dict | None = None, notebook_type: str = "ETC",
                   task_subtype: str = "Processing", result_schema: dict | None = None,
-                  device: str = "cpu"):
+                  device: str = "cpu", policy_pin: str | None = None):
     data_bytes = (project_root / data_path).read_bytes()
     source_sha256 = hashlib.sha256(SOURCE).hexdigest()
     spec = {"recipe": contract["recipe"], "provider": "kaggle",
@@ -167,6 +167,8 @@ def custom_bundle(project_root: Path, artifacts: Path, *, contract: dict, run_id
             "research_proposal": {"request_id": REQUEST_ID, "context_sha256": "1" * 64,
                                   "diff_sha256": "2" * 64, "source_sha256": source_sha256,
                                   "data_sha256": hashlib.sha256(data_bytes).hexdigest()}}
+    if policy_pin is not None:
+        spec["custom_policy_sha256"] = policy_pin
     return create_bundle(artifacts, run_id, spec, project_root=project_root,
                          proposal_source=SOURCE, proposal_dataset=data_bytes)
 
@@ -284,6 +286,63 @@ def test_a_gpu_allowance_needs_a_cuda_pin_and_never_stamps_one_on_a_cpu_run(tmp_
     with pytest.raises(ValueError, match="unsupported device"):
         _verified_environment({"resource_limits": {"device": "gpu"}})
     assert cuda_bundle.is_dir()
+
+
+def test_every_status_path_carries_the_bounds_a_configure_form_needs(tmp_path):
+    """A first policy is configured from these bounds, and none of them means ready."""
+    from agent_platform.infrastructure.kaggle_gate import custom_bounds
+    expected = custom_bounds()
+    assert expected == {"max_runs": CUSTOM_MAX_RUNS, "max_runtime_seconds": CUSTOM_MAX_RUNTIME_SECONDS,
+                        "max_package_bytes": CUSTOM_MAX_PACKAGE_BYTES,
+                        "max_input_bytes": CUSTOM_MAX_INPUT_BYTES,
+                        "max_output_bytes": CUSTOM_MAX_OUTPUT_BYTES,
+                        "max_artifact_output_bytes": CUSTOM_MAX_ARTIFACT_BYTES,
+                        "max_result_output_bytes": CUSTOM_MAX_RESULT_BYTES,
+                        "accelerators": ["CPU", "GPU"]}
+    absent = gate_for(tmp_path / "absent").custom_status()
+    assert absent["configured"] is False and absent["ready"] is False and absent["bounds"] == expected
+    gate = gate_for(tmp_path / "present")
+    # An invalid document reports the same choices and never claims readiness.
+    gate.custom_path.write_text('{"version":1,"accelerator":"GPU"}', encoding="utf-8")
+    invalid = gate.custom_status()
+    assert invalid["configured"] is False and invalid["ready"] is False and invalid["bounds"] == expected
+    gate.custom_path.unlink()
+    gate.configure_custom(ACCOUNT, USERNAME, allowed_recipes=["project.measurements"], accelerator="GPU",
+                          enable=True, launch_authorized=True)
+    configured = gate.custom_status(ACCOUNT)
+    assert configured["configured"] is True and configured["bounds"] == expected
+    assert configured["accelerator"] == "GPU" and "private GPU owner-declared" in configured["reason"]
+    # A wrong account sees the same bounds with readiness refused, never granted by them.
+    wrong = gate.custom_status("other-owner.txt")
+    assert wrong["bounds"] == expected and wrong["enabled"] is False and wrong["ready"] is False
+    assert wrong["used_runs"] == 0 and wrong["max_runs"] == configured["max_runs"] == 1
+    # Bounds are the ceilings a form may offer, never the value already saved.
+    assert wrong["bounds"]["max_runs"] == CUSTOM_MAX_RUNS != wrong["max_runs"]
+
+
+def test_a_queued_attempt_refuses_when_the_allowance_was_edited_while_it_waited(tmp_path):
+    """The approved policy digest travels in the bundle, so a queued attempt cannot drift."""
+    project_root = gate_for(tmp_path).project_root
+    approved = gate_for(tmp_path / "owner")
+    approved.configure_custom(ACCOUNT, USERNAME, allowed_recipes=["project.measurements"],
+                              enable=True, launch_authorized=True)
+    digest = approved.custom_status(ACCOUNT)["policy_sha256"]
+    bundle, pinned, manifest = bundle_manifest(project_root, tmp_path / "pinned", policy_pin=digest)
+    assert manifest["custom_policy_sha256"] == digest and load_verified(bundle, pinned)
+    assert approved.custom_context(ACCOUNT, USERNAME, manifest, pinned)["policy_sha256"] == digest
+    # The owner edits the allowance while the attempt is queued: the launch is refused
+    # before anything is permitted, rather than being retargeted to the new document.
+    approved.configure_custom(ACCOUNT, USERNAME, allowed_recipes=["project.measurements"],
+                              enable=True, launch_authorized=True, max_runs=5)
+    assert approved.custom_status(ACCOUNT)["policy_sha256"] != digest
+    with pytest.raises(RuntimeError, match="packaged against a different custom Kaggle policy"):
+        approved.custom_context(ACCOUNT, USERNAME, manifest, pinned)
+    # A bundle with no pin is the direct path only, and a malformed pin is never packaged.
+    _bundle, _digest, unpinned = bundle_manifest(project_root, tmp_path / "unpinned")
+    assert "custom_policy_sha256" not in unpinned
+    assert approved.custom_context(ACCOUNT, USERNAME, unpinned, _digest)["policy_sha256"] != digest
+    with pytest.raises(ValueError, match="exact policy document digest"):
+        bundle_manifest(project_root, tmp_path / "malformed", policy_pin="not-a-digest")
 
 
 def test_custom_policy_is_absent_by_default_and_pins_only_a_proven_python(tmp_path):

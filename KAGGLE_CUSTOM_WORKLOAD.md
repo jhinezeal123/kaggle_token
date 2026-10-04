@@ -1,36 +1,39 @@
-# Owner-declared custom Kaggle workload (private CPU)
+# Owner-declared custom Kaggle workload (private CPU or GPU)
 
 This documents the adapter increment that lets an owner-declared custom
-Training/Processing project recipe run on a private Kaggle CPU kernel with one
-embedded, hash-pinned input file and the existing offline wheel dependencies.
+Training/Processing project recipe run on a private Kaggle kernel with one
+embedded, hash-pinned input file and the existing offline wheel dependencies,
+on CPU or on a free GPU when the owner asks for one and the pin agrees.
 
 It is a first packet, not the finished product. Mounted competition/dataset
-sources and free GPU accelerators are **not** implemented here, and the owner
-proposal/approval surface, CLI and GUI belong to the integration work that
-follows. The G1 private synthetic smoke gate is unchanged: same policy file,
-same reservation directory, same spent counter, same refusal to widen itself.
+sources are **not** implemented here, custom resume and checkpoints are refused,
+and the owner proposal/approval surface, CLI and GUI belong to the integration
+work that follows. The GPU path is implemented and proven by metadata, unit and
+fail-closed CPU tests only: no live GPU attempt has been run. The G1 private
+synthetic smoke gate is unchanged: same policy file, same reservation directory,
+same spent counter, same refusal to widen itself.
 
 ## Two independent documents
 
 | Purpose | Document | Reservations | Cap |
 | --- | --- | --- | --- |
 | G1 private synthetic CPU smoke | `kaggle-smoke-policy.json` | `kaggle-smoke-reservations/` | `max_runs` |
-| Owner-declared custom CPU run | `kaggle-custom-policy.json` | `kaggle-custom-reservations/` | `max_runs` |
+| Owner-declared custom CPU/GPU run | `kaggle-custom-policy.json` | `kaggle-custom-reservations/` | `max_runs` |
 
 Both live in the runtime directory. Neither policy can spend the other's
 allowance, `kaggle-custom-policy.json` defaults to off and is written with
 `enabled: false, launch_authorized: false`, and it is only ever created by an
 explicit owner action. The custom document is one exact key set
-(`custom_policy_is_valid`): private `true`, accelerator `CPU`, data scope
-`embedded-pinned-file`, an allow-list of 1-16 `project.<identifier>` recipes,
-empty `allowed_competitions`/`allowed_datasets`, and bounded sizes.
+(`custom_policy_is_valid`): private `true`, accelerator `CPU` (default) or `GPU`,
+data scope `embedded-pinned-file`, an allow-list of 1-16 `project.<identifier>`
+recipes, empty `allowed_competitions`/`allowed_datasets`, and bounded sizes.
 
 ## Adapter API (`agent_platform.infrastructure.kaggle_gate`)
 
 ```python
-custom_status(account_ref=None) -> dict
+custom_status(account_ref=None) -> dict   # always carries `bounds`, even with no policy
 configure_custom(account_ref, username, *, allowed_recipes, target_python=None,
-                 enable=False, launch_authorized=False, max_runs=1,
+                 accelerator="CPU", enable=False, launch_authorized=False, max_runs=1,
                  max_runtime_seconds=900, max_package_bytes=1_000_000,
                  max_input_bytes=1_000_000, max_output_bytes=1_000_000) -> dict
 custom_context(account_ref, username, manifest, manifest_sha256=None) -> dict | None
@@ -48,7 +51,8 @@ custom_policy_digest(value) -> str             # module level
   module contract, so a built-in recipe or a runtime probe can never be
   authorized by this document.
 * Everything else is refused, never re-pinned: another account identity, a
-  recipe outside the allow-list, a probe/other runtime pin, a non-CPU device, a
+  recipe outside the allow-list, a probe/other runtime pin, a device that does
+  not match the authorized accelerator, a
   runtime or output bound or package size over the policy, a missing or changed
   preflight, a `synthetic_data` mismatch, a changed module contract digest, a
   changed owner template, changed pinned input bytes, malformed or moved wheel
@@ -58,6 +62,12 @@ custom_policy_digest(value) -> str             # module level
 * `authorize_custom` requires the exact policy digest the attempt was approved
   under. A document edited afterwards refuses the queued attempt instead of
   retargeting it.
+* A bundle may freeze that digest as `execution_spec["custom_policy_sha256"]`
+  (optional top-level manifest `custom_policy_sha256`, written only when it is a
+  valid 64-hex digest). `custom_context` then compares it with the current
+  document before anything is permitted: an allowance edited while the attempt
+  was queued is refused before the one save. A bundle without the pin is the
+  direct/manual path only - the queued approval path always sets it.
 
 ## Adapter wiring (`agent_platform.infrastructure.kaggle_notebook_env`)
 

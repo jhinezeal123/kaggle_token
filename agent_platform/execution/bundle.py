@@ -290,6 +290,13 @@ def create_bundle(root:Path,run_id:str,spec:dict,*,project_root:Path|None=None,
         "preflight":{"enabled":bool(spec.get("preflight",True)),"scope":(
             module_contract["preflight"]["scope"] if module_contract is not None
             else "5 training steps or 3-row ETC check")}}
+    # The policy document an approved attempt was authorized under is frozen with the
+    # bundle, so an allowance edited while the attempt was queued cannot retarget it.
+    pinned_custom_policy=spec.get("custom_policy_sha256")
+    if pinned_custom_policy is not None:
+        if not isinstance(pinned_custom_policy,str) or re.fullmatch(r"[a-f0-9]{64}",pinned_custom_policy) is None:
+            raise ValueError("A custom policy pin must be the exact policy document digest")
+        manifest["custom_policy_sha256"]=pinned_custom_policy
     if proposal is not None:
         manifest["research_proposal"]={key:proposal[key] for key in (
             "request_id", "context_sha256", "diff_sha256", "source_sha256", "data_sha256")}

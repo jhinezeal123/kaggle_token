@@ -86,6 +86,22 @@ _CUSTOM_RECIPE = re.compile(r"project\.[a-z][a-z0-9_]{0,47}\Z")
 _CUSTOM_DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 
 
+def custom_bounds() -> dict[str, Any]:
+    """Every ceiling this route enforces, so a client offers exactly these choices.
+
+    The same literal answer is returned on every status path - including an absent,
+    unreadable or invalid document, and a wrong account - because a configure form needs
+    the choices before any policy exists. A bound says nothing about readiness: `ready`
+    stays false until the exact identity, runtime profile and policy all agree.
+    """
+    return {"max_runs":CUSTOM_MAX_RUNS,"max_runtime_seconds":CUSTOM_MAX_RUNTIME_SECONDS,
+            "max_package_bytes":CUSTOM_MAX_PACKAGE_BYTES,"max_input_bytes":CUSTOM_MAX_INPUT_BYTES,
+            "max_output_bytes":CUSTOM_MAX_OUTPUT_BYTES,
+            "max_artifact_output_bytes":CUSTOM_MAX_ARTIFACT_BYTES,
+            "max_result_output_bytes":CUSTOM_MAX_RESULT_BYTES,
+            "accelerators":list(CUSTOM_ACCELERATORS)}
+
+
 def custom_policy_is_valid(value: Any) -> bool:
     """Structure of the owner-declared custom Kaggle CPU policy.
 
@@ -374,13 +390,17 @@ class KaggleLaunchGate:
         """Read-only state of the custom workload allowance; it is never a permission by itself."""
         try: policy=json.loads(self.custom_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            return {"configured":False,"enabled":False,"ready":False,"reason":"No local custom Kaggle workload policy is configured"}
+            return {"configured":False,"enabled":False,"ready":False,"bounds":custom_bounds(),
+                    "reason":"No local custom Kaggle workload policy is configured"}
         except (OSError,ValueError):
-            return {"configured":False,"enabled":False,"ready":False,"reason":"The local custom Kaggle policy is unreadable or malformed"}
+            return {"configured":False,"enabled":False,"ready":False,"bounds":custom_bounds(),
+                    "reason":"The local custom Kaggle policy is unreadable or malformed"}
         if not isinstance(policy,dict):
-            return {"configured":False,"enabled":False,"ready":False,"reason":"The local custom Kaggle policy has an invalid structure"}
+            return {"configured":False,"enabled":False,"ready":False,"bounds":custom_bounds(),
+                    "reason":"The local custom Kaggle policy has an invalid structure"}
         if not custom_policy_is_valid(policy):
-            return {"configured":False,"enabled":False,"ready":False,"reason":"The local custom Kaggle policy is disabled or invalid"}
+            return {"configured":False,"enabled":False,"ready":False,"bounds":custom_bounds(),
+                    "reason":"The local custom Kaggle policy is disabled or invalid"}
         selected=account_ref or policy["account_ref"]
         mismatch=selected!=policy["account_ref"]
         used=self._used_in(self.custom_reservations,selected)
@@ -399,7 +419,7 @@ class KaggleLaunchGate:
                            "Policy saved; custom remote launch is awaiting separate owner authorization" if not policy["launch_authorized"] else
                            "Policy is disabled" if not policy["enabled"] else
                            "Target Kaggle Python must come from the already verified runtime profile" if not runtime_pinned else
-                           "Policy allows bounded private CPU owner-declared project runs"),
+                           f"Policy allows bounded private {policy['accelerator']} owner-declared project runs"),
                 "account_ref": policy["account_ref"], "username": policy["username"],
                 "identity_verified":verified,"runtime_pinned":runtime_pinned,
                 "policy_sha256":custom_policy_digest(policy),"target_python":policy["target_python"],
@@ -412,12 +432,7 @@ class KaggleLaunchGate:
                 "accelerator":policy["accelerator"],"private":True,"data_scope":"one embedded pinned input file",
                 # The exact choices a client may offer come from the gate, so a CLI or
                 # view never has to hardcode a bound this gate would refuse.
-                "bounds":{"max_runs":CUSTOM_MAX_RUNS,"max_runtime_seconds":CUSTOM_MAX_RUNTIME_SECONDS,
-                          "max_package_bytes":CUSTOM_MAX_PACKAGE_BYTES,"max_input_bytes":CUSTOM_MAX_INPUT_BYTES,
-                          "max_output_bytes":CUSTOM_MAX_OUTPUT_BYTES,
-                          "max_artifact_output_bytes":CUSTOM_MAX_ARTIFACT_BYTES,
-                          "max_result_output_bytes":CUSTOM_MAX_RESULT_BYTES,
-                          "accelerators":list(CUSTOM_ACCELERATORS)}}
+                "bounds":custom_bounds()}
 
     def configure_custom(self, account_ref: str, username: str, *, allowed_recipes: list[str],
                          target_python: str | None = None, accelerator: str = "CPU",
@@ -495,6 +510,13 @@ class KaggleLaunchGate:
         profile=self._verified_runtime_profile(account_ref,username)
         if profile is None or profile.get("python")!=policy["target_python"]:
             raise RuntimeError("The custom Kaggle policy requires the already verified runtime profile for this exact account")
+        # A bundle can carry the policy digest it was packaged against, so an allowance
+        # edited while the attempt was queued refuses the launch instead of silently
+        # retargeting it. A bundle without the pin is the direct/local path only; the
+        # queued approval path always sets it.
+        pinned_policy=manifest.get("custom_policy_sha256")
+        if pinned_policy is not None and pinned_policy!=custom_policy_digest(policy):
+            raise RuntimeError("The bundle was packaged against a different custom Kaggle policy document")
         self._custom_verified_pins(policy,manifest,manifest_sha256)
         return {"mode":"custom","account_ref":account_ref,"username":username,
                 "policy_sha256":custom_policy_digest(policy),"target_python":policy["target_python"],
