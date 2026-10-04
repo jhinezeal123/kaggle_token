@@ -10,6 +10,7 @@ import time
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
+from agent_platform.domain.text_safety import SECRET_TEXT as _SECRET_TEXT
 from agent_platform.ports.agent_runtime import AgentRuntime, RuntimeCancelled, RuntimePermissionRequired, RuntimeProgress, RuntimeRequest
 from agent_platform.ports.research_outputs import (EDITABLE_WORKLOAD_RUNNER_REFERENCE, TRAINING_WORKLOAD_RUNNER_REFERENCE,
     ResearchOutputValidationError, module_contract_findings, module_contract_sha256, normalize_module_contract,
@@ -39,7 +40,6 @@ def _contract_text(value:Any)->bool:
     """A declared text contract field: a string with real (non-whitespace) content."""
     return isinstance(value,str) and bool(value.strip())
 
-_SECRET_TEXT=re.compile(r"(?i)(?:bearer\s+[A-Za-z0-9._~+/=-]{16,}|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|secret)\s*[:=]\s*[^\s,;]+|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)")
 _CREDENTIAL_URL=re.compile(r"(?i)\b(?:https?|ftp)://[^\s\"'<>]+")
 _SENSITIVE_URL_PARAMETER={"key","apikey","token","accesstoken","refreshtoken","password","secret","credential","authorization","cookie"}
 _SENSITIVE_FIELD_NAMES={"token","accesstoken","refreshtoken","password","secret","credential","credentials","cookie","cookies","apikey","authorization","authheader","authcookie"}
