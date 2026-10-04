@@ -751,7 +751,101 @@ def scenario_descriptor_states(shots: Path) -> Receipt:
                           fx.requests(fx.workspaces["shared"])[0]["status"], "WAITING_USER")
             layout_checks(receipt, page, "missing_descriptor")
             receipt.check("no_page_errors", browser.page_errors == [], browser.page_errors[:4])
+    # A descriptor that resolves a profile but publishes caps the shared choice cannot rely on must
+    # offer no shared runtime, while a neutral save stays available on the server's own policy.
+    with fixture("malformed-caps", receipt=receipt,
+                 overrides={"agent_cli_max_minutes": 7, "agent_cli_max_repairs": 1}) as fx:
+        receipt.evidence["malformed_caps_fixture"] = fx.evidence()
+        with Browser(shots) as browser:
+            page = browser.page(width=1366, height=900)
+            state = {"patch": None}
+
+            def rewritten_descriptor(route):
+                if state["patch"] is None:
+                    route.continue_()
+                    return
+                body = json.loads(route.fetch().body())
+                body["runtime"].update(state["patch"])
+                route.fulfill(json=body)
+
+            page.route("**/v1/me", rewritten_descriptor)
+            open_form(page, fx)
+            receipt.equal("malformed_caps_baseline_offers_shared",
+                          page.locator(f"{AGENT_SELECT} option[value=shared]").count(), 1)
+            receipt.equal("malformed_caps_baseline_budget_max",
+                          page.get_attribute(MINUTES_INPUT, "max"), "7")
+            variants = {"max_minutes_missing": {"max_minutes": None},
+                        "max_minutes_fractional": {"max_minutes": 3.5},
+                        "max_minutes_zero": {"max_minutes": 0},
+                        "max_minutes_text": {"max_minutes": "7"},
+                        "max_repairs_missing": {"max_repairs": None},
+                        "max_repairs_negative": {"max_repairs": -1},
+                        "authority_not_boolean": {"owner_allowed": "true"}}
+            unusable = "Saves only · the coordinator runtime descriptor is not usable; refresh to retry."
+            for name, patch in variants.items():
+                state["patch"] = patch
+                page.locator(".top-actions button").first.click()
+                page.wait_for_timeout(500)
+                receipt.equal(f"malformed_caps_{name}_no_shared_option",
+                              page.locator(f"{AGENT_SELECT} option[value=shared]").count(), 0)
+                receipt.equal(f"malformed_caps_{name}_hint", hint(page), unusable)
+                # The budget maximum follows the caps themselves: a malformed cap falls back to the
+                # client default, while a well-formed cap stays the real policy even when another
+                # field (here the authority flag) is what makes the descriptor unusable.
+                receipt.equal(f"malformed_caps_{name}_budget_max",
+                              page.get_attribute(MINUTES_INPUT, "max"),
+                              "7" if name == "authority_not_boolean" else "120")
+                page.fill("#ask", "a draft the malformed descriptor must not discard")
+                receipt.check(f"malformed_caps_{name}_neutral_save_stays_available",
+                              page.locator(SUBMIT).is_enabled())
+            # Recovery, and the preserved choice-switching guard, from the same page.
+            state["patch"] = None
+            page.locator(".top-actions button").first.click()
+            page.wait_for_timeout(500)
+            receipt.equal("malformed_caps_recovery_restores_shared",
+                          page.locator(f"{AGENT_SELECT} option[value=shared]").count(), 1)
+            receipt.equal("malformed_caps_recovery_budget_max",
+                          page.get_attribute(MINUTES_INPUT, "max"), "7")
+            page.fill("#ask", "neutral then shared then neutral")
+            select_agent(page, "shared")
+            receipt.equal("malformed_caps_switch_to_shared_hint", hint(page),
+                          "Uses team-cli · propose only · 0 repairs")
+            select_agent(page, "save")
+            receipt.equal("malformed_caps_switch_back_to_neutral_hint", hint(page),
+                          "Saves only · the coordinator agent stays available for the owner.")
+            # Malformed caps again: the server keeps enforcing its own policy for a neutral save, which
+            # is the documented fallback -- the client must not invent a cap, and must not escape one.
+            state["patch"] = {"max_minutes": None}
+            page.locator(".top-actions button").first.click()
+            page.wait_for_timeout(500)
+            submit(page, text="neutral inside the server cap", minutes=4)
+            receipt.check("malformed_caps_neutral_row_rendered",
+                          dq.appears(page, ".request-row", has_text="neutral inside the server cap"))
+            accepted = fx.requests(fx.workspaces["shared"])
+            receipt.equal("malformed_caps_neutral_row_accepted_by_the_server_policy", len(accepted), 1)
+            receipt.equal("malformed_caps_neutral_row_status", accepted[-1]["status"], "WAITING_USER")
+            submit(page, text="neutral over the server cap", minutes=9)
+            refusal = wait_text(page, ERROR, "time budget cap", timeout=10000)
+            receipt.check("malformed_caps_server_still_refuses_over_cap",
+                          "time budget cap" in refusal, refusal)
+            receipt.equal("malformed_caps_over_cap_wrote_no_row",
+                          len(fx.requests(fx.workspaces["shared"])), 1)
+            for size in SIZES:
+                shot(browser, receipt, page, "malformed-caps", size)
+            layout_checks(receipt, page, "malformed_caps")
+            receipt.check("no_page_errors", browser.page_errors == [], browser.page_errors[:4])
     return receipt
+
+
+def wait_request_row(fx: AgentFixture, workspace_id: str, key: str, timeout: float = 8.0) -> dict | None:
+    """Wait until the row carrying this exact idempotency key exists, then return it."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for row in fx.requests(workspace_id):
+            if row["key"] == key:
+                return row
+        time.sleep(0.1)
+    return None
 
 
 def wait_posts(posts: list, count: int, timeout: float = 8000) -> list:
@@ -767,6 +861,7 @@ def scenario_stale_response_fence(shots: Path) -> Receipt:
     receipt = start("stale_fence")
     draft = "late response draft that must survive"
     selection_draft = "held selection draft that must survive"
+    authority_draft = "held shared draft across lost authority"
     identity_calls = {"held": 0}
     with fixture("stale-fence", receipt=receipt,
                  overrides={"agent_cli_max_minutes": 7, "agent_cli_max_repairs": 1}) as fx:
@@ -976,6 +1071,82 @@ def scenario_stale_response_fence(shots: Path) -> Receipt:
             page.wait_for_timeout(600)
             receipt.equal("descriptor_recovers_after_a_successful_read",
                           page.locator(f"{AGENT_SELECT} option").count(), 2)
+
+            # --- a shared save held across the loss of descriptor authority ---
+            # The refresh control is disabled while a save is in flight, so a user cannot refresh during
+            # a save; the reachable window is the other order, and it is the one that matters: an
+            # explicit refresh the user really takes, whose identity read fails, while a shared save is
+            # genuinely in flight and unanswered. The save is released only after the read failed, so the
+            # held response lands *after* the authority was withdrawn. It must then behave like any other
+            # stale response: its row is real, but it may not clear the draft nor announce a profile the
+            # page no longer offers, and a later successful read must not make that stale clear valid.
+            hold = {"method": "POST", "times": 1, "hits": 0, "started": threading.Event(),
+                    "event": threading.Event(), "max_seconds": 20}
+            fx.app.holds[f"/v1/workspaces/{fx.workspaces['shared']}/requests"] = hold
+            fx.app.delays["/v1/me"] = 1.5                    # the identity read fails after this delay
+            fx.app.fault = {"method": "GET", "suffix": "/v1/me", "times": 1, "status": 503,
+                            "message": "QA injected descriptor failure"}
+            before = len(posts)
+            page.locator(".top-actions button").first.click()          # a real, user-reachable refresh
+            page.fill("#ask", authority_draft)
+            select_agent(page, "shared")
+            page.click(SUBMIT)                               # the save starts inside the failing read
+            seen = wait_posts(posts, before + 1)
+            receipt.equal("authority_loss_posted_the_shared_body",
+                          (seen[before]["body"]["agent_profile"], seen[before]["body"]["runtime_kind"]),
+                          ("team-cli", "cli"))
+            receipt.check("authority_loss_save_is_really_in_flight", hold["started"].wait(10),
+                          {"hits": hold["hits"], "started": hold["started"].is_set()})
+            authority_hint = wait_text(page, HINT, "could not be read", timeout=10000)
+            failures = [entry for entry in access_entries(fx.access_log)
+                        if entry["path"] == "/v1/me" and entry["status"] == 503]
+            receipt.equal("authority_loss_failed_read_really_ran_on_the_server", len(failures), 1)
+            receipt.check("authority_loss_withdrew_shared_use_while_the_save_was_held",
+                          "could not be read" in authority_hint
+                          and page.locator(f"{AGENT_SELECT} option[value=shared]").count() == 0,
+                          {"hint": authority_hint, "held": seen[before]["key"]})
+            # Still unanswered: the window under test is a real one, and the draft is untouched by the
+            # failed read itself (so a later clear can only have come from the released save).
+            receipt.equal("authority_loss_row_not_persisted_while_the_read_failed",
+                          len(fx.requests(fx.workspaces["shared"])), 5)
+            receipt.equal("authority_loss_draft_survives_the_failed_read_itself",
+                          page.input_value("#ask"), authority_draft)
+            receipt.equal("authority_loss_no_notice_during_the_failed_read",
+                          page.locator(NOTICE).count(), 0)
+            hold["event"].set()                                          # release the held save
+            receipt.equal("authority_loss_kept_the_draft", page.input_value("#ask"), authority_draft)
+            receipt.equal("authority_loss_wrote_no_notice", page.locator(NOTICE).count(), 0)
+            receipt.check("authority_loss_notice_text_is_empty",
+                          page.locator(NOTICE).count() == 0
+                          or page.locator(NOTICE).first.inner_text().strip() == "",
+                          page.locator(NOTICE).first.inner_text()
+                          if page.locator(NOTICE).count() else "")
+            released = wait_request_row(fx, fx.workspaces["shared"], seen[before]["key"])
+            receipt.check("authority_loss_released_save_persisted_its_row", released is not None,
+                          {"key": seen[before]["key"]})
+            receipt.equal("authority_loss_row_kept_its_profile_and_key",
+                          (released or {}).get("agent_profile"), "team-cli")
+            receipt.equal("authority_loss_row_is_the_only_new_one",
+                          len(fx.requests(fx.workspaces["shared"])), 6)
+            receipt.check("authority_loss_row_is_in_the_list",
+                          dq.appears(page, ".request-row", has_text=authority_draft))
+            for size in SIZES:
+                shot(browser, receipt, page, "authority-loss", size)
+            layout_checks(receipt, page, "authority_loss")
+            # Recovery: a later successful read brings the choice back but cannot rewind the fence, so
+            # the draft the stale response could not clear is still there afterwards.
+            fx.app.delays = {}
+            fx.app.holds = {}
+            page.locator(".top-actions button").first.click()
+            page.wait_for_timeout(700)
+            receipt.equal("authority_recovery_restores_the_shared_option",
+                          page.locator(f"{AGENT_SELECT} option[value=shared]").count(), 1)
+            receipt.equal("authority_recovery_cannot_clear_retroactively",
+                          page.input_value("#ask"), authority_draft)
+            receipt.equal("authority_recovery_writes_no_notice", page.locator(NOTICE).count(), 0)
+            for size in SIZES:
+                shot(browser, receipt, page, "authority-loss", size)
+            layout_checks(receipt, page, "authority_loss")
             receipt.check("no_page_errors", browser.page_errors == [], browser.page_errors[:4])
     return receipt
 

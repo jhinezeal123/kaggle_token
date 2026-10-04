@@ -279,15 +279,23 @@ export default function App() {
   // what makes an "agent" control offerable; a missing descriptor stays a clear retry hint.
   const runtime=identity?.runtime??null;
   // Fail closed on every axis: the read must have succeeded, the descriptor must name a resolved
-  // local-cli profile, and the caps are only trusted when they are real positive integers. A missing
-  // or malformed descriptor offers no shared runtime at all -- there is no vendor-use fallback.
+  // local-cli profile, the enforced policy caps must be well formed (positive whole minutes,
+  // nonnegative whole repairs) and the owner flag must be a real Boolean. A missing or malformed
+  // descriptor -- including one whose caps are null, fractional, negative or the wrong type -- offers
+  // no shared runtime at all: there is no vendor-use fallback and no client-invented policy. A
+  // neutral save stays available and the server keeps enforcing its own cap.
   const runtimeKnown=runtime!==null&&!identityFailed;
+  const runtimeCapsValid=runtimeKnown&&Number.isInteger(runtime!.max_minutes)
+    &&(runtime!.max_minutes as number)>0&&Number.isInteger(runtime!.max_repairs)
+    &&(runtime!.max_repairs as number)>=0;
   const runtimeConfigured=runtimeKnown&&runtime!.configured===true&&runtime!.kind==="cli"
-    &&typeof runtime!.profile==="string"&&runtime!.profile.length>0;
+    &&typeof runtime!.profile==="string"&&runtime!.profile.length>0&&runtimeCapsValid
+    &&typeof runtime!.owner_allowed==="boolean";
   const runtimeUsable=runtimeConfigured&&runtime!.owner_allowed===true;
   const sharedAgent=runtimeUsable&&askRuntimeChoice==="shared";
-  const runtimeCap=runtimeKnown&&Number.isInteger(runtime!.max_minutes)&&(runtime!.max_minutes as number)>0
-    ?runtime!.max_minutes as number:null;
+  // The budget maximum is the descriptor's real cap whenever that cap is well formed, even for an
+  // actor who may not use the shared runtime: the policy applies to every save in this workspace.
+  const runtimeCap=runtimeCapsValid?runtime!.max_minutes as number:null;
   // Saving a request is a workspace write: the server admits owners and members and refuses viewers.
   // The role comes from the server's own workspace projection, never from a client-side guess.
   const canWriteRequest=chosenWorkspace?.role==="owner"||chosenWorkspace?.role==="member";
@@ -480,8 +488,12 @@ export default function App() {
         if(next)await refresh(next);     // a scoped read failure still fails this shell closed below
       }catch(e){
         // A failed descriptor read is a real state of its own: shared use is withdrawn until a read
-        // succeeds again, even though the previous identity object is still in hand.
-        if(!identityRead)setIdentityFailed(true);
+        // succeeds again, even though the previous identity object is still in hand. Withdrawing that
+        // authority is a dispatch-relevant change, so it advances the same epoch the selection uses,
+        // synchronously and before the held request can answer: a save in flight across it may no
+        // longer clear the draft or announce the withdrawn profile. The epoch only ever grows, so a
+        // later successful read cannot rewind it and validate that stale response retroactively.
+        if(!identityRead){setIdentityFailed(true);selectionChanged();}
         setConnected(false);setGlobalCaps(NO_GLOBAL_CAPS);setError((e as Error).message);}
     })().finally(()=>{globalRefreshInFlight.current=null;setGlobalRefreshing(false);});
     globalRefreshInFlight.current=run;

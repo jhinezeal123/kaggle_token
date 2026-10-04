@@ -59,8 +59,10 @@ means a local executable resolved, not that the profile logged in or answered.
 
 The request form offers exactly two choices beside the task type and budget: *Save request only*
 (available to every workspace writer, sends `agent_profile`/`runtime_kind` empty) and *Use
-coordinator agent · \<profile\>* (only when the descriptor resolved a local `cli` profile and this
-actor is the coordinator owner). The budget field's maximum is the descriptor's real `max_minutes`
+coordinator agent · \<profile\>* (only when the descriptor resolved a local `cli` profile, publishes
+well-formed policy caps -- whole positive minutes and nonnegative whole repairs -- and this actor is
+the coordinator owner). A descriptor whose caps are missing, fractional, negative or of the wrong type
+offers no shared runtime, while a neutral save stays available on the server's own enforced cap. The budget field's maximum is the descriptor's real `max_minutes`
 and it takes whole minutes only; an over-cap or fractional entry is refused inline instead of being
 rewritten, and a non-owner never posts the shared profile, so the coordinator-owner guard answers
 `403` only for hand-made calls.
@@ -70,7 +72,9 @@ the Save/Shared selection, the task kind, the budget, the actor or the workspace
 including moving that selection away and back -- still publishes the row the server persisted, but
 it does not clear the typed draft and does not write a success notice for a runtime the user no
 longer has selected. A descriptor read that fails withdraws shared use until a read succeeds again:
-a previously configured descriptor in memory is never treated as standing authority.
+a previously configured descriptor in memory is never treated as standing authority, and that
+withdrawal fences a save already in flight -- the row such a save created is still published, but it
+cannot clear the draft or announce the profile that was just withdrawn.
 
 Operator note: a browser keeps one idempotency key per unsent intent for the page lifetime only —
 up to 12 unsent intents per actor and workspace, 24 per page. Unknown intents are never evicted; at
