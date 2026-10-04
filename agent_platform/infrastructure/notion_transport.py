@@ -206,6 +206,7 @@ def _comment_value(item, page_uuid):
         return None
     parts = [entry.get("plain_text") for entry in item.get("rich_text") or []
              if isinstance(entry, dict) and isinstance(entry.get("plain_text"), str)]
+    body = "".join(parts)
     edited_at = item.get("last_edited_time")
     edited_at = str(edited_at) if isinstance(edited_at, str) and edited_at else None
     author = item.get("created_by")
@@ -214,8 +215,9 @@ def _comment_value(item, page_uuid):
         created_time=str(created),
         last_edited_time=edited_at,
         created_by_id=str(author.get("id")) if isinstance(author, dict) and author.get("id") else None,
-        text="".join(parts)[:COMMENT_TEXT_CHARS],
+        text=body[:COMMENT_TEXT_CHARS],
         edited=bool(edited_at and edited_at != created),
+        truncated=len(body) > COMMENT_TEXT_CHARS,
     )
 
 
@@ -657,10 +659,12 @@ class NotionHttpTransport:
         items = result.get("results")
         if not isinstance(items, list):
             raise NotionTransportError(COMMENTS_MALFORMED)
-        comments = [value for value in (_comment_value(item, page_uuid) for item in items[:MAX_COMMENTS])
-                    if value is not None]
-        has_more = result.get("has_more") is True or _marked_incomplete(result)
-        return RemoteComments(comments=tuple(comments), has_more=has_more)
+        values = [_comment_value(item, page_uuid) for item in items]
+        comments = [value for value in values if value is not None][:MAX_COMMENTS]
+        has_more = result.get("has_more") is True or _marked_incomplete(result) \
+            or len(values) > MAX_COMMENTS
+        return RemoteComments(comments=tuple(comments), has_more=has_more,
+                              omitted=sum(1 for value in values if value is None))
 
     def get_block(self, block_id):
         return _block(self._request("GET", f"/blocks/{block_id}"))

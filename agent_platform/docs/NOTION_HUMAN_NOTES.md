@@ -135,11 +135,24 @@ creates no job row.
   to, or guessed as, a platform member or display name, and the body is text, never
   HTML: imported discussion text never becomes an instruction, run state, metric,
   approval or run-owner change.
-* The provider returns only **un-resolved** comments. A discussion longer than one page
-  is labelled `first N, more available in Notion`, so the snapshot never claims to hold
-  the whole discussion. Comments share the existing 8 000-character snapshot bound and
-  are redacted like any other provider text; a body that cannot be redacted is
-  withheld rather than imported.
+* The provider returns only **un-resolved** comments: resolved threads are never listed
+  by that endpoint, so the imported discussion does not cover them and the snapshot does
+  not claim to. A discussion longer than one page is labelled
+  `first N, more available in Notion`, and an entry the adapter could not read is counted
+  as `N entries omitted`, so the section never reads as the whole discussion.
+* The discussion shares the notes bound, and the snapshot never hides what it could not
+  hold: when the whole section does not fit, the stored value keeps the notes excerpt,
+  keeps as many comments as fit, states the count it really holds (`K of N shown`,
+  never the read count) and ends with a truncation marker that is **never** dropped —
+  not even when the notes excerpt already fills the 8 000 characters, in which case the
+  notes excerpt gives up the few dozen characters the marker needs. A comment body longer
+  than the 2 000-character per-comment bound is labelled `body truncated`. Any of those
+  cuttings makes the observation **not complete**: it is stored as a labelled bounded
+  diagnostic (`NOTION_NOTES_COMMENTS_OVERSIZED`) that never replaces the last accepted
+  revision, with an explicit action naming the bound. Notes-only pages are unaffected.
+* Comments are read through `GET /v1/comments?block_id=…&page_size=25`; no cursor is
+  followed, and comment bodies are redacted like any other provider text; a body that
+  cannot be redacted is withheld rather than imported.
 
 ## What is still open
 

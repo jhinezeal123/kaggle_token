@@ -38,7 +38,8 @@ from agent_platform.infrastructure.persistence.session import SQLiteSession, con
 from agent_platform.ports.errors import ConflictError
 from agent_platform.ports.notion import NotionTransportError
 from agent_platform.ports.notion_notes import (
-    MAX_NOTES_CHARS, MENTION_LIMIT, NotesIdentity, RemoteComment, RemoteComments, RemoteNotes,
+    MAX_COMMENTS, MAX_NOTES_CHARS, MENTION_LIMIT, NotesIdentity, RemoteComment, RemoteComments,
+    RemoteNotes,
 )
 
 
@@ -1553,6 +1554,7 @@ def test_the_transport_reads_one_bounded_comments_page_and_drops_foreign_ones():
     assert transport.requests == [("GET", f"/comments?block_id={PAGE}&page_size=25", None)], \
         "exactly one bounded read, and no cursor is followed"
     assert remote.has_more is True and len(remote.comments) == 1
+    assert remote.omitted == 2, "an unreadable entry and a foreign page's entry are both reported, not hidden"
     comment = remote.comments[0]
     assert comment.comment_id == "cmt-1" and comment.text == "please check the seed"
     assert comment.created_by_id == "user-external-1" and comment.created_time == NOW
@@ -1680,3 +1682,104 @@ def test_a_cached_read_after_a_comments_import_calls_no_provider(tmp_path):
     history = fixture.service.history(run_id=fixture.run)
     assert "cmt-1" in status["current_text"] and "cmt-1" in history["revisions"][0]["text"]
     assert len(fixture.transport.calls) == calls, "a cached read may not call the provider"
+
+
+# --- a bounded snapshot never hides what it could not hold ---------------------
+
+
+def test_comments_are_never_silently_dropped_when_the_notes_fill_the_bound(tmp_path):
+    fixture = _comments_fixture(tmp_path, comments=(RemoteComments(comments=(_comment("cmt-1"),)),))
+    fixture.transport.batch = [_read_remote(text="n" * MAX_NOTES_CHARS)]
+    _refresh_once(fixture)
+    status = fixture.service.status(fixture.run)
+    text = status["partial_text"]
+    assert len(text) <= MAX_NOTES_CHARS, "the stored snapshot still honours the bound"
+    assert "### Notion comments" in text and "0 of 1 shown" in text
+    assert notes_app.COMMENTS_MARKER.strip() in text, "the truncation marker survives a full notes excerpt"
+    assert "cmt-1" not in text, "the dropped comment is not pretended to be present"
+    assert text.startswith("n" * 100), "the notes excerpt is still the notes"
+    assert status["state"] == "WAITING_USER" and status["current_revision"] is None
+    assert status["partial_reason"] == notes_app.COMMENTS_TRUNCATED
+    assert "snapshot bound" in status["required_action"]
+
+
+def test_an_oversized_discussion_is_stored_as_a_visible_bounded_excerpt(tmp_path):
+    comments = tuple(_comment(f"cmt-{n}", text="c" * 400) for n in range(MAX_COMMENTS))
+    fixture = _comments_fixture(tmp_path, comments=(RemoteComments(comments=comments),))
+    fixture.transport.batch = [_read_remote(text="short note")]
+    _refresh_once(fixture)
+    status = fixture.service.status(fixture.run)
+    text = status["partial_text"]
+    assert len(text) <= MAX_NOTES_CHARS
+    assert text.startswith("short note"), "the notes value is not cut to make room"
+    assert "of 25 shown" in text and "25 of 25 shown" not in text, "the real stored count is stated"
+    assert notes_app.COMMENTS_MARKER.strip() in text
+    assert status["partial_reason"] == notes_app.COMMENTS_TRUNCATED
+    assert status["state"] == "WAITING_USER" and status["current_revision"] is None
+    assert "cmt-24" not in text, "a comment that did not fit is not pretended to be present"
+    assert fixture.transport.only_reads()
+
+
+def test_an_identical_bounded_excerpt_appends_nothing_but_a_changed_one_does(tmp_path):
+    comments = tuple(_comment(f"cmt-{n}", text="c" * 400) for n in range(MAX_COMMENTS))
+    changed = tuple(_comment(f"cmt-{n}", text=("c" * 400 if n else "d" * 400)) for n in range(MAX_COMMENTS))
+    fixture = _comments_fixture(tmp_path, comments=(RemoteComments(comments=comments),
+                                                    RemoteComments(comments=comments),
+                                                    RemoteComments(comments=changed)))
+    fixture.transport.batch = [_read_remote(text="short note")] * 3
+    _refresh_once(fixture)
+    first = [r["revision"] for r in _revisions(fixture)]
+    _refresh_once(fixture)
+    assert [r["revision"] for r in _revisions(fixture)] == first, "an identical excerpt appends nothing"
+    _refresh_once(fixture)
+    assert len(_revisions(fixture)) == len(first) + 1, \
+        "a change past the bound is still one new observed revision"
+
+
+def test_a_body_longer_than_the_per_comment_bound_is_reported_and_not_accepted(tmp_path):
+    body = {"object": "list", "has_more": False, "results": [
+        {"id": "cmt-long", "parent": {"type": "page_id", "page_id": PAGE}, "created_time": NOW,
+         "created_by": {"id": "user-external-1"},
+         "rich_text": [{"plain_text": "x" * 2_500}]}]}
+    transport = StubNotesTransport(body)
+    with transport.job_scope(5.0):
+        remote = transport.get_run_comments(PAGE, expected=_expected())
+    assert remote.comments[0].truncated is True and len(remote.comments[0].text) == 2_000
+
+    fixture = _comments_fixture(tmp_path)
+    fixture.transport.comment_batch = [RemoteComments(comments=(RemoteComment(
+        comment_id="cmt-long", created_time=NOW, last_edited_time=None,
+        created_by_id="user-external-1", text="x" * 2_000, truncated=True),))]
+    _refresh_once(fixture)
+    status = fixture.service.status(fixture.run)
+    assert "body truncated" in status["partial_text"]
+    assert status["partial_reason"] == notes_app.COMMENTS_TRUNCATED and status["current_revision"] is None
+
+
+def test_a_longer_discussion_and_omitted_entries_are_named_in_the_section(tmp_path):
+    fixture = _comments_fixture(tmp_path, comments=(
+        RemoteComments(comments=(_comment("cmt-1"),), has_more=True, omitted=2),
+    ))
+    _refresh_once(fixture)
+    status = fixture.service.status(fixture.run)
+    text = status["current_text"]
+    assert "more available in Notion" in text and "2 entries omitted" in text
+    assert "first 1" in text, "nothing this read returned in full was left out"
+    assert status["state"] == "IMPORTED" and status["current_complete"] is True
+
+
+@pytest.mark.parametrize("notes_len, body", [
+    (0, "c"), (0, "c" * 6_000), (100, "c" * 400), (7_990, "c"), (8_000, "c"), (9_500, "c" * 1_200),
+])
+def test_the_snapshot_bound_and_its_marker_hold_for_any_notes_and_discussion_size(notes_len, body):
+    comments = RemoteComments(comments=(_comment("cmt-1", text=body),))
+    observation, category, _ = plan(_read_remote(text="n" * notes_len), comments=comments)
+    assert category is None and observation is not None
+    assert len(observation.text) <= MAX_NOTES_CHARS, "no combination may outgrow the snapshot bound"
+    dropped = "cmt-1" not in observation.text
+    if dropped:
+        assert notes_app.COMMENTS_MARKER.strip() in observation.text, "a dropped comment is always declared"
+        assert observation.complete is False
+    if observation.complete:
+        assert "### Notion comments" in observation.text, "a complete snapshot holds the section it read"
+        assert "of 1 shown" not in observation.text

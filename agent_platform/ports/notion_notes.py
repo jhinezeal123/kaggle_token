@@ -110,6 +110,8 @@ class RemoteComment:
     `created_by_id` is the provider's own opaque external user handle, recorded
     exactly as returned: the platform never maps it to, or guesses it as, a member
     identity or a display name, and the comment body is never platform-owned text.
+    `truncated` is True when the provider body was longer than the per-comment bound,
+    so a shortened body is never presented as the comment's whole text.
     """
 
     comment_id: str
@@ -118,6 +120,7 @@ class RemoteComment:
     created_by_id: str | None
     text: str
     edited: bool = False
+    truncated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,14 +128,17 @@ class RemoteComments:
     """One bounded read of a mapped page's comments.
 
     `has_more` is True when the provider declared more comments than this single
-    page returned. `unavailable_reason` is set only when the comments could not be
-    read at all: the page's notes import still proceeds, and the stored value says
-    the discussion was unreadable rather than that it was empty.
+    page returned, and `omitted` counts entries of that page the adapter could not
+    read as a comment at all, so neither a longer discussion nor an unreadable entry
+    can be presented as fully covered. `unavailable_reason` is set only when the
+    comments could not be read at all: the page's notes import still proceeds, and
+    the stored value says the discussion was unreadable rather than that it was empty.
     """
 
     comments: tuple[RemoteComment, ...] = ()
     has_more: bool = False
     unavailable_reason: str | None = None
+    omitted: int = 0
 
 
 @dataclass(frozen=True, slots=True)
