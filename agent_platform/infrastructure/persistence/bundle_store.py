@@ -4,12 +4,22 @@ from agent_platform.execution.bundle import create_bundle, load_verified, sha256
 from agent_platform.execution.runner import MAX_CHECKPOINT_BYTES, validate_checkpoint_record
 from agent_platform.ports.workbench import ParentHistory, PreparedBundle
 from agent_platform.ports.research_proposals import ResearchProposalInputs, canonical_proposal_diff
+from agent_platform.ports.research_outputs import module_contract_sha256
 
 class LocalBundleStore:
     """Concrete local immutable bundle storage, composed only by apps.bootstrap."""
     def __init__(self, project_root:Path, artifact_root:Path, proposal_inputs:ResearchProposalInputs|None=None):
         self.project_root=project_root.resolve();self.artifact_root=artifact_root.resolve()
         self.proposal_inputs=proposal_inputs
+    def _read_declared_template(self,module_contract):
+        """Re-read the owner-declared template through the same port that served the proposal."""
+        reader=getattr(self.proposal_inputs,"read_workload_module",None)
+        if not callable(reader):
+            raise ValueError("The configured proposal input port cannot read the declared owner template")
+        try:
+            return reader(module_contract["template"]["path"])
+        except (ValueError,OSError) as exc:
+            raise ValueError("Declared owner template is not readable") from exc
     def load_parent(self,bundle_ref,manifest_sha256,declared):
         """Re-read the declared promoted checkpoints from one frozen parent bundle."""
         root=Path(bundle_ref).resolve()
@@ -56,10 +66,13 @@ class LocalBundleStore:
             if module_contract is None:
                 files=self.proposal_inputs.read_proposal(proposal.get("request_id"))
             else:
+                # The helper keyword is only passed when the contract really declares
+                # helpers, so an older narrow read_proposal(request_id) port still works.
                 helper_paths=tuple(name for name in module_contract["editable_files"]
                                    if name!="workload.py")
-                files=self.proposal_inputs.read_proposal(proposal.get("request_id"),
-                                                        helper_paths=helper_paths)
+                files=(self.proposal_inputs.read_proposal(proposal.get("request_id"),
+                                                          helper_paths=helper_paths)
+                       if helper_paths else self.proposal_inputs.read_proposal(proposal.get("request_id")))
             declared={"workload.py":files.source}
             declared.update(files.helpers)
             if (spec.get("source_files") != [] or sha256(files.source)!=expected
@@ -67,6 +80,21 @@ class LocalBundleStore:
                     or sha256(files.diff)!=proposal.get("diff_sha256")
                     or files.diff!=canonical_proposal_diff(declared)):
                 raise ValueError("Saved proposal source or diff changed after approval")
+            if module_contract is not None:
+                # The owner contract is re-digested from the bytes carried by the
+                # frozen intent, and its declared template is re-read through the same
+                # port the proposal came from, so an owner contract or template changed
+                # after the durable intent exists refuses this launch before any bundle
+                # or child exists. This lives here, in the parent-side store, because
+                # the frozen harness copy inside a bundle only carries the execution
+                # cells and must stay importable on its own.
+                digest=module_contract_sha256(module_contract)
+                if (digest!=module_contract.get("contract_sha256")
+                        or spec.get("module_contract_sha256")!=digest):
+                    raise ValueError("Declared module contract changed after its immutable run intent was created")
+                template_bytes=self._read_declared_template(module_contract)
+                if sha256(template_bytes)!=module_contract["template"]["sha256"]:
+                    raise ValueError("Declared owner template changed after its immutable run intent was created")
             proposal_source=files.source
             proposal_helpers=dict(files.helpers) or None
             if spec.get("data_path"):

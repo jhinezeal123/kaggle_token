@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import re
 from typing import Any
 
 
@@ -360,9 +361,29 @@ MODULE_CONTRACT_KEYS = (
 MODULE_CONTRACT_PAYLOAD_TYPES = {"integer", "number", "boolean", "string", "object", "array"}
 _MODULE_TASK_KINDS = {"Processing": "Processing", "ETC": "Processing", "Training": "TRAINING",
                       "TRAINING": "TRAINING"}
-_MODULE_TEMPLATE_PREFIX = "agent_platform/workloads/"
 _MODULE_DEPENDENCY_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-")
 _HEX = set("0123456789abcdef")
+# Exact grammar parity with the filesystem adapter that reads these files: a helper is
+# a flat ASCII source/<identifier>.py name of 1..64 characters, and a template is one
+# flat ASCII .py name directly under agent_platform/workloads. A declaration this port
+# accepts is therefore one the reader can read, and nothing broader.
+_MODULE_HELPER_PATH = re.compile(r"^source/[A-Za-z_][A-Za-z0-9_]{0,63}\.py$")
+_MODULE_TEMPLATE_PATH = re.compile(r"^agent_platform/workloads/[A-Za-z0-9_][A-Za-z0-9_.-]{0,120}\.py$")
+# The canonical structural checkpoint validator name is owned by the execution layer
+# (execution.bundle.CHECKPOINT_VALIDATION_STRUCTURED == "structured-record-v1"); this
+# port accepts only that exact spelling and never invents a second one.
+MODULE_CHECKPOINT_VALIDATION_STRUCTURED = "structured-record-v1"
+_MODULE_TRAINING_SCHEMA_KEYS = {"kind", "checkpoint_validation"}
+_MODULE_ETC_SCHEMA_KEYS = {"kind", "task_subtype", "metrics_allowed", "required_artifact_kinds",
+                           "required_payload_fields", "required_payload_types"}
+# Owner run configuration is local CPU work only: a key naming a provider, endpoint,
+# credential, accelerator or remote/paid target is refused rather than silently carried
+# into a bundle. This is a refusal list for an honest local-only contract, not a
+# security boundary against an owner who edits the contract and the source together.
+_MODULE_REMOTE_KEYS = {"provider", "providers", "model", "models", "endpoint", "endpoints", "base_url",
+                       "api_base", "api_key", "apikey", "key", "secret", "token", "credentials",
+                       "credential", "vendor", "account", "account_ref", "region", "url", "uri", "host",
+                       "port", "gpu", "accelerator", "kaggle", "wandb", "notion", "organization", "org"}
 
 
 def _module_text(value: Any, limit: int) -> str | None:
@@ -376,36 +397,50 @@ def _module_sha256(value: Any) -> bool:
 
 
 def _module_editable_names(value: Any) -> list[str] | None:
-    """Exact unique filenames: root workload.py plus flat source/<identifier>.py helpers."""
+    """Exact unique filenames: root workload.py plus flat source/<identifier>.py helpers.
+
+    The helper grammar is the adapter's own grammar, so a declaration accepted here is
+    one the reader can actually read: flat ASCII, 1..64 identifier characters.
+    """
     if not isinstance(value, list) or not 1 <= len(value) <= MODULE_CONTRACT_MAX_FILES:
         return None
     names: list[str] = []
     for item in value:
-        if not isinstance(item, str) or item in names or len(item) > 220:
+        if not isinstance(item, str) or item in names:
             return None
         if item == "workload.py":
             names.append(item)
             continue
-        if not item.startswith("source/") or not item.endswith(".py") or "\\" in item:
-            return None
-        stem = item[len("source/"):-len(".py")]
-        if not stem.isidentifier() or stem.startswith("_"):
+        if _MODULE_HELPER_PATH.fullmatch(item) is None:
             return None
         names.append(item)
     return names if "workload.py" in names else None
 
 
 def _module_result_schema(value: Any, task_kind: str) -> dict[str, Any] | None:
-    """The declared schema must satisfy the existing bundle-side schema checks."""
+    """The declared schema must satisfy the existing bundle-side schema checks.
+
+    Unknown nested keys are refused instead of being silently discarded, so an owner
+    declaration is either honoured exactly or reported as invalid. The Training schema
+    is deliberately minimal: the registered metric plus, at most, the existing
+    structural checkpoint validator, and requesting that validator requires both the
+    checkpoint and the report artifacts in the execution spec.
+    """
     if not isinstance(value, dict):
         return None
     if task_kind == "TRAINING":
-        if value.get("kind") != "registered-training-metric":
+        if set(value) - _MODULE_TRAINING_SCHEMA_KEYS or value.get("kind") != "registered-training-metric":
             return None
-        if value.get("checkpoint_validation") not in (None, "structured-v1"):
+        checkpoint = value.get("checkpoint_validation")
+        if checkpoint is None:
+            return {"kind": "registered-training-metric", "required_artifact_kinds": ["report"]}
+        if checkpoint != MODULE_CHECKPOINT_VALIDATION_STRUCTURED:
             return None
-        return {"kind": "registered-training-metric"} if value.get("checkpoint_validation") is None else {
-            "kind": "registered-training-metric", "checkpoint_validation": value["checkpoint_validation"]}
+        return {"kind": "registered-training-metric",
+                "required_artifact_kinds": ["checkpoint", "report"],
+                "checkpoint_validation": checkpoint}
+    if set(value) - _MODULE_ETC_SCHEMA_KEYS:
+        return None
     kinds = value.get("required_artifact_kinds")
     fields = value.get("required_payload_fields")
     types = value.get("required_payload_types")
@@ -469,8 +504,8 @@ def module_contract_findings(value: Any, *, task_kind: str) -> list[str]:
             findings.append("baseline.module_contract." + key + " is required")
     if findings:
         return findings
-    if value["version"] != MODULE_CONTRACT_VERSION:
-        findings.append(f"baseline.module_contract.version must be {MODULE_CONTRACT_VERSION}")
+    if type(value["version"]) is not int or value["version"] != MODULE_CONTRACT_VERSION:
+        findings.append(f"baseline.module_contract.version must be the integer {MODULE_CONTRACT_VERSION}")
     recipe = value["recipe"]
     if (not isinstance(recipe, str) or not recipe.startswith("project.")
             or not recipe[len("project."):].isidentifier() or recipe != recipe.lower()
@@ -485,11 +520,10 @@ def module_contract_findings(value: Any, *, task_kind: str) -> list[str]:
     if not isinstance(template, dict) or set(template) != {"path", "sha256"}:
         findings.append("baseline.module_contract.template requires exactly path and sha256")
     elif (not isinstance(template["path"], str)
-          or not template["path"].startswith(_MODULE_TEMPLATE_PREFIX)
-          or not template["path"].endswith(".py") or "\\" in template["path"]
-          or any(part in {"", ".", ".."} for part in template["path"].split("/"))
+          or _MODULE_TEMPLATE_PATH.fullmatch(template["path"]) is None
           or not _module_sha256(template["sha256"])):
-        findings.append("baseline.module_contract.template must pin one raw .py file and its sha256")
+        findings.append("baseline.module_contract.template must pin one flat "
+                        "agent_platform/workloads/<name>.py file and its sha256")
     if _module_editable_names(value["editable_files"]) is None:
         findings.append("baseline.module_contract.editable_files must list unique declared filenames "
                         "with workload.py plus flat source/<identifier>.py helpers, at most "
@@ -505,6 +539,10 @@ def module_contract_findings(value: Any, *, task_kind: str) -> list[str]:
         findings.append("baseline.module_contract.run_config must be a non-empty declared object")
     else:
         for key, item in sorted(run_config.items()):
+            if str(key).strip().lower() in _MODULE_REMOTE_KEYS:
+                findings.append("baseline.module_contract.run_config." + str(key)
+                                + " cannot declare a provider, endpoint, credential or remote target")
+                break
             if not isinstance(key, str) or not key.isidentifier() or type(item) not in (str, int, float, bool):
                 findings.append("baseline.module_contract.run_config." + str(key) + " must be a declared scalar")
                 break
@@ -569,34 +607,6 @@ def module_contract_sha256(contract: dict[str, Any]) -> str:
 def proposal_helper_names(contract: dict[str, Any]) -> list[str]:
     """The declared helper files (everything except the mandatory root workload.py)."""
     return [name for name in contract["editable_files"] if name != "workload.py"]
-
-
-def proposal_files_from_diff(diff: bytes, names: list[str]) -> dict[str, bytes]:
-    """Split one canonical proposal snapshot back into its exact declared files.
-
-    The split is anchored on the declared names, so an ambiguous body can never be
-    read as another file: the caller re-derives the canonical snapshot from the
-    parsed mapping and refuses anything that does not round-trip byte for byte.
-    """
-    text = diff.decode("utf-8")
-    ordered = ["workload.py"] + [name for name in names if name != "workload.py"]
-    markers = [f"FILE {name}\n" for name in ordered]
-    if not all(marker in text for marker in markers):
-        raise ResearchOutputValidationError(
-            "coder", "invalid_proposal_diff", "$.files",
-            expected_type="declared proposal file markers", actual_type="missing declared file",
-        )
-    files: dict[str, bytes] = {}
-    for index, (name, marker) in enumerate(zip(ordered, markers)):
-        start = text.index(marker) + len(marker)
-        if index + 1 < len(ordered):
-            end = text.index(markers[index + 1], start)
-            body = text[start:end]
-            body = body[:-1] if body.endswith("\n") else body
-        else:
-            body = text[start:]
-        files[name] = body.encode("utf-8")
-    return files
 
 
 def parse_research_output(role: str, text: str) -> dict[str, Any]:

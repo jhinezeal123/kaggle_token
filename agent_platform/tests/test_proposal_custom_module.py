@@ -22,7 +22,8 @@ from agent_platform.application.research_service import ResearchService
 from agent_platform.execution.bundle import create_bundle
 from agent_platform.infrastructure.persistence.research_proposal_inputs import LocalResearchProposalInputs
 from agent_platform.ports.agent_runtime import RuntimeProgress, RuntimeResult
-from agent_platform.ports.research_outputs import module_contract_sha256, normalize_module_contract
+from agent_platform.ports.research_outputs import (ResearchOutputValidationError, module_contract_findings,
+                                                  module_contract_sha256, normalize_module_contract)
 
 CSV_PATH = "agent_platform/data/custom-fixture.csv"
 CSV_BYTES = b"value\n1\n2\n3\n"
@@ -137,10 +138,11 @@ def _evaluation():
 class CustomFixtureRuntime:
     """Deterministic offline stand-in for the three research roles; counts every call."""
 
-    def __init__(self, workload: bytes, helper: bytes | None = None):
+    def __init__(self, workload: bytes, helper: bytes | None = None, extra: dict | None = None):
         self.calls: list[str] = []
         self.workload = workload
         self.helper = helper
+        self.extra = dict(extra or {})
 
     def run(self, request, progress, cancelled):
         self.calls.append(request.role)
@@ -155,6 +157,7 @@ class CustomFixtureRuntime:
             files = {"workload.py": self.workload}
             if self.helper is not None:
                 files[HELPER_NAME] = self.helper
+            files.update(self.extra)
             return RuntimeResult("prepared", files=files, session_id="custom-code")
         return RuntimeResult(json.dumps({"summary": "Code parses; no measured execution is available.",
                                          "metrics": {}, "recommendations": []}),
@@ -199,11 +202,14 @@ def _workspace_with_contract(platform, contract, *, task_kind, evaluation=None):
     return workspace, runtime, experiment
 
 
-def _submit_custom(platform, runtime, experiment, agent, *, task_kind, contract=None):
+def _submit_custom(platform, runtime, experiment, agent, *, task_kind, contract=None,
+                   proposal_inputs=None):
     # The adapter is built exactly the way the running coordinator builds it, with the
-    # default workloads root of this imported checkout and no injected override.
-    proposal_inputs = LocalResearchProposalInputs(platform.catalog.data_dir / "research",
-                                                  platform.catalog.data_dir / "datasets")
+    # default workloads root of this imported checkout and no injected override, unless
+    # a case injects its own bounded port on purpose.
+    if proposal_inputs is None:
+        proposal_inputs = LocalResearchProposalInputs(platform.catalog.data_dir / "research",
+                                                      platform.catalog.data_dir / "datasets")
     service = ResearchService(workspace_id=experiment.workspace_id,
                               workbench=runtime.workbench,
                               artifact_root=platform.catalog.data_dir / "research", runtime=agent,
@@ -278,7 +284,11 @@ def test_custom_processing_module_with_declared_helper_runs_through_real_pipelin
         _run_queued(platform, runtime, run_id)
 
     run = runtime.runs.require(run_id)
-    assert run.status.value == "SUCCEEDED", run.error_message
+    if run.status.value != "SUCCEEDED":
+        bundle = Path(runtime.workbench.execution(run_id).bundle_ref)
+        evidence = {str(path.relative_to(bundle)): path.read_text(encoding="utf-8", errors="replace")[-800:]
+                    for path in sorted(bundle.rglob("*")) if path.is_file() and path.suffix in {".log", ".err", ".json", ".txt"}}
+        raise AssertionError((run.status.value, run.error_message, evidence))
     assert run.metrics == {}
     bundle = Path(runtime.workbench.execution(run_id).bundle_ref)
     # The rendered bundle keeps the declared namespace exactly once so the module's
@@ -413,3 +423,467 @@ def test_custom_proposal_resume_is_refused_before_any_process(platform, tmp_path
         assert "cannot be resumed" in str(exc), str(exc)
     else:  # pragma: no cover - the refusal is the contract
         raise AssertionError("Custom proposal resume was not refused")
+
+
+# ---------------------------------------------------------------------------
+# Declared-contract strictness: every accepted shape is the reader's own shape
+# ---------------------------------------------------------------------------
+
+def _findings(contract):
+    """Findings are reported against the request task kind, never the contract spelling."""
+    requested = "TRAINING" if contract["task_kind"] in {"Training", "TRAINING"} else "Processing"
+    return module_contract_findings(contract, task_kind=requested)
+
+
+def test_module_contract_grammar_and_schema_strictness():
+    """A declaration is honoured exactly or refused; nothing is silently dropped."""
+    valid_processing = _contract()
+    assert _findings(valid_processing) == []
+    assert normalize_module_contract(valid_processing, task_kind="Processing")["editable_files"] == \
+        ["workload.py", HELPER_NAME]
+
+    valid_training = _contract(task_kind="Training", metric="rmse")
+    assert _findings(valid_training) == []
+    assert normalize_module_contract(valid_training, task_kind="TRAINING")["result_schema"] == {
+        "kind": "registered-training-metric", "required_artifact_kinds": ["report"]}
+
+    checkpoint = dict(valid_training, result_schema={
+        "kind": "registered-training-metric", "checkpoint_validation": "structured-record-v1"})
+    assert _findings(checkpoint) == []
+    assert normalize_module_contract(checkpoint, task_kind="TRAINING")["result_schema"] == {
+        "kind": "registered-training-metric", "required_artifact_kinds": ["checkpoint", "report"],
+        "checkpoint_validation": "structured-record-v1"}
+
+    def patched(**patch):
+        return dict(valid_processing, **patch)
+
+    def schema(**patch):
+        return dict(valid_processing["result_schema"], **patch)
+
+    types = dict(valid_processing["result_schema"]["required_payload_types"])
+    refused = [
+        # exactly one existing structural checkpoint validator spelling
+        dict(valid_training, result_schema={"kind": "registered-training-metric",
+                                            "checkpoint_validation": "structured-v1"}),
+        # no nested declaration may be silently discarded
+        dict(valid_training, result_schema={"kind": "registered-training-metric",
+                                           "required_metrics": ["rmse"]}),
+        patched(result_schema=schema(required_payload_types=dict(types, sneaky="string"))),
+        patched(result_schema=schema(required_payload_fields=["rows"])),
+        # version must be exactly the integer 1
+        patched(version=True), patched(version="1"), patched(version=2), patched(version=1.0),
+        # unknown top-level keys are refused, not ignored
+        patched(data_spec={}), patched(provider="kaggle"),
+        # task kind must match the declared recipe family
+        patched(task_kind="TRAINING"),
+        # owner run configuration cannot name a provider, endpoint or credential
+        patched(run_config=dict(valid_processing["run_config"], provider="kaggle")),
+        patched(run_config=dict(valid_processing["run_config"], model="gpt-6-luna")),
+        patched(run_config=dict(valid_processing["run_config"], api_key="secret")),
+        # dependencies are hash-pinned project-local wheels, never a remote source
+        patched(dependencies=[{"name": "tiny", "version": "1.0.0", "sha256": "a" * 64,
+                               "provider": "pypi"}]),
+        patched(dependencies=[{"name": "tiny", "version": "1.0.0", "sha256": "a" * 64,
+                               "url": "https://example.invalid/tiny.whl"}]),
+        patched(dependencies=[{"name": "tiny", "version": "1.0.0", "sha256": "a" * 64,
+                               "wheel_path": "somewhere/tiny-1.0.0-py3-none-any.whl"}]),
+        patched(dependencies=[{"name": "tiny", "version": "1.0.0", "sha256": "abcd",
+                               "wheel_path": "agent_platform/wheelhouse/tiny-1.0.0-py3-none-any.whl"}]),
+        # the helper grammar is the adapter's own grammar: flat ASCII, 1..64 characters
+        patched(editable_files=["workload.py", "source/pkg/mod.py"]),
+        patched(editable_files=["workload.py", "source/*.py"]),
+        patched(editable_files=["workload.py", "source/../evil.py"]),
+        patched(editable_files=["workload.py", "source/caf\u00e9.py"]),
+        patched(editable_files=["workload.py", "source/" + "a" * 65 + ".py"]),
+        patched(editable_files=["workload.py", "source/mod.txt"]),
+        patched(editable_files=["workload.py", "/abs/mod.py"]),
+        patched(editable_files=["workload.py", "source\\mod.py"]),
+        patched(editable_files=["workload.py", HELPER_NAME, HELPER_NAME]),
+        patched(editable_files=[]), patched(editable_files=["workload.py"] * 7),
+        # the template is one flat file directly under agent_platform/workloads
+        patched(template={"path": "agent_platform/workloads/deep/x.py", "sha256": TEMPLATE_SHA256}),
+        patched(template={"path": "agent_platform/other/x.py", "sha256": TEMPLATE_SHA256}),
+        patched(template={"path": "agent_platform/workloads/x.txt", "sha256": TEMPLATE_SHA256}),
+        patched(template={"path": TEMPLATE_PATH, "sha256": "abcd"}),
+        patched(template={"path": TEMPLATE_PATH, "sha256": TEMPLATE_SHA256, "extra": 1}),
+        patched(template=[]), patched(preflight={"enabled": True, "rows": 3, "extra": 1}),
+        patched(max_file_bytes=0), patched(max_total_bytes=10 ** 12),
+    ]
+    for contract in refused:
+        assert _findings(contract), contract
+        try:
+            normalize_module_contract(contract, task_kind=("TRAINING"
+                                                           if contract["task_kind"] in {"Training", "TRAINING"}
+                                                           else "Processing"))
+        except ResearchOutputValidationError:
+            continue
+        raise AssertionError(f"a refused contract was normalized: {contract}")
+
+    # An underscore-leading helper is adapter-valid, so it is accepted, not banned.
+    assert _findings(patched(editable_files=["workload.py", "source/_private9.py"])) == []
+
+    # The canonical digest covers every declared nested byte and excludes only itself,
+    # so a contract edited while keeping its old digest field cannot keep its identity.
+    normalized = normalize_module_contract(valid_processing, task_kind="Processing")
+    digest = normalized["contract_sha256"]
+    assert digest == module_contract_sha256(normalized) == module_contract_sha256(
+        dict(normalized, contract_sha256="0" * 64))
+    edited = json.loads(json.dumps(normalized))
+    edited["result_schema"]["required_payload_types"]["rows"] = "string"
+    assert module_contract_sha256(edited) != digest
+    try:
+        module_contract_sha256(dict(normalized, max_file_bytes=float("inf")))
+    except ValueError:
+        pass
+    else:  # pragma: no cover - the canonical digest refuses non-finite bytes
+        raise AssertionError("a non-finite contract was digestible")
+
+
+# ---------------------------------------------------------------------------
+# Owner drift after approval: refused before any run or job exists
+# ---------------------------------------------------------------------------
+
+def _refuse_approval(runtime, client, workspace_id, request_id, key, expect):
+    response = _approve(client, workspace_id, request_id, key)
+    assert response.status_code == 400, response.text
+    assert expect in response.text, response.text
+    assert runtime.runs.list(workspace_id=workspace_id) == []
+    assert runtime.jobs.dequeue(kind="run.submit", require_execution=True) is None
+
+
+def test_owner_contract_template_and_data_drift_refuse_before_any_run(platform):
+    """Contract, template and data drift after approval never reaches a launch."""
+    probe = PROJECT_ROOT / "agent_platform/workloads/zz_contract_drift_probe.py"
+    probe.write_bytes((PROJECT_ROOT / TEMPLATE_PATH).read_bytes())
+    try:
+        contract = dict(_contract(), template={
+            "path": "agent_platform/workloads/zz_contract_drift_probe.py",
+            "sha256": hashlib.sha256(probe.read_bytes()).hexdigest()})
+        workspace, runtime, experiment, service, agent, request = _prepare_custom(
+            platform, task_kind="Processing", workload=_processing_module(), helper=_helper(),
+            contract=contract)
+        with _client(platform) as client:
+            config = runtime.workbench.config()
+            runtime.workbench.save_config(dict(config, baseline={"module_contract": dict(
+                contract, max_file_bytes=131072)}))
+            _refuse_approval(runtime, client, workspace.id, request["id"], "drift-contract-1",
+                             "changed after the proposal was approved")
+            runtime.workbench.save_config(config)
+
+            probe.write_bytes(probe.read_bytes() + b"# owner edited the template\n")
+            _refuse_approval(runtime, client, workspace.id, request["id"], "drift-template-1",
+                             "template changed after the proposal was approved")
+            probe.write_bytes((PROJECT_ROOT / TEMPLATE_PATH).read_bytes())
+
+            changed_data = dict(config["data"], split="another-split")
+            runtime.workbench.save_config(dict(config, data=changed_data))
+            _refuse_approval(runtime, client, workspace.id, request["id"], "drift-data-1",
+                             "scope changed after the proposal was pinned")
+            runtime.workbench.save_config(config)
+
+            # Restored to the approved state, the same request still launches and runs.
+            response = _approve(client, workspace.id, request["id"], "drift-ok-1")
+            assert response.status_code == 202, response.text
+            run_id = response.json()["id"]
+        _run_queued(platform, runtime, run_id)
+        run = runtime.runs.require(run_id)
+        assert run.status.value == "SUCCEEDED", run.error_message
+        assert run.metrics == {}
+    finally:
+        probe.unlink(missing_ok=True)
+
+
+def test_custom_training_scope_drift_refuses_before_any_run(platform):
+    """Custom Training refuses changed data and evaluation scope, not just bytes."""
+    workspace, runtime, experiment, service, agent, request = _prepare_custom(
+        platform, task_kind="TRAINING", workload=_training_module("abs(mean - 2.0)"),
+        contract=_contract(task_kind="Training", metric="rmse"), evaluation=_evaluation())
+    with _client(platform) as client:
+        config = runtime.workbench.config()
+        runtime.workbench.save_config(dict(config, evaluation=dict(_evaluation(), seed=18)))
+        _refuse_approval(runtime, client, workspace.id, request["id"], "train-eval-drift-1",
+                         "was pinned")
+        runtime.workbench.save_config(config)
+
+        runtime.workbench.save_config(dict(config, data=dict(config["data"], split="another-split")))
+        _refuse_approval(runtime, client, workspace.id, request["id"], "train-data-drift-1",
+                         "was pinned")
+        runtime.workbench.save_config(config)
+
+        response = _approve(client, workspace.id, request["id"], "train-drift-ok-1")
+        assert response.status_code == 202, response.text
+        run_id = response.json()["id"]
+    _run_queued(platform, runtime, run_id)
+    run = runtime.runs.require(run_id)
+    assert run.status.value == "SUCCEEDED", run.error_message
+    assert run.metrics == {"rmse": 0.0}
+
+
+def test_approval_refuses_tampered_workload_and_helper_files(platform):
+    """Proposal bytes edited after validation are refused, never re-pinned."""
+    for tampered in ("workload.py", "source/features.py"):
+        workspace, runtime, experiment, service, agent, request = _prepare_custom(
+            platform, task_kind="Processing", workload=_processing_module(), helper=_helper())
+        path = platform.catalog.data_dir / "research" / request["id"] / "source" / tampered
+        assert path.is_file(), path
+        path.write_bytes(path.read_bytes() + b"# owner edited the saved proposal file\n")
+        with _client(platform) as client:
+            _refuse_approval(runtime, client, workspace.id, request["id"],
+                             f"tamper-{tampered.replace('/', '-')}", "Saved proposal")
+
+
+# ---------------------------------------------------------------------------
+# A narrow workload-only port, coder file violations and one real offline wheel
+# ---------------------------------------------------------------------------
+
+class _NarrowProposalPort:
+    """The minimum workload-only port: no helper keyword and no extra reads."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def read_proposal(self, request_id):
+        return self.inner.read_proposal(request_id)
+
+    def read_dataset(self, relative):
+        return self.inner.read_dataset(relative)
+
+    def read_workload_module(self, relative):
+        return self.inner.read_workload_module(relative)
+
+
+def _plain_processing_module() -> bytes:
+    return (_processing_module().replace(b"from source.features import total\n", b"")
+            .replace(b"total(values)", b"sum(values)"))
+
+
+def test_workload_only_custom_module_runs_through_a_narrow_port(platform):
+    """A module with no helpers never needs the helper keyword on the port at all."""
+    contract = dict(_contract(), editable_files=["workload.py"])
+    workspace, runtime, experiment = _workspace_with_contract(platform, contract,
+                                                             task_kind="Processing")
+    inner = LocalResearchProposalInputs(platform.catalog.data_dir / "research",
+                                        platform.catalog.data_dir / "datasets")
+    agent = CustomFixtureRuntime(_plain_processing_module())
+    service, request = _submit_custom(platform, runtime, experiment, agent, task_kind="Processing",
+                                      proposal_inputs=_NarrowProposalPort(inner))
+    assert request["status"] == "PENDING" and request["missing_items"] == [], request
+    done = service.run_fixture_or_authorized(request["id"])
+    assert done["status"] == "SUCCEEDED", done
+    with _client(platform) as client:
+        response = _approve(client, workspace.id, request["id"], "narrow-approve-1")
+        assert response.status_code == 202, response.text
+        run_id = response.json()["id"]
+        spec = runtime.runs.require(run_id).spec_snapshot["execution_spec"]
+        assert spec["source_files"] == [] and spec["source_hashes"] == {}
+    _run_queued(platform, runtime, run_id)
+    run = runtime.runs.require(run_id)
+    assert run.status.value == "SUCCEEDED", run.error_message
+    bundle = Path(runtime.workbench.execution(run_id).bundle_ref)
+    assert [str(path.relative_to(bundle)) for path in (bundle / "source").rglob("*")] == []
+    assert json.loads((bundle / "output" / "report.json").read_text(encoding="utf-8"))["total"] == 6
+    assert run.metrics == {}
+
+
+def _park_only(platform, *, workload, helper=None, extra=None, contract=None):
+    """A refused coder output parks the request with no run, no job and no extra role."""
+    contract = contract if contract is not None else _contract()
+    workspace, runtime, experiment = _workspace_with_contract(platform, contract,
+                                                             task_kind="Processing")
+    agent = CustomFixtureRuntime(workload, helper, extra)
+    service, request = _submit_custom(platform, runtime, experiment, agent, task_kind="Processing")
+    if request["status"] == "PENDING":
+        request = service.run_fixture_or_authorized(request["id"])
+    assert request["status"] in {"WAITING_USER", "FAILED"}, request
+    assert request.get("report") is None
+    assert runtime.runs.list(workspace_id=workspace.id) == []
+    assert runtime.jobs.dequeue(kind="run.submit", require_execution=True) is None
+    assert agent.calls == ["planner", "coder"], agent.calls
+
+
+def test_coder_file_violations_park_the_request_before_any_run(platform):
+    """Undeclared, missing, oversize and non-text coder files never reach a run."""
+    _park_only(platform, workload=_processing_module())                      # missing helper
+    _park_only(platform, workload=_plain_processing_module(), helper=_helper(),
+               extra={"source/undeclared.py": b"VALUE = 1\n"})               # undeclared helper
+    _park_only(platform, workload=b"# padding\n" * 40_000)                   # oversize workload
+    _park_only(platform, workload=b"\xff\xfe\x00\x01not source")             # non-text workload
+
+
+def _build_probe_wheel(directory: Path) -> Path:
+    """One tiny, real, project-local wheel built here and installed offline by pip."""
+    import base64
+    import zipfile
+    directory.mkdir(parents=True, exist_ok=True)
+    wheel = directory / "ailab_probe-0.0.1-py3-none-any.whl"
+    dist = "ailab_probe-0.0.1.dist-info"
+    entries = {
+        "ailab_probe.py": b"PROBE_VALUE = 42\n",
+        dist + "/METADATA": b"Metadata-Version: 2.1\nName: ailab-probe\nVersion: 0.0.1\n\n",
+        dist + "/WHEEL": b"Wheel-Version: 1.0\nGenerator: ailab-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    }
+    rows = [f"{name},sha256={base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b'=').decode()},"
+            f"{len(data)}" for name, data in entries.items()]
+    rows.append(dist + "/RECORD,,")
+    with zipfile.ZipFile(wheel, "w") as archive:
+        for name, data in entries.items():
+            archive.writestr(name, data)
+        archive.writestr(dist + "/RECORD", ("\n".join(rows) + "\n").encode("utf-8"))
+    return wheel
+
+
+def test_pinned_project_local_wheel_is_installed_offline_and_imported(platform):
+    """The declared dependency is a real wheel, really installed offline, really imported."""
+    wheel_dir = PROJECT_ROOT / "agent_platform" / "wheelhouse"
+    wheel = _build_probe_wheel(wheel_dir)
+    try:
+        dependencies = [{"name": "ailab-probe", "version": "0.0.1",
+                         "wheel_path": "agent_platform/wheelhouse/" + wheel.name,
+                         "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest()}]
+        module = (_processing_module().replace(b"import csv, json\n", b"import csv, json\nimport ailab_probe\n")
+                  .replace(b'{"task_subtype": "Processing", "total": total(values)}',
+                           b'{"task_subtype": "Processing", "total": total(values),'
+                           b' "probe": ailab_probe.PROBE_VALUE}'))
+        workspace, runtime, experiment, service, agent, request = _prepare_custom(
+            platform, task_kind="Processing", workload=module, helper=_helper(),
+            contract=dict(_contract(), dependencies=dependencies))
+        with _client(platform) as client:
+            response = _approve(client, workspace.id, request["id"], "wheel-approve-1")
+            assert response.status_code == 202, response.text
+            run_id = response.json()["id"]
+            spec = runtime.runs.require(run_id).spec_snapshot["execution_spec"]
+            assert spec["dependencies"] == dependencies
+        _run_queued(platform, runtime, run_id)
+        run = runtime.runs.require(run_id)
+        assert run.status.value == "SUCCEEDED", run.error_message
+        bundle = Path(runtime.workbench.execution(run_id).bundle_ref)
+        assert (bundle / "wheelhouse" / wheel.name).read_bytes() == wheel.read_bytes()
+        report = json.loads((bundle / "output" / "report.json").read_text(encoding="utf-8"))
+        assert report["probe"] == 42 and report["total"] == 6
+    finally:
+        wheel.unlink(missing_ok=True)
+        if wheel_dir.is_dir() and not any(wheel_dir.iterdir()):
+            wheel_dir.rmdir()
+
+
+# ---------------------------------------------------------------------------
+# Post-launch integrity, resume refusal and the comparison boundary
+# ---------------------------------------------------------------------------
+
+def _reports(runtime, workspace, evidence=None):
+    from agent_platform.application.research_execution_reports import ResearchExecutionReports
+    return ResearchExecutionReports(workspace.id, runtime.workbench, runtime.run_repository,
+                                    evidence if evidence is not None else runtime.workbench)
+
+
+class _MissingArtifactEvidence:
+    """The same collected evidence with one run's artifact rows withheld.
+
+    The collected rows are durable, so a file deleted on disk after the fact does not
+    change what was collected; withholding the row here is how a genuinely missing
+    collected artifact is presented to the same verifier.
+    """
+
+    def __init__(self, inner, run_id):
+        self.inner, self.run_id = inner, run_id
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def artifacts(self, run_id, offset, limit):
+        if run_id == self.run_id:
+            return []
+        return self.inner.artifacts(run_id, offset, limit)
+
+
+def test_post_launch_tampering_is_never_measured(platform):
+    """A missing artifact, a changed contract or a bad metric is never a score."""
+    from dataclasses import replace
+
+    workspace, runtime, experiment, service, agent, request = _prepare_custom(
+        platform, task_kind="TRAINING", workload=_training_module("abs(mean - 2.0)"),
+        contract=_contract(task_kind="Training", metric="rmse"), evaluation=_evaluation())
+    with _client(platform) as client:
+        response = _approve(client, workspace.id, request["id"], "integrity-approve-1")
+        assert response.status_code == 202, response.text
+        run_id = response.json()["id"]
+    _run_queued(platform, runtime, run_id)
+    run = runtime.runs.require(run_id)
+    assert run.status.value == "SUCCEEDED", run.error_message
+    reports = _reports(runtime, workspace)
+    assert reports.build(request["id"])["attempts"][0]["measured"] is True
+
+    # 1. A required collected artifact that is not there is never a measurement.
+    withheld = _reports(runtime, workspace, _MissingArtifactEvidence(runtime.workbench, run_id))
+    missing = withheld._verify(run)
+    assert missing.metric is None and missing.reasons
+    assert missing.missing, missing.missing
+
+    # 2. A malformed, non-finite, out-of-range or mismatching persisted metric is never
+    #    a measurement, and neither is a claim without its frozen evaluation entry.
+    for bad in ({"rmse": float("inf")}, {"rmse": float("nan")}, {"rmse": 10 ** 400},
+                {"rmse": "0.0"}, {"rmse": True}, {}):
+        verification = reports._verify(replace(run, metrics=dict(bad)))
+        assert verification.metric is None, (bad, verification.metric)
+        assert verification.reasons, bad
+
+    # 3. A contract edited inside the frozen spec while keeping its old digest field is
+    #    refused by the recomputed canonical digest, and is never an approved attempt.
+    snapshot = json.loads(json.dumps(run.spec_snapshot))
+    snapshot["execution_spec"]["module_contract"]["max_file_bytes"] = 131072
+    edited = replace(run, spec_snapshot=snapshot)
+    assert "module_contract_pin_mismatch" in reports._verify(edited).reasons
+    from agent_platform.application.research_execution_reports import _approved_attempt
+    frozen = runtime.workbench.get_request(workspace.id, request["id"])
+    assert _approved_attempt(run, frozen, request["id"], workspace.id) is True
+    assert _approved_attempt(edited, frozen, request["id"], workspace.id) is False
+
+
+def test_custom_training_resume_is_refused_without_creating_anything(platform):
+    """A custom module run refuses resume through the real API and creates nothing."""
+    workspace, runtime, experiment, service, agent, request = _prepare_custom(
+        platform, task_kind="TRAINING", workload=_training_module("abs(mean - 2.0)"),
+        contract=_contract(task_kind="Training", metric="rmse"), evaluation=_evaluation())
+    with _client(platform) as client:
+        response = _approve(client, workspace.id, request["id"], "resume-approve-1")
+        assert response.status_code == 202, response.text
+        run_id = response.json()["id"]
+    _run_queued(platform, runtime, run_id)
+    assert runtime.runs.require(run_id).status.value == "SUCCEEDED"
+    before = {run.id for run in runtime.runs.list(workspace_id=workspace.id)}
+    with _client(platform) as client:
+        response = client.post(f"/v1/workspaces/{workspace.id}/runs/{run_id}/resume",
+                               json={"additional_steps": 1},
+                               headers={"Idempotency-Key": "custom-resume-1"})
+    assert response.status_code in {400, 409}, response.text
+    # The honest refusal: only the bounded synthetic contract may resume at all.
+    assert "resume" in response.text, response.text
+    assert "synthetic" in response.text or "cannot be resumed" in response.text, response.text
+    assert {run.id for run in runtime.runs.list(workspace_id=workspace.id)} == before
+    assert runtime.jobs.dequeue(kind="run.submit", require_execution=True) is None
+
+
+def test_custom_operands_are_never_compared(platform):
+    """Two measured custom runs in one workspace still produce no comparison verdict."""
+    contract = _contract(task_kind="Training", metric="rmse")
+    workspace, runtime, experiment = _workspace_with_contract(platform, contract,
+                                                             task_kind="TRAINING",
+                                                             evaluation=_evaluation())
+    run_ids, request_ids = [], []
+    for index in range(2):
+        agent = CustomFixtureRuntime(_training_module("abs(mean - 2.0)"))
+        service, request = _submit_custom(platform, runtime, experiment, agent, task_kind="TRAINING")
+        assert request["status"] == "PENDING" and request["missing_items"] == [], request
+        done = service.run_fixture_or_authorized(request["id"])
+        assert done["status"] == "SUCCEEDED", done
+        request_ids.append(request["id"])
+        with _client(platform) as client:
+            response = _approve(client, workspace.id, request["id"], f"compare-{index}-approve")
+            assert response.status_code == 202, response.text
+            run_ids.append(response.json()["id"])
+        _run_queued(platform, runtime, run_ids[-1])
+        assert runtime.runs.require(run_ids[-1]).status.value == "SUCCEEDED"
+    report = _reports(runtime, workspace).build(request_ids[0], reference_run_id=run_ids[1])
+    assert report["comparison"]["state"] == "no_comparable_attempt", report["comparison"]
+    assert report["attempts"][0]["comparison"]["state"] == "not_comparable"
+    assert report["attempts"][0]["measured"] is True

@@ -13,7 +13,7 @@ from urllib.parse import parse_qsl, urlsplit
 from agent_platform.ports.agent_runtime import AgentRuntime, RuntimeCancelled, RuntimePermissionRequired, RuntimeProgress, RuntimeRequest
 from agent_platform.ports.research_outputs import (EDITABLE_WORKLOAD_RUNNER_REFERENCE, TRAINING_WORKLOAD_RUNNER_REFERENCE,
     ResearchOutputValidationError, module_contract_findings, module_contract_sha256, normalize_module_contract,
-    parse_research_output, proposal_files_from_diff, proposal_helper_names, research_role_instruction,
+    parse_research_output, proposal_helper_names, research_role_instruction,
     validate_editable_workload_files)
 from agent_platform.ports.research_proposals import ResearchProposalInputs, canonical_proposal_diff
 from agent_platform.ports.errors import PermissionDeniedError
@@ -181,6 +181,12 @@ class ResearchService:
         if report.get("official_score") not in (None, False):
             raise ValueError("Processing proposal report cannot claim an official score")
         contract=request.get("module_contract") if isinstance(request.get("module_contract"),dict) else None
+        if contract is not None:
+            self._assert_custom_contract_current(request,contract,current,"Processing")
+            drifted=self._custom_scope_drift(current_data,data_spec,current.get("evaluation"),request.get("evaluation"))
+            if drifted:
+                raise ValueError("Owner-declared Processing scope changed after the proposal was pinned: "
+                                 +", ".join(drifted[:5]))
         declared_files=list(contract["editable_files"]) if contract is not None else ["workload.py"]
         if sorted(request.get("files") or []) != sorted(declared_files):
             raise ValueError("Processing proposal must contain exactly its declared editable files")
@@ -342,6 +348,12 @@ class ResearchService:
             version = current_data.get("version")
             if version is not None and version not in {data_spec["sha256"], "sha256:" + data_spec["sha256"]}:
                 raise ValueError("Custom Training proposal dataset version is not pinned")
+            self._assert_custom_contract_current(request,contract,current,"TRAINING")
+            drifted=self._custom_scope_drift(current_data,data_spec,current.get("evaluation"),
+                                             request.get("evaluation"))
+            if drifted:
+                raise ValueError("Owner-declared Training scope changed after the proposal was pinned: "
+                                 +", ".join(drifted[:5]))
         if contract is None and current_data != data_spec:
             raise ValueError("Workspace data scope changed after the Training proposal was pinned")
         if request.get("context_sha256") != self._training_context_hash(request):
@@ -411,7 +423,8 @@ class ResearchService:
         custom = contract is not None
         data_digest = data_spec["sha256"] if custom else None
         custom_schema = {} if not custom else {
-            "kind": "registered-training-metric", "required_artifact_kinds": ["report"],
+            "kind": "registered-training-metric",
+            "required_artifact_kinds": list(contract["result_schema"]["required_artifact_kinds"]),
             **({"checkpoint_validation": contract["result_schema"]["checkpoint_validation"]}
                if contract["result_schema"].get("checkpoint_validation") else {}),
         }
@@ -466,6 +479,47 @@ class ResearchService:
     def selects_authorized_runtime(self, agent_profile, runtime_kind):
         """True when a submission would launch the configured local agent CLI."""
         return agent_profile==self.authorized_profile and self.runtime is not None and runtime_kind=="cli"
+
+    def _assert_custom_contract_current(self, request, contract, current, task_kind):
+        """Refuse owner drift between the approved request and the live workspace.
+
+        The saved contract is re-digested from its own bytes, the live baseline contract
+        is re-validated and re-normalized, and the declared owner template is re-read
+        through the same port. Any difference refuses the launch instead of silently
+        re-pinning a changed owner intent.
+        """
+        digest=module_contract_sha256(contract)
+        if digest!=contract.get("contract_sha256") or digest!=request.get("module_contract_sha256"):
+            raise ValueError("Saved module contract digest no longer matches its own declared bytes")
+        baseline=current.get("baseline") if isinstance(current.get("baseline"),dict) else {}
+        if "module_contract" not in baseline:
+            raise ValueError("Workspace baseline no longer declares the approved module contract")
+        live_findings=module_contract_findings(baseline.get("module_contract"),task_kind=task_kind)
+        if live_findings:
+            raise ValueError("Workspace module contract is no longer valid: "+live_findings[0])
+        live=normalize_module_contract(baseline["module_contract"],task_kind=task_kind)
+        if module_contract_sha256(live)!=digest:
+            raise ValueError("Workspace module contract changed after the proposal was approved")
+        reader=getattr(self.proposal_inputs,"read_workload_module",None)
+        if not callable(reader):
+            raise ValueError("The configured proposal input port cannot read the declared owner template")
+        try:
+            template_bytes=reader(contract["template"]["path"])
+        except (ValueError,OSError) as exc:
+            raise ValueError("Declared owner template is not readable") from exc
+        if hashlib.sha256(template_bytes).hexdigest()!=contract["template"]["sha256"]:
+            raise ValueError("Declared owner template changed after the proposal was approved")
+
+    @staticmethod
+    def _custom_scope_drift(current_data, data_spec, current_evaluation, approved_evaluation):
+        """Owner-declared scope keys that changed after approval, as refusal names."""
+        drifted=[key for key in sorted(set(current_data)&set(data_spec))
+                 if current_data[key]!=data_spec[key]]
+        live=current_evaluation if isinstance(current_evaluation,dict) else {}
+        approved=approved_evaluation if isinstance(approved_evaluation,dict) else {}
+        drifted+=["evaluation."+key for key in sorted(set(live)|set(approved))
+                  if live.get(key)!=approved.get(key)]
+        return drifted
 
     def submit(self, actor_id: str, text: str, task_kind: str, agent_profile: str = "", *,
                runtime_kind: str = "", endpoint: str = "", credential_env: str = "",
@@ -569,7 +623,7 @@ class ResearchService:
         details={"runtime_kind":runtime_kind,"model_endpoint":endpoint,"credential_env_name":credential_env,
                  "budget":budget or {},"autonomy":autonomy,"baseline_id":baseline,"data_spec":data,
                  "evaluation":None if processing else eval_spec,"metrics_allowed":not processing,
-                 "context_sha256":context_sha,"missing_items":(missing+contract_findings),
+                 "context_sha256":context_sha,"missing_items":list(missing),
                  "module_contract":contract,
                  "module_contract_sha256":(contract or {}).get("contract_sha256"),
                  "comparability":"UNVERIFIED","report":None}

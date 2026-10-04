@@ -33,6 +33,7 @@ from agent_platform.domain.entities import Run
 from agent_platform.domain.enums import RunStatus
 from agent_platform.ports.errors import NotFoundError
 from agent_platform.ports.repositories import RunRepository, research_proposal_request_id
+from agent_platform.ports.research_outputs import module_contract_sha256
 from agent_platform.ports.workbench import RunEvidenceStore
 
 DEFAULT_LIMIT = 25
@@ -87,6 +88,18 @@ def _text(value: Any) -> str | None:
 
 def _digest(value: Any) -> str | None:
     return value if isinstance(value, str) and _DIGEST.fullmatch(value) else None
+
+
+def _recomputed_contract_digest(contract: dict[str, Any]) -> str | None:
+    """The canonical owner-contract digest recomputed from the carried bytes.
+
+    A malformed or non-finite contract is reported as an unmeasured reason by the
+    caller instead of raising out of the report path.
+    """
+    try:
+        return module_contract_sha256(contract)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _finite(value: Any) -> float | None:
@@ -219,10 +232,15 @@ def _approved_attempt(run: Run, request: dict[str, Any], request_id: str, worksp
         return False
     contract = _mapping(spec.get("module_contract"))
     if contract:
-        # The approved custom contract must still be the exact one the frozen spec
-        # carries: a re-pointed or edited owner contract is never an approved attempt.
-        if (_digest(contract.get("contract_sha256")) is None
-                or spec.get("module_contract_sha256") != contract.get("contract_sha256")
+        # The approved custom contract must still be the exact one the frozen spec and
+        # the persisted request carry: the digest is recomputed from the carried bytes,
+        # so a re-pointed or edited owner contract is never an approved attempt.
+        recomputed = _recomputed_contract_digest(contract)
+        if (recomputed is None
+                or _digest(contract.get("contract_sha256")) != recomputed
+                or spec.get("module_contract_sha256") != recomputed
+                or _mapping(request.get("module_contract")) != contract
+                or (request.get("module_contract_sha256") not in (None, recomputed))
                 or contract.get("editable_files") is None
                 or contract.get("task_kind") != ("TRAINING" if spec.get("notebook_type") == "TRAINING"
                                                  else "Processing")):
@@ -384,10 +402,14 @@ class ResearchExecutionReports:
             reasons.append("run_records_a_failure_message")
         contract_pins = _mapping(spec.get("module_contract"))
         if contract_pins:
-            # The declared owner contract is part of the frozen proof: an attempt whose
-            # spec no longer carries the exact approved contract digest is unmeasured.
-            if (_digest(contract_pins.get("contract_sha256")) is None
-                    or spec.get("module_contract_sha256") != contract_pins.get("contract_sha256")):
+            # The declared owner contract is part of the frozen proof: the digest is
+            # recomputed from the contract bytes actually carried by the frozen spec and
+            # must equal both stored pins, so editing a contract while keeping its old
+            # digest fields is still unmeasured rather than silently trusted.
+            recomputed = _recomputed_contract_digest(contract_pins)
+            if (recomputed is None
+                    or _digest(contract_pins.get("contract_sha256")) != recomputed
+                    or spec.get("module_contract_sha256") != recomputed):
                 reasons.append("module_contract_pin_mismatch")
         if contract == "registered_training_metric" and not claim_is_registered:
             reasons.append("persisted_metric_claim_mismatches_frozen_evaluation")
@@ -518,6 +540,13 @@ class ResearchExecutionReports:
             # score is not evidence that the comparison could execute.
             return {"state": "not_comparable", "reference_run_id": reference.id, "verdict": None,
                     "reason": "Both attempts need a measured score corroborated by their collected evidence before any verdict."}
+        if (_mapping(verification.spec.get("module_contract"))
+                or _mapping(reference_verification.spec.get("module_contract"))):
+            # Owner-declared module code is not the released baseline, so two runs from
+            # it are never presented as comparable even when both scores were measured.
+            return {"state": "not_comparable", "reference_run_id": reference.id, "verdict": None,
+                    "reason": "An owner-declared module contract is never comparable: the measured score "
+                              "comes from owner code, not from the released baseline recipe."}
         # Existing pure comparison of two persisted run snapshots.
         return {"state": "verdict", "reference_run_id": reference.id, "reason": None,
                 "verdict": compare_runs(run, reference)}
