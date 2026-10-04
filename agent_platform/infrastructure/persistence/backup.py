@@ -18,7 +18,7 @@ from .schema import (
     known_workspace_version, migrate_catalog, migrate_workspace,
 )
 from .session import connect, transaction
-from ..kaggle_gate import policy_is_valid, safe_identity
+from ..kaggle_gate import custom_policy_is_valid, policy_is_valid, safe_identity
 
 
 _FORMAT = "agent-platform-local-backup"
@@ -34,6 +34,7 @@ _ACTIVE_RUN_STATES = {"PENDING", "QUEUED", "STARTING", "RUNNING", "CANCEL_REQUES
 # package journal, so these paths are archived by name and verified by content.
 _KAGGLE_STATE_FILES = (
     ("kaggle-smoke-policy.json", "kaggle_policy"),
+    ("kaggle-custom-policy.json", "kaggle_custom_policy"),
     ("kaggle-verified-identity.json", "kaggle_identity"),
     ("kaggle-runtime-profile.json", "kaggle_runtime_profile"),
 )
@@ -45,6 +46,14 @@ _KAGGLE_PACKAGE_FILES = (
 _KAGGLE_STATE_KINDS = dict(_KAGGLE_STATE_FILES)
 _KAGGLE_PACKAGE_KINDS = dict(_KAGGLE_PACKAGE_FILES)
 _KAGGLE_RESERVATIONS = "kaggle-smoke-reservations"
+_KAGGLE_CUSTOM_RESERVATIONS = "kaggle-custom-reservations"
+# Each reservation directory keeps its own filename contract and its own record kind,
+# so a restored custom allowance preserves exactly the custom spend it recorded and
+# can never be confused with the separate smoke allowance.
+_RESERVATION_ROOTS = {
+    _KAGGLE_RESERVATIONS: frozenset({"smoke", "runtime_probe"}),
+    _KAGGLE_CUSTOM_RESERVATIONS: frozenset({"custom"}),
+}
 _KAGGLE_PACKAGES = "kaggle-packages"
 # Written locks and partial writes are transient platform files, never state.
 _KAGGLE_TRANSIENT_SUFFIXES = (".lock", ".tmp")
@@ -230,6 +239,11 @@ class LocalBackup:
                     "retained_limits": policy_state["limits"],
                     "reservations_preserved": kaggle_state["reservations"],
                     "packages_preserved": kaggle_state["packages"],
+                    "custom_policy_present": policy_state["custom_policy_present"],
+                    "custom_policy_enabled": kaggle_state["custom_policy_enabled"],
+                    "custom_policy_changed_fields": policy_state["custom_policy_changed_fields"],
+                    "custom_retained_limits": policy_state["custom_limits"],
+                    "custom_reservations_preserved": kaggle_state["custom_reservations"],
                     "journals_rebased": journals,
                 },
             }
@@ -504,25 +518,27 @@ class LocalBackup:
         return records
 
     def _reservation_records(self, source: Path, stage: Path) -> list[dict]:
-        root = source / _KAGGLE_RESERVATIONS
-        if not root.exists():
-            return []
-        self._reject_link(root, "local Kaggle reservation directory")
-        if not root.is_dir():
-            raise ValueError("Local Kaggle reservation state must be a directory")
         records = []
-        for entry in sorted(os.scandir(root), key=lambda item: item.name):
-            if entry.name.endswith(_KAGGLE_TRANSIENT_SUFFIXES):
+        for root_name, kinds in _RESERVATION_ROOTS.items():
+            root = source / root_name
+            if not root.exists():
                 continue
-            path = Path(entry.path)
-            self._reject_link(path, "local Kaggle reservation")
-            if not entry.is_file(follow_symlinks=False):
-                raise ValueError(f"Local Kaggle reservation state has a non-file entry: {entry.name}")
-            if not _RESERVATION_FILE.fullmatch(entry.name):
-                raise ValueError(f"Unexpected file in the local Kaggle reservation directory: {entry.name}")
-            relative = f"{_KAGGLE_RESERVATIONS}/{entry.name}"
-            copied = self._copy_file(path, stage, relative)
-            records.append(self._file_record(copied, relative, "kaggle_reservation"))
+            self._reject_link(root, f"local Kaggle reservation directory {root_name}")
+            if not root.is_dir():
+                raise ValueError("Local Kaggle reservation state must be a directory")
+            for entry in sorted(os.scandir(root), key=lambda item: item.name):
+                if entry.name.endswith(_KAGGLE_TRANSIENT_SUFFIXES):
+                    continue
+                path = Path(entry.path)
+                self._reject_link(path, "local Kaggle reservation")
+                if not entry.is_file(follow_symlinks=False):
+                    raise ValueError(f"Local Kaggle reservation state has a non-file entry: {entry.name}")
+                if not _RESERVATION_FILE.fullmatch(entry.name):
+                    raise ValueError(f"Unexpected file in the local Kaggle reservation directory: {entry.name}")
+                self._verify_reservation(path, entry.name, kinds)
+                relative = f"{root_name}/{entry.name}"
+                copied = self._copy_file(path, stage, relative)
+                records.append(self._file_record(copied, relative, "kaggle_reservation"))
         return records
 
     def _package_records(self, source: Path, stage: Path) -> list[dict]:
@@ -556,6 +572,8 @@ class LocalBackup:
     def _verify_operational_state(self, data_dir: Path, *, required_root: Path | None = None) -> dict:
         """Validate the known local Kaggle state; damaged, unexpected or escaped state is refused."""
         state = {"policy_present": False, "policy_enabled": False, "max_runs": None,
+                 "custom_policy_present": False, "custom_policy_enabled": False,
+                 "custom_max_runs": None, "custom_reservations": 0,
                  "reservations": 0, "packages": 0}
         policy_path = data_dir / "kaggle-smoke-policy.json"
         if policy_path.exists():
@@ -566,20 +584,34 @@ class LocalBackup:
             state["policy_present"] = True
             state["policy_enabled"] = bool(policy["enabled"])
             state["max_runs"] = policy["max_runs"]
+        custom_path = data_dir / "kaggle-custom-policy.json"
+        if custom_path.exists():
+            self._regular_file(custom_path, "local Kaggle custom policy")
+            custom = self._json_object(custom_path.read_text(encoding="utf-8"), "local Kaggle custom policy")
+            if not custom_policy_is_valid(custom):
+                raise ValueError("Local Kaggle custom policy is invalid")
+            state["custom_policy_present"] = True
+            state["custom_policy_enabled"] = bool(custom["enabled"])
+            state["custom_max_runs"] = custom["max_runs"]
         for name in ("kaggle-verified-identity.json", "kaggle-runtime-profile.json"):
             path = data_dir / name
             if path.exists():
                 self._regular_file(path, f"local Kaggle state {name}")
                 self._json_object(path.read_text(encoding="utf-8"), f"local Kaggle state {name}")
-        reservations_root = data_dir / _KAGGLE_RESERVATIONS
-        if reservations_root.is_dir():
+        for root_name, kinds in _RESERVATION_ROOTS.items():
+            reservations_root = data_dir / root_name
+            if not reservations_root.is_dir():
+                continue
             for entry in sorted(os.scandir(reservations_root), key=lambda item: item.name):
                 if entry.name.endswith(_KAGGLE_TRANSIENT_SUFFIXES):
                     continue
                 if not _RESERVATION_FILE.fullmatch(entry.name):
                     raise ValueError(f"Unexpected file in the local Kaggle reservation directory: {entry.name}")
-                self._verify_reservation(Path(entry.path), entry.name)
-                state["reservations"] += 1
+                self._verify_reservation(Path(entry.path), entry.name, kinds)
+                if root_name == _KAGGLE_CUSTOM_RESERVATIONS:
+                    state["custom_reservations"] += 1
+                else:
+                    state["reservations"] += 1
         packages_root = data_dir / _KAGGLE_PACKAGES
         if packages_root.is_dir():
             for attempt in sorted(os.scandir(packages_root), key=lambda item: item.name):
@@ -591,7 +623,7 @@ class LocalBackup:
                 state["packages"] += 1
         return state
 
-    def _verify_reservation(self, path: Path, name: str) -> dict:
+    def _verify_reservation(self, path: Path, name: str, kinds: frozenset[str] | None = None) -> dict:
         """A reservation keeps the gate's exact filename contract: it is the spent allowance."""
         self._regular_file(path, f"local Kaggle reservation {name}")
         match = _RESERVATION_FILE.fullmatch(name)
@@ -599,7 +631,7 @@ class LocalBackup:
         account_ref = record.get("account_ref")
         run_id = record.get("run_id")
         if (match is None or record.get("policy_version") != 1
-                or record.get("kind") not in {"smoke", "runtime_probe"}
+                or record.get("kind") not in (kinds or frozenset({"smoke", "runtime_probe"}))
                 or not safe_identity(account_ref) or not isinstance(run_id, str)
                 or not _RUN_ID.fullmatch(run_id) or run_id != match.group(2)
                 or hashlib.sha256(account_ref.encode()).hexdigest() != match.group(1)):
@@ -689,22 +721,40 @@ class LocalBackup:
 
     def _disable_staged_policy(self, data_dir: Path) -> dict:
         """Clear only the launch flags of a restored policy, keeping every recorded limit."""
+        result = {"policy_present": False, "policy_changed_fields": [], "limits": None,
+                  "custom_policy_present": False, "custom_policy_changed_fields": [],
+                  "custom_limits": None}
         path = data_dir / "kaggle-smoke-policy.json"
-        if not path.exists():
-            return {"policy_present": False, "policy_changed_fields": [], "limits": None}
-        policy = self._json_object(path.read_text(encoding="utf-8"), "restored Kaggle smoke policy")
-        if not policy_is_valid(policy):
-            raise ValueError("Restored Kaggle smoke policy is invalid")
-        limits = {key: policy.get(key) for key in (
-            "account_ref", "username", "max_runs", "max_runtime_seconds", "max_package_bytes",
-            "target_python", "accelerator", "data_scope")}
-        policy["enabled"] = False
-        policy["launch_authorized"] = False
-        if not policy_is_valid(policy):
-            raise ValueError("Restored Kaggle smoke policy cannot be disabled without changing its limits")
-        path.write_text(json.dumps(policy, sort_keys=True, indent=2), encoding="utf-8")
-        return {"policy_present": True, "policy_changed_fields": ["enabled", "launch_authorized"],
-                "limits": limits}
+        if path.exists():
+            policy = self._json_object(path.read_text(encoding="utf-8"), "restored Kaggle smoke policy")
+            if not policy_is_valid(policy):
+                raise ValueError("Restored Kaggle smoke policy is invalid")
+            result["limits"] = {key: policy.get(key) for key in (
+                "account_ref", "username", "max_runs", "max_runtime_seconds", "max_package_bytes",
+                "target_python", "accelerator", "data_scope")}
+            policy["enabled"] = False
+            policy["launch_authorized"] = False
+            if not policy_is_valid(policy):
+                raise ValueError("Restored Kaggle smoke policy cannot be disabled without changing its limits")
+            path.write_text(json.dumps(policy, sort_keys=True, indent=2), encoding="utf-8")
+            result.update(policy_present=True, policy_changed_fields=["enabled", "launch_authorized"])
+        custom_path = data_dir / "kaggle-custom-policy.json"
+        if custom_path.exists():
+            custom = self._json_object(custom_path.read_text(encoding="utf-8"), "restored Kaggle custom policy")
+            if not custom_policy_is_valid(custom):
+                raise ValueError("Restored Kaggle custom policy is invalid")
+            result["custom_limits"] = {key: custom.get(key) for key in (
+                "account_ref", "username", "max_runs", "max_runtime_seconds", "max_package_bytes",
+                "max_input_bytes", "max_output_bytes", "target_python", "accelerator", "data_scope",
+                "allowed_recipes", "allowed_competitions", "allowed_datasets")}
+            custom["enabled"] = False
+            custom["launch_authorized"] = False
+            if not custom_policy_is_valid(custom):
+                raise ValueError("Restored Kaggle custom policy cannot be disabled without changing its limits")
+            custom_path.write_text(json.dumps(custom, sort_keys=True, indent=2), encoding="utf-8")
+            result.update(custom_policy_present=True,
+                          custom_policy_changed_fields=["enabled", "launch_authorized"])
+        return result
 
     def _rebase_kaggle_journals(self, data_dir: Path, target: Path) -> list[dict]:
         """Rebind the two known local path fields of each copied package journal, then reseal it."""
@@ -824,7 +874,7 @@ class LocalBackup:
                 valid = kind == "research_artifact" and parts[1] in request_ids
             elif relative in _KAGGLE_STATE_KINDS:
                 valid = kind == _KAGGLE_STATE_KINDS[relative]
-            elif len(parts) == 2 and parts[0] == _KAGGLE_RESERVATIONS:
+            elif len(parts) == 2 and parts[0] in _RESERVATION_ROOTS:
                 valid = kind == "kaggle_reservation" and bool(_RESERVATION_FILE.fullmatch(parts[1]))
             elif len(parts) == 3 and parts[0] == _KAGGLE_PACKAGES and _ATTEMPT_ID.fullmatch(parts[1]):
                 valid = kind == _KAGGLE_PACKAGE_KINDS.get(parts[2], "")

@@ -115,16 +115,26 @@ custom_policy_digest(value) -> str             # module level
    custom bundle while the document is missing, disabled or edited, and
    `submit()` refuses a document whose digest differs from the intent's pin.
 
-## Known gap to decide later (reported, not changed here)
+## Local backup and restore
 
-`agent_platform/infrastructure/persistence/backup.py` archives the exact smoke
-state only (`_KAGGLE_STATE_FILES`, `_KAGGLE_RESERVATIONS`, `_KAGGLE_PACKAGES`).
-`kaggle-custom-policy.json` and `kaggle-custom-reservations/` are therefore
-neither archived nor refused: a restore would silently return the custom
-allowance to unused. Extending that allow-list, and deciding whether a restore
-must disable the custom document the way `_disable_staged_policy` disables the
-smoke one, is a separate change with its own review - the custom document is
-deliberately not absorbed into the G1 staged-policy rewrite.
+The custom allowance is archived state, not free-form data-directory content.
+`agent_platform/infrastructure/persistence/backup.py` now covers it in the same
+exact-state allow-list as the smoke allowance:
+
+* `kaggle-custom-policy.json` is archived under kind `kaggle_custom_policy` and
+  validated with the gate's own `custom_policy_is_valid`; an invalid, unrecognized
+  or credential-shaped document is refused before anything is published.
+* `kaggle-custom-reservations/` is archived with kind `kaggle_reservation`, and each
+  record must keep the gate's filename contract, belong to the directory it sits in
+  (`kind: "custom"` only there) and match its account/run identity. Traversal,
+  symbolic links, unknown record kinds and unmanifested files are still refused.
+
+A restore preserves the exact custom spend (one spent run restores as one spent run),
+the recorded digests and every limit, then clears both launch flags of each restored
+document - `enabled` and `launch_authorized` - exactly as it already does for G1, so a
+restored directory is never launchable on its own. The smoke allowance keeps its own
+separate counter and flag report; an archive written before this change, without any
+custom state, still restores with the custom allowance reported as absent and disabled.
 
 ## Verification
 

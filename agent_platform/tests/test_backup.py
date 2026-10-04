@@ -14,7 +14,7 @@ import pytest
 from agent_platform.apps.bootstrap import Platform
 from agent_platform.apps.settings import Settings
 from agent_platform.domain.enums import RunStatus
-from agent_platform.infrastructure.kaggle_gate import KaggleLaunchGate
+from agent_platform.infrastructure.kaggle_gate import KaggleLaunchGate, custom_policy_is_valid
 from agent_platform.infrastructure.kaggle_notebook_env import KaggleNotebookEnv
 from agent_platform.infrastructure.persistence import backup as backup_module
 from agent_platform.infrastructure.persistence.backup import LocalBackup
@@ -677,6 +677,95 @@ def _add_kaggle_state(source, *, max_runs=1, enabled=True):
             "attempt_root": attempt_root, "manifest_sha256": manifest_sha}
 
 
+def _add_custom_kaggle_state(source, *, max_runs=1, enabled=True):
+    """Attach a genuine-shape custom allowance: its own policy document and one spent run."""
+    data_dir = source["data_dir"]
+    run_id = source["run"].id
+    account_ref = "25520221_access_token.txt"
+    username = "cnghunhtrung"
+    policy = {
+        "version": 1, "enabled": enabled, "launch_authorized": enabled, "account_ref": account_ref,
+        "username": username, "private": True, "target_python": "3.13.15", "accelerator": "CPU",
+        "data_scope": "embedded-pinned-file", "max_runs": max_runs, "max_runtime_seconds": 1800,
+        "max_package_bytes": 1_000_000, "max_input_bytes": 1_000_000, "max_output_bytes": 1_000_000,
+        "allowed_recipes": ["project.owner_linear_fit"], "allowed_competitions": [],
+        "allowed_datasets": [],
+    }
+    assert custom_policy_is_valid(policy)
+    (data_dir / "kaggle-custom-policy.json").write_text(
+        json.dumps(policy, sort_keys=True, indent=2), encoding="utf-8")
+    reservations = data_dir / "kaggle-custom-reservations"
+    reservations.mkdir()
+    path = reservations / f"{hashlib.sha256(account_ref.encode()).hexdigest()}.json.{run_id}.json"
+    path.write_text(json.dumps(
+        {"account_ref": account_ref, "username": username, "run_id": run_id, "policy_version": 1,
+         "kind": "custom", "policy_sha256": "b" * 64, "recipe": "project.owner_linear_fit",
+         "manifest_sha256": "c" * 64, "source_sha256": "e" * 64, "data_sha256": "f" * 64,
+         "kernel_slug": f"{username}/ailab-{run_id[4:]}"}, sort_keys=True), encoding="utf-8")
+    return path
+
+
+def test_restore_keeps_the_spent_custom_allowance_and_disables_it(short_root):
+    """The custom allowance is archived state: its exact spend survives and both flags go off."""
+    source = _make_source(short_root)
+    _add_kaggle_state(source)
+    custom_reservation = _add_custom_kaggle_state(source)
+    original_bytes = custom_reservation.read_bytes()
+    adapter = LocalBackup()
+    backup_dir = short_root / "b-custom"
+    adapter.backup(source["data_dir"], backup_dir)
+    destination = short_root / "r-custom"
+    restored = adapter.restore(backup_dir, destination)["kaggle_state"]
+    assert restored["custom_policy_present"] is True
+    assert restored["custom_policy_enabled"] is False
+    assert restored["custom_policy_changed_fields"] == ["enabled", "launch_authorized"]
+    assert restored["custom_reservations_preserved"] == 1
+    assert restored["custom_retained_limits"]["allowed_recipes"] == ["project.owner_linear_fit"]
+    # The smoke allowance keeps its own recorded spend and flag behaviour.
+    assert restored["policy_enabled"] is False and restored["reservations_preserved"] == 1
+    document = json.loads((destination / "kaggle-custom-policy.json").read_text(encoding="utf-8"))
+    assert document["enabled"] is False and document["launch_authorized"] is False
+    assert document["max_runs"] == 1 and document["target_python"] == "3.13.15"
+    copied = destination / "kaggle-custom-reservations" / custom_reservation.name
+    assert copied.read_bytes() == original_bytes
+    # The restored directory holds both allowance documents and both spend counters.
+    assert sorted(p.name for p in destination.glob("kaggle-*policy.json")) == [
+        "kaggle-custom-policy.json", "kaggle-smoke-policy.json"]
+
+
+@pytest.mark.parametrize("damage", ["invalid_document", "secret_shaped", "unknown_kind", "symlinked"])
+def test_a_damaged_custom_allowance_is_refused_before_publication(short_root, damage):
+    source = _make_source(short_root)
+    _add_kaggle_state(source)
+    custom_reservation = _add_custom_kaggle_state(source)
+    policy_path = source["data_dir"] / "kaggle-custom-policy.json"
+    if damage == "invalid_document":
+        policy_path.write_text(json.dumps({"version": 1, "enabled": True}, sort_keys=True), encoding="utf-8")
+    elif damage == "secret_shaped":
+        policy = json.loads(policy_path.read_text(encoding="utf-8"))
+        policy["api_token"] = "KGAT_fixture-not-a-real-secret"
+        policy_path.write_text(json.dumps(policy, sort_keys=True), encoding="utf-8")
+    elif damage == "unknown_kind":
+        record = json.loads(custom_reservation.read_text(encoding="utf-8"))
+        record["kind"] = "smoke"
+        custom_reservation.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
+    else:
+        outside = short_root / "outside-custom-reservation.json"
+        outside.write_text("{}", encoding="utf-8")
+        try:
+            os.symlink(outside, custom_reservation.with_name("linked.json" + custom_reservation.name[5:]))
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"Symlink creation is unavailable on this Windows host: {exc}")
+    adapter = LocalBackup()
+    destination = short_root / f"r-{damage}"
+    with pytest.raises(ValueError):
+        adapter.backup(source["data_dir"], short_root / f"b-{damage}")
+        adapter.restore(short_root / f"b-{damage}", destination)
+    assert not destination.exists()
+    assert [item for item in destination.parent.iterdir()
+            if item.name.startswith(f".{destination.name}.")] == []
+
+
 def _handle_from(workspace_db: Path, run_id: str):
     with closing(sqlite3.connect(workspace_db)) as db:
         raw = db.execute("SELECT handle FROM run_execution WHERE run_id=?", (run_id,)).fetchone()[0]
@@ -835,6 +924,9 @@ def test_an_archive_without_optional_kaggle_state_still_restores_disabled(short_
     assert restored["kaggle_state"] == {
         "policy_present": False, "policy_enabled": False, "policy_changed_fields": [],
         "retained_limits": None, "reservations_preserved": 0, "packages_preserved": 0,
+        "custom_policy_present": False, "custom_policy_enabled": False,
+        "custom_policy_changed_fields": [], "custom_retained_limits": None,
+        "custom_reservations_preserved": 0,
         "journals_rebased": [],
     }
     assert KaggleLaunchGate(destination, short_root).status()["enabled"] is False
