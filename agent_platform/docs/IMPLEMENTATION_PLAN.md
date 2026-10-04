@@ -1439,3 +1439,16 @@ is claimed, and the live preview, the user's database and its ports were not tou
 - **Still OPEN.** Nothing live: no Notion credential/page/acceptance, provider, agent runtime or
   remote compute. Local offline evidence only; M3/M4/M5 and unpassed items keep state, as does the
   UNVERIFIED manual-stop anomaly.
+
+- **BYO local agent CLI composer (checkpoint A, integrated).** Cherry-picked onto `389a352` as
+  `6cce2f4` + `d9f32b1`: `AGENT_CLI_*` opt-ins (disabled by default, 5 min/0 repair, caps 1-120 and
+  0-3), Windows-native argv launch with no shell, a child environment of fixed OS names plus
+  coordinator-named passthrough, profile selection with the credential-owner guard on both request
+  routes, and caps kept when no runtime resolves. One coordinator process composes one authorized
+  runtime; `codex-local` stays reserved.
+- **Evidence.** Local fixture only: the new suite's 10 cases plus the accepted 9 Codex-profile, 13
+  shared-auth, 1 architecture and prior proposal selections; the four production blobs are
+  byte-identical to the accepted `54c5885`.
+- **Still OPEN.** No live vendor CLI was executed, and no API/ACP composition, member-local connector
+  or GUI profile selection exists (the GUI still hardcodes `codex-local`); M3/M4/M5 states and the
+  four unpassed gates are unchanged.
