@@ -237,6 +237,10 @@ def test_custom_allowance_is_owned_by_one_document_and_never_spends_the_smoke_co
     assert enabled["enabled"] is True and enabled["ready"] is True
     assert enabled["policy_sha256"] == custom_policy_digest(
         json.loads(gate.custom_path.read_text(encoding="utf-8")))
+    # Asking about another account never reports this document as ready for it.
+    other = gate.custom_status("other-owner.txt")
+    assert other["ready"] is False and other["enabled"] is False
+    assert "does not authorize this exact account identity" in other["reason"]
 
     _, digest, manifest = bundle_manifest(gate.project_root, tmp_path)
     context = gate.custom_context(ACCOUNT, USERNAME, manifest, digest)

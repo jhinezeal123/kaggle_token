@@ -366,15 +366,19 @@ class KaggleLaunchGate:
         if not custom_policy_is_valid(policy):
             return {"configured":False,"enabled":False,"ready":False,"reason":"The local custom Kaggle policy is disabled or invalid"}
         selected=account_ref or policy["account_ref"]
+        mismatch=selected!=policy["account_ref"]
         used=self._used_in(self.custom_reservations,selected)
         reserved=used>=policy["max_runs"]
         verified=self._identity_record(policy["account_ref"],policy["username"])
         profile=self._verified_runtime_profile(policy["account_ref"],policy["username"])
         runtime_pinned=bool(profile is not None and profile.get("python")==policy["target_python"])
         return {"configured":True,
-                "enabled":bool(policy["enabled"] and policy["launch_authorized"] and verified and runtime_pinned),
-                "ready":bool(policy["enabled"] and policy["launch_authorized"] and verified and runtime_pinned and not reserved),
-                "reason": ("Configured custom run allowance is used" if reserved else
+                "enabled":bool(policy["enabled"] and policy["launch_authorized"] and verified
+                               and runtime_pinned and not mismatch),
+                "ready":bool(policy["enabled"] and policy["launch_authorized"] and verified
+                             and runtime_pinned and not reserved and not mismatch),
+                "reason": ("The custom Kaggle policy does not authorize this exact account identity" if mismatch else
+                           "Configured custom run allowance is used" if reserved else
                            "Exact token identity needs a fresh local verification" if not verified else
                            "Policy saved; custom remote launch is awaiting separate owner authorization" if not policy["launch_authorized"] else
                            "Policy is disabled" if not policy["enabled"] else
