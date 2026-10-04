@@ -91,12 +91,28 @@ asserted and no success, score, verdict or silent pass is claimed from that list
 curl -s "$API/v1/workspaces/<workspace_id>/requests/<request_id>/executions?limit=25"
 curl -s --get "$API/v1/workspaces/<workspace_id>/requests/<request_id>/executions" --data-urlencode "reference_run_id=<run_id>"
 curl -s --get "$API/v1/workspaces/<workspace_id>/requests/<request_id>/executions" --data-urlencode "after=<page.next_after>"
+
+# The scoped CLI prints this route's JSON unchanged. --json, --api, --workspace and --project are
+# the existing global flags and stay before the command; the subcommand has no flags of its own
+# beyond the three route parameters:
+python -m agent_platform.apps.cli --api "$API" --workspace <workspace_id> --json request executions <request_id>
+python -m agent_platform.apps.cli --api "$API" --workspace <workspace_id> --json request executions <request_id> \
+  --reference-run-id <run_id> --after '<page.next_after>' --limit 25
 ```
 
 These examples assume the coordinator's local loopback/local mode or an already authorized team
-session; the cursor is passed with `--data-urlencode` because it contains `+` and `|`. There is no
-dedicated CLI subcommand for this route yet; the CLI already exposes `requests list`,
-`request show`, `runs list`, `run show` and `run artifacts` for the same workspace.
+session; the cursor is passed with `--data-urlencode` because it contains `+` and `|`. The CLI
+percent-encodes both the path ids and the cursor itself, so the cursor is passed literally, never
+pre-encoded.
+
+`--limit` defaults to `25` and is accepted only from 1 to 100; `--reference-run-id` is 1 to 120
+characters and `--after` is 1 to 200, and anything outside those bounds or not an integer is
+rejected before any request is sent. An unknown or cross-workspace reference and a malformed cursor
+come back as the CLI's ordinary API error on its existing exit path, with the server's own message.
+One invocation performs exactly one `GET`: it writes no report, no project config and no database
+row, and it never recomputes a metric or a verdict client-side. The route stays available over
+`curl`, and the CLI already exposes `requests list`, `request show`, `runs list`, `run show` and
+`run artifacts` for the same workspace.
 
 ## Tested source and limits
 

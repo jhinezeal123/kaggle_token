@@ -65,6 +65,8 @@ def parser():
     request_list=requests.add_parser("list");request_list.add_argument("--limit",type=int,default=100)
     request=sub.add_parser("request").add_subparsers(dest="action",required=True)
     request_show=request.add_parser("show");request_show.add_argument("request_id")
+    request_executions=request.add_parser("executions",help="scoped: one page of persisted measured execution facts for a request")
+    request_executions.add_argument("request_id");request_executions.add_argument("--reference-run-id");request_executions.add_argument("--after");request_executions.add_argument("--limit",type=int,default=25)
     runs = sub.add_parser("runs").add_subparsers(dest="action", required=True)
     listing = runs.add_parser("list"); listing.add_argument("--watch", action="store_true"); listing.add_argument("--interval",type=float,default=3.0)
     run = sub.add_parser("run").add_subparsers(dest="action", required=True)
@@ -266,8 +268,17 @@ def main(argv=None):
             result=client.call("GET",client.scope(workspace)+f"/requests?limit={args.limit}")
         elif args.group=="request":
             if not workspace:raise RuntimeError("Select a workspace with 'workspace use <id>' or --workspace")
-            from urllib.parse import quote
-            result=client.call("GET",client.scope(workspace)+"/requests/"+quote(args.request_id,safe=""))
+            from urllib.parse import quote, urlencode
+            if args.action=="executions":
+                if not 1<=args.limit<=100:raise RuntimeError("Execution report limit must be between 1 and 100")
+                if args.reference_run_id is not None and not 1<=len(args.reference_run_id)<=120:raise RuntimeError("Reference run id must be 1 to 120 characters")
+                if args.after is not None and not 1<=len(args.after)<=200:raise RuntimeError("Execution report cursor must be 1 to 200 characters")
+                query={"limit":args.limit}
+                if args.reference_run_id is not None:query["reference_run_id"]=args.reference_run_id
+                if args.after is not None:query["after"]=args.after
+                result=client.call("GET",client.scope(workspace)+"/requests/"+quote(args.request_id,safe="")+"/executions?"+urlencode(query))
+            else:
+                result=client.call("GET",client.scope(workspace)+"/requests/"+quote(args.request_id,safe=""))
         elif args.group == "runs":
             if not workspace: raise RuntimeError("Select a workspace with 'workspace use <id>' or --workspace")
             if not 0.5<=args.interval<=60:raise RuntimeError("Watch interval must be between 0.5 and 60 seconds")

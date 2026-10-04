@@ -1405,3 +1405,16 @@ is claimed, and the live preview, the user's database and its ports were not tou
 
 - **Integrated and focused check passed.** The read-only measured request report (`GET /v1/workspaces/{ws}/requests/{request}/executions`) is integrated on current `main` as the three reviewed local commits; the six committed source blobs are byte-identical to the reviewed revision `385ec5b6ed29d5efa6258813b4e9cb9c1ab401fe`, and all 131 core modules and pytest test files in the integrated tree match that revision, while `main`'s frontend and docs stay unchanged and its manual desktop QA script `agent_platform/tests/desktop_qa_proposal_run_ui.py` is the explicit separate preserved exception. Focused measured-report file plus the architecture boundary check: **30 passed**, real OS exit 0, on the shared Python 3.12.3 / pytest 8.4.2 venv. The accepted full local suite on that same revision is **669 passed, 4 skipped** and was not rerun on the integrated tree because the core blobs are identical; those four environment skips stay UNPASSED. Operator documentation: `agent_platform/docs/MEASURED_REQUEST_REPORTS.md`.
 - **Still OPEN.** This checkpoint does not claim live providers, remote compute or team access: the reported Training measurements are local synthetic owner-approved CPU runs, with no real agent runtime, remote/Kaggle/GPU/TPU execution, paid provider, official score, Tailscale team access or Notion/W&B credential exercised. M3, M4, M5 and every other unchecked checklist item keep their existing state.
+### Scoped CLI read access to the measured request facts
+
+- **Added.** `python -m agent_platform.apps.cli --api <url> --workspace <ws> --json request executions
+  <request_id> [--reference-run-id R] [--after CURSOR] [--limit N]`: one existing `ApiClient.call` GET
+  with percent-encoded path ids and cursor, `--json` still the global flag, `limit` default 25 validated
+  1..100, reference 1..120, cursor 1..200 before sending, route JSON printed unchanged. Files:
+  `agent_platform/apps/cli/__main__.py`, new `agent_platform/tests/test_cli_request_executions.py`,
+  `docs/MEASURED_REQUEST_REPORTS.md`.
+- **Evidence.** Focused file: 6 passed. Its end-to-end case runs the product CLI as owned children
+  against an owned uvicorn over a real temporary SQLite catalog built by the existing deterministic
+  proposal harness plus one genuine local CPU run, matching CLI stdout to the route JSON with no row
+  changed.
+- **Unchanged.** M3, M4, M5 and unpassed items keep their state; live gates open.
