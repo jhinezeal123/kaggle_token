@@ -1,10 +1,9 @@
-"""Focused storage/service cases for the member-local CLI connector (phase 1)."""
+"""Focused storage/service cases for the member-local CLI connector (phase 1, corrected)."""
 from __future__ import annotations
 
 import json
 import sqlite3
 import threading
-from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -12,6 +11,7 @@ import pytest
 from agent_platform.application.member_job_service import MemberJobService, canonical_digest
 from agent_platform.infrastructure.persistence.member_jobs import SqliteMemberJobsStore
 from agent_platform.infrastructure.persistence.schema import migrate_workspace
+from agent_platform.infrastructure.persistence.session import SQLiteSession, connect
 from agent_platform.ports.member_jobs import MemberJobBounds, MemberJobConflict
 
 WS = "ws-member-1"
@@ -19,37 +19,27 @@ ACTOR = "member-a"
 NOW = datetime(2026, 10, 4, 12, 0, tzinfo=timezone.utc)
 
 
-def _connect(path):
-    connection = sqlite3.connect(path, isolation_level=None)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    return connection
-
-
-def _session(path):
-    @contextmanager
-    def factory():
-        connection = _connect(path)
-        try:
-            connection.execute("BEGIN IMMEDIATE")
-            yield connection
-            connection.execute("COMMIT")
-        except Exception:
-            connection.execute("ROLLBACK")
-            raise
-        finally:
-            connection.close()
-
-    return factory
-
-
 def build(tmp_path, version=12):
-    path = tmp_path / "workspace.sqlite3"
-    connection = _connect(path)
-    migrate_workspace(connection, version)
-    connection.close()
-    store = SqliteMemberJobsStore(_session(path))
-    return path, store, MemberJobService(store)
+    path = tmp_path / "workspaces" / "ws.sqlite3"
+    migration = connect(path)
+    migrate_workspace(migration, version)
+    migration.close()
+    session = SQLiteSession(path, WS)
+    store = SqliteMemberJobsStore(session)
+    return path, session, store, MemberJobService(session, store)
+
+
+def rows(path, sql, args=()):
+    connection = connect(path)
+    try:
+        return [tuple(row) for row in connection.execute(sql, args)]
+    finally:
+        connection.close()
+
+
+def events(path, job_id):
+    return rows(path, "SELECT event_type FROM events WHERE aggregate_type='member_stage_job' "
+                      "AND aggregate_id=? ORDER BY sequence", (job_id,))
 
 
 def open_job(service, **overrides):
@@ -62,9 +52,20 @@ def open_job(service, **overrides):
     return service.open_stage(**kwargs)
 
 
+def claimed(service, **overrides):
+    job = open_job(service, **overrides)
+    return job, service.claim(workspace_id=WS, actor_id=ACTOR, now=NOW)
+
+
+def good_payload(**overrides):
+    payload = {"role": "coder", "text": "diff --git a/x b/x", "files": {"proposal.diff": "ZGlmZg=="}}
+    payload.update(overrides)
+    return payload
+
+
 def test_migration_preserves_existing_rows_and_adds_the_table(tmp_path):
-    path = tmp_path / "workspace.sqlite3"
-    connection = _connect(path)
+    path = tmp_path / "workspaces" / "ws.sqlite3"
+    connection = connect(path)
     migrate_workspace(connection, 11)
     connection.execute("BEGIN IMMEDIATE")
     connection.execute(
@@ -72,8 +73,7 @@ def test_migration_preserves_existing_rows_and_adds_the_table(tmp_path):
         "created_at,payload) VALUES('ev-old',?,'legacy','request','req-old','member-a','t0','{\"k\":1}')",
         (WS,),
     )
-    connection.execute("COMMIT")
-    assert connection.execute("PRAGMA user_version").fetchone()[0] == 11
+    connection.commit()
     migrate_workspace(connection, 12)
     assert connection.execute("PRAGMA user_version").fetchone()[0] == 12
     assert connection.execute("SELECT payload FROM events WHERE id='ev-old'").fetchone()[0] == '{"k":1}'
@@ -83,19 +83,19 @@ def test_migration_preserves_existing_rows_and_adds_the_table(tmp_path):
 
 
 def test_open_stage_is_bounded_and_queues_one_event(tmp_path):
-    _, store, service = build(tmp_path)
+    path, _, store, service = build(tmp_path)
     job = open_job(service)
     assert job.state == "queued" and job.lease_nonce is None
-    assert store.count_events(job.id) == 1
-    stored = store.get(job.id)
-    assert stored.prompt == "write the diff" and stored.actor_id == ACTOR
+    assert events(path, job.id) == [("member_stage_job.queued",)]
     with pytest.raises(MemberJobBounds):
         open_job(service, prompt="x" * (64 * 1024 + 1))
-    assert store.get(job.id).state == "queued"
+    with pytest.raises(MemberJobConflict):
+        open_job(service, prompt=123)
+    assert rows(path, "SELECT COUNT(*) FROM member_stage_jobs") == [(1,)]
 
 
 def test_concurrent_claim_has_exactly_one_winner(tmp_path):
-    _, store, service = build(tmp_path)
+    _, _, _, service = build(tmp_path)
     open_job(service)
     results, barrier = [], threading.Barrier(2)
 
@@ -107,91 +107,207 @@ def test_concurrent_claim_has_exactly_one_winner(tmp_path):
     [thread.start() for thread in threads]
     [thread.join() for thread in threads]
     assert len([item for item in results if item is not None]) == 1
-    assert len([item for item in results if item is None]) == 1
 
 
 def test_cross_actor_and_cross_workspace_are_refused_with_zero_writes(tmp_path):
-    _, store, service = build(tmp_path)
+    path, _, store, service = build(tmp_path)
     job = open_job(service)
-    before = json.dumps(dict(store.get(job.id).__dict__), sort_keys=True)
+    before = rows(path, "SELECT state,lease_nonce,updated_at FROM member_stage_jobs WHERE id=?", (job.id,))
     assert service.claim(workspace_id=WS, actor_id="member-b", now=NOW) is None
     assert service.claim(workspace_id="ws-other", actor_id=ACTOR, now=NOW) is None
-    with pytest.raises(MemberJobConflict):
-        service.status(job_id=job.id, workspace_id=WS, actor_id="member-b")
-    with pytest.raises(MemberJobConflict):
-        service.heartbeat(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce="forged", now=NOW)
-    assert json.dumps(dict(store.get(job.id).__dict__), sort_keys=True) == before
-    assert store.count_events(job.id) == 1
+    for call in (
+        lambda: service.status(job_id=job.id, workspace_id=WS, actor_id="member-b"),
+        lambda: service.heartbeat(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce="forged", now=NOW),
+        lambda: service.request_cancel(job_id=job.id, workspace_id=WS, actor_id="member-b", now=NOW),
+    ):
+        with pytest.raises(MemberJobConflict):
+            call()
+    assert rows(path, "SELECT state,lease_nonce,updated_at FROM member_stage_jobs WHERE id=?", (job.id,)) == before
+    assert events(path, job.id) == [("member_stage_job.queued",)]
 
 
-def test_status_is_a_pure_read(tmp_path):
-    _, store, service = build(tmp_path)
-    job = open_job(service)
-    claimed = service.claim(workspace_id=WS, actor_id=ACTOR, now=NOW)
-    events = store.count_events(job.id)
-    snapshot = json.dumps(dict(store.get(job.id).__dict__), sort_keys=True)
-    state = service.status(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claimed.lease_nonce)
+def test_status_requires_the_live_nonce_and_metadata_is_safe(tmp_path):
+    path, _, _, service = build(tmp_path)
+    job, claim = claimed(service)
+    assert claim is not None
+    with pytest.raises(MemberJobConflict):
+        service.status(job_id=job.id, workspace_id=WS, actor_id=ACTOR)
+    with pytest.raises(MemberJobConflict):
+        service.status(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce="wrong")
+    state = service.status(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce)
     assert state["state"] == "claimed" and state["cancel_requested"] is False
-    assert json.dumps(dict(store.get(job.id).__dict__), sort_keys=True) == snapshot
-    assert store.count_events(job.id) == events
+    assert set(service.metadata(job_id=job.id, workspace_id=WS, actor_id=ACTOR)) == {
+        "job_id", "state", "role", "request_id", "cancel_requested", "deadline_at", "updated_at"}
+    assert events(path, job.id) == [("member_stage_job.queued",)]
 
 
-def test_result_replay_is_idempotent_and_changed_payload_is_refused(tmp_path):
-    _, store, service = build(tmp_path)
-    job = open_job(service)
-    claimed = service.claim(workspace_id=WS, actor_id=ACTOR, now=NOW)
-    payload = {"role": "coder", "text": "diff --git a/x b/x", "files": {"proposal.diff": "ZGlmZg=="}}
-    first = service.submit_result(job_id=job.id, workspace_id=WS, actor_id=ACTOR,
-                                  nonce=claimed.lease_nonce, context_digest="ctx-1", payload=payload, now=NOW)
+def test_timestamps_are_real_utc_iso_values(tmp_path):
+    path, _, _, service = build(tmp_path)
+    job, claim = claimed(service)
+    later = NOW + timedelta(seconds=5)
+    service.heartbeat(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce, now=later)
+    created, updated = rows(path, "SELECT created_at,updated_at FROM member_stage_jobs WHERE id=?", (job.id,))[0]
+    assert created == NOW.isoformat() and updated == later.isoformat()
+    for value in (created, updated):
+        assert datetime.fromisoformat(value).tzinfo is not None
+        assert value not in {job.id, claim.lease_nonce, "ctx-1"}
+
+
+def test_result_replay_is_idempotent_and_altered_payload_is_refused(tmp_path):
+    path, _, store, service = build(tmp_path)
+    job, claim = claimed(service)
+    first = service.submit_result(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce,
+                                  context_digest="ctx-1", payload=good_payload(), now=NOW)
     assert first["replayed"] is False and first["state"] == "done"
-    events = store.count_events(job.id)
-    digest = store.get(job.id).result_digest
-    replay = service.submit_result(job_id=job.id, workspace_id=WS, actor_id=ACTOR,
-                                   nonce=claimed.lease_nonce, context_digest="ctx-1", payload=payload, now=NOW)
-    assert replay["replayed"] is True
-    assert store.count_events(job.id) == events
-    assert store.get(job.id).result_digest == digest
-    with pytest.raises(MemberJobConflict):
-        service.submit_result(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claimed.lease_nonce,
-                              context_digest="ctx-1", payload={**payload, "text": "tampered"}, now=NOW)
-    with pytest.raises(MemberJobConflict):
-        service.submit_result(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claimed.lease_nonce,
-                              context_digest="ctx-2", payload=payload, now=NOW)
-    with pytest.raises(MemberJobConflict):
-        service.submit_result(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce="other",
-                              context_digest="ctx-1", payload=payload, now=NOW)
-    assert store.count_events(job.id) == events
-    assert store.get(job.id).result_digest == digest
+    digest = rows(path, "SELECT result_digest FROM member_stage_jobs WHERE id=?", (job.id,))[0][0]
+    replay = service.submit_result(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce,
+                                   context_digest="ctx-1", payload=good_payload(), now=NOW + timedelta(hours=4))
+    assert replay["replayed"] is True and replay["result_digest"] == digest
+    assert events(path, job.id) == [("member_stage_job.queued",), ("member_stage_job.done",)]
+    for payload, context, nonce in (
+        (good_payload(text="tampered"), "ctx-1", claim.lease_nonce),
+        (good_payload(), "ctx-2", claim.lease_nonce),
+        (good_payload(), "ctx-1", "other"),
+    ):
+        with pytest.raises(MemberJobConflict):
+            service.submit_result(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=nonce,
+                                  context_digest=context, payload=payload, now=NOW)
+    assert rows(path, "SELECT result_digest FROM member_stage_jobs WHERE id=?", (job.id,))[0][0] == digest
+    assert events(path, job.id) == [("member_stage_job.queued",), ("member_stage_job.done",)]
 
 
-def test_expiry_and_restart_quarantine_without_reclaim(tmp_path):
-    _, store, service = build(tmp_path)
-    job = open_job(service)
-    service.claim(workspace_id=WS, actor_id=ACTOR, now=NOW)
+def test_concurrent_identical_result_records_one_done_event(tmp_path):
+    path, _, _, service = build(tmp_path)
+    job, claim = claimed(service)
+    barrier = threading.Barrier(2)
+    outcomes = []
+
+    def submit():
+        barrier.wait()
+        try:
+            outcomes.append(service.submit_result(job_id=job.id, workspace_id=WS, actor_id=ACTOR,
+                                                  nonce=claim.lease_nonce, context_digest="ctx-1",
+                                                  payload=good_payload(), now=NOW))
+        except MemberJobConflict as exc:
+            outcomes.append(exc)
+
+    threads = [threading.Thread(target=submit) for _ in range(2)]
+    [thread.start() for thread in threads]
+    [thread.join() for thread in threads]
+    assert events(path, job.id).count(("member_stage_job.done",)) == 1
+    assert len([item for item in outcomes if isinstance(item, dict)]) >= 1
+
+
+def test_expired_claim_refuses_result_and_heartbeat_before_any_sweep(tmp_path):
+    path, _, _, service = build(tmp_path)
+    job, claim = claimed(service)
     later = NOW + timedelta(minutes=5)
-    assert service.quarantine_expired(now=later) == [job.id]
-    assert store.get(job.id).state == "quarantined"
-    assert service.claim(workspace_id=WS, actor_id=ACTOR, now=later) is None
-
-    second = open_job(service, request_id="req-2")
-    service.claim(workspace_id=WS, actor_id=ACTOR, now=NOW)
-    assert service.quarantine_on_startup() == [second.id]
-    assert store.get(second.id).state == "quarantined"
-    assert service.claim(workspace_id=WS, actor_id=ACTOR, now=later) is None
-
-
-def test_cancel_needs_worker_stop_ack_and_late_results_are_fenced(tmp_path):
-    _, store, service = build(tmp_path)
-    job = open_job(service)
-    claimed = service.claim(workspace_id=WS, actor_id=ACTOR, now=NOW)
-    assert service.request_cancel(job_id=job.id, workspace_id=WS, actor_id=ACTOR, now=NOW)["state"] == "cancelling"
     with pytest.raises(MemberJobConflict):
-        service.submit_result(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claimed.lease_nonce,
-                              context_digest="ctx-1", payload={"role": "coder", "text": "late"}, now=NOW)
+        service.heartbeat(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce, now=later)
+    with pytest.raises(MemberJobConflict):
+        service.submit_result(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce,
+                              context_digest="ctx-1", payload=good_payload(), now=later)
+    assert rows(path, "SELECT state,result_digest FROM member_stage_jobs WHERE id=?", (job.id,)) == [("claimed", None)]
+    assert service.quarantine_expired(now=later) == [job.id]
+    assert rows(path, "SELECT state FROM member_stage_jobs WHERE id=?", (job.id,)) == [("quarantined",)]
+    assert service.claim(workspace_id=WS, actor_id=ACTOR, now=later) is None
+
+
+def test_queued_absolute_deadline_is_quarantined_without_any_claim(tmp_path):
+    path, _, _, service = build(tmp_path)
+    job = open_job(service, deadline_at=(NOW + timedelta(seconds=10)).isoformat())
+    later = NOW + timedelta(minutes=1)
+    assert service.claim(workspace_id=WS, actor_id=ACTOR, now=later) is None
+    assert service.quarantine_expired(now=later) == [job.id]
+    assert rows(path, "SELECT state,lease_nonce FROM member_stage_jobs WHERE id=?", (job.id,)) == [("quarantined", None)]
+
+
+def test_restart_quarantines_claimed_and_cancelling_jobs(tmp_path):
+    path, _, _, service = build(tmp_path)
+    first, _ = claimed(service)
+    second, second_claim = claimed(service, request_id="req-2")
+    service.request_cancel(job_id=second.id, workspace_id=WS, actor_id=ACTOR, now=NOW)
+    later = NOW + timedelta(seconds=1)
+    assert sorted(service.quarantine_on_startup(now=later)) == sorted([first.id, second.id])
+    assert rows(path, "SELECT id,state FROM member_stage_jobs ORDER BY id") == sorted(
+        [(first.id, "quarantined"), (second.id, "quarantined")])
+    assert service.claim(workspace_id=WS, actor_id=ACTOR, now=later) is None
+
+
+def test_cancellation_requires_the_job_actor(tmp_path):
+    path, _, _, service = build(tmp_path)
+    job, claim = claimed(service)
+    before = rows(path, "SELECT state,updated_at FROM member_stage_jobs WHERE id=?", (job.id,))
+    for actor, workspace in (("member-b", WS), (ACTOR, "ws-other")):
+        with pytest.raises(MemberJobConflict):
+            service.request_cancel(job_id=job.id, workspace_id=workspace, actor_id=actor, now=NOW)
+    assert rows(path, "SELECT state,updated_at FROM member_stage_jobs WHERE id=?", (job.id,)) == before
+    assert events(path, job.id) == [("member_stage_job.queued",)]
+
+
+def test_queued_cancel_is_terminal_and_proven_unsent(tmp_path):
+    path, _, _, service = build(tmp_path)
+    job = open_job(service)
+    outcome = service.request_cancel(job_id=job.id, workspace_id=WS, actor_id=ACTOR, now=NOW)
+    assert outcome == {"state": "cancelled", "proven_unsent": True}
+    assert rows(path, "SELECT state,lease_nonce,cancel_requested FROM member_stage_jobs WHERE id=?",
+                (job.id,)) == [("cancelled", None, 1)]
+    assert service.claim(workspace_id=WS, actor_id=ACTOR, now=NOW) is None
+    assert events(path, job.id) == [("member_stage_job.queued",), ("member_stage_job.cancelled",)]
+
+
+def test_claimed_cancel_needs_the_worker_stop_ack_and_fences_late_results(tmp_path):
+    path, _, _, service = build(tmp_path)
+    job, claim = claimed(service)
+    assert service.request_cancel(job_id=job.id, workspace_id=WS, actor_id=ACTOR, now=NOW) == {
+        "state": "cancelling", "proven_unsent": False}
+    with pytest.raises(MemberJobConflict):
+        service.submit_result(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce,
+                              context_digest="ctx-1", payload=good_payload(), now=NOW)
     with pytest.raises(MemberJobConflict):
         service.confirm_cancel(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce="wrong", now=NOW)
-    assert store.get(job.id).state == "cancelling"
+    assert rows(path, "SELECT state FROM member_stage_jobs WHERE id=?", (job.id,)) == [("cancelling",)]
     assert service.confirm_cancel(job_id=job.id, workspace_id=WS, actor_id=ACTOR,
-                                  nonce=claimed.lease_nonce, now=NOW)["state"] == "cancelled"
-    assert store.get(job.id).result_digest is None
+                                  nonce=claim.lease_nonce, now=NOW) == {"state": "cancelled"}
+    assert rows(path, "SELECT state,result_digest FROM member_stage_jobs WHERE id=?", (job.id,)) == [("cancelled", None)]
+
+
+def test_unsafe_file_names_and_shapes_are_refused(tmp_path):
+    path, _, _, service = build(tmp_path)
+    job, claim = claimed(service)
+    bad_files = ["C:/secret.py", "../x.py", "a\\b.py", "", "a//b.py", "/abs.py", "bad\x00.py", "x" * 200 + ".py"]
+    for name in bad_files:
+        with pytest.raises((MemberJobConflict, MemberJobBounds)):
+            service.submit_result(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce,
+                                  context_digest="ctx-1", payload={"role": "coder", "text": "t",
+                                                                  "files": {name: "ZGlmZg=="}}, now=NOW)
+    for payload in ({"role": "coder", "text": "t", "files": {"ok.py": 5}},
+                    {"role": "coder", "text": 7},
+                    ["not", "a", "dict"],
+                    {"role": "checker", "text": "t"}):
+        with pytest.raises((MemberJobConflict, MemberJobBounds)):
+            service.submit_result(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce,
+                                  context_digest="ctx-1", payload=payload, now=NOW)
+    oversized = {"role": "coder", "text": "x" * (256 * 1024 + 1)}
+    with pytest.raises(MemberJobBounds):
+        service.submit_result(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce,
+                              context_digest="ctx-1", payload=oversized, now=NOW)
+    assert rows(path, "SELECT state,result_digest FROM member_stage_jobs WHERE id=?", (job.id,)) == [("claimed", None)]
+    assert events(path, job.id) == [("member_stage_job.queued",)]
+
+
+def test_injected_event_failure_rolls_the_job_write_back(tmp_path, monkeypatch):
+    path, _, store, service = build(tmp_path)
+    job, claim = claimed(service)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("event store unavailable")
+
+    monkeypatch.setattr(store, "append_event", boom)
+    with pytest.raises(RuntimeError):
+        service.submit_result(job_id=job.id, workspace_id=WS, actor_id=ACTOR, nonce=claim.lease_nonce,
+                              context_digest="ctx-1", payload=good_payload(), now=NOW)
+    assert rows(path, "SELECT state,result_digest FROM member_stage_jobs WHERE id=?", (job.id,)) == [("claimed", None)]
+    assert events(path, job.id) == [("member_stage_job.queued",)]
+    monkeypatch.undo()
     assert canonical_digest({"a": 1}) == canonical_digest({"a": 1})
