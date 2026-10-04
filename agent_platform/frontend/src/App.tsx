@@ -225,7 +225,10 @@ function RequestExecutionFacts({workspaceId,requestId,actor,runId}:{workspaceId:
       .then(report=>{
         if(!alive)return;
         const attempts=Array.isArray(report?.attempts)?report.attempts:[];
-        setAttempt(attempts.find(item=>item.run_id===runId)||attempts[attempts.length-1]||null);
+        // Only the attempt for THIS run is ever labelled. Falling back to the newest attempt on
+        // another page would print a different run's approver beside this run, so an attempt that is
+        // not on the page stays unrecorded here and the row says so instead.
+        setAttempt(attempts.find(item=>item.run_id===runId)||null);
         setLoading(false);
       })
       .catch(reason=>{if(alive){setError((reason as Error).message);setLoading(false);}});

@@ -227,6 +227,9 @@ export function workspaceAccounts(id:string) { return request<WorkspaceAccountsP
 export type CustomKaggleBounds = {
   max_runs:number; max_runtime_seconds:number; max_package_bytes:number;
   max_input_bytes:number; max_output_bytes:number; max_artifact_bytes?:number;
+  // The devices the coordinator's own bounds cover. This is the CONFIGURATION choice list: an
+  // unconfigured account has bounds (and so its device choices) before it has a saved allowance.
+  accelerators?:string[];
 };
 export type CustomKaggleStatus = {
   configured:boolean; enabled:boolean; ready:boolean; reason:string|null;
@@ -292,8 +295,10 @@ export function requestExecutions(workspaceId:string, requestId:string,
 export type CustomKaggleConfigure = {
   account_ref:string; username:string; allowed_recipes:string[];
   enable:boolean; launch_authorized:boolean;
-  max_runs:number; max_runtime_seconds:number; max_package_bytes:number;
-  max_input_bytes:number; max_output_bytes:number;
+  max_runs:number; max_runtime_seconds:number;
+  // Optional: an unknown byte ceiling is OMITTED rather than sent as 0, so the adapter's own
+  // documented minimum and default apply instead of a value this page invented.
+  max_package_bytes?:number; max_input_bytes?:number; max_output_bytes?:number;
   target_python?:string; accelerator?:string;
 };
 export function configureKaggleCustom(body:CustomKaggleConfigure) {

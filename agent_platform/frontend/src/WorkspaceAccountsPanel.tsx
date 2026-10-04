@@ -103,16 +103,21 @@ export function WorkspaceAccountsPanel({workspaceId,workspaceName,canAdmin,paylo
 }
 
 /**
- * The device options the adapter's OWN status declares: the `accelerators` list when it reports one,
- * and otherwise the single `accelerator` it pinned. Nothing is assumed, so an adapter that declares
- * no device offers no choice here and the request simply carries no accelerator field.
+ * The device options an OWNER may CONFIGURE, taken from the bounds themselves first: the coordinator's
+ * bounds declare which devices they cover ([CPU, GPU]) and are present even before an allowance is
+ * saved, so GPU is selectable on a fresh account. A coordinator that reports only a flat list, or
+ * only an already-saved device, still gets exactly what it declared — nothing is assumed.
  */
 export function deviceOptions(status:CustomKaggleStatus|null|undefined){
   if(!status)return [] as string[];
-  const listed=Array.isArray(status.accelerators)?status.accelerators.filter((item):item is string=>typeof item==="string"&&item.length>0):[];
-  const declared=typeof status.accelerator==="string"&&status.accelerator?[status.accelerator]:[];
+  const text=(item:unknown):item is string=>typeof item==="string"&&item.length>0;
+  const listed=[...(status.bounds?.accelerators||[]),...(status.accelerators||[])].filter(text);
+  const declared=text(status.accelerator)?[status.accelerator]:[];
   return [...new Set([...listed,...declared])];
 }
+// The coordinator's documented minimum runtime for a saved allowance. It is a floor on what may be
+// submitted, never a default this page fills in: the field starts empty and must be typed.
+const MIN_RUNTIME_SECONDS=60;
 
 /**
  * The custom-Kaggle allowance for one exact account. Owner-admin only. Every field is read from
@@ -159,7 +164,7 @@ export function CustomKaggleAllowance({accounts}:{accounts:WorkspaceAccountRow[]
     Number.isInteger(Number(value))&&Number(value)>0&&(limit===undefined||Number(value)<=limit);
   const recipesOk=parsedRecipes.length>0&&parsedRecipes.every(item=>item.startsWith("project."));
   const runsOk=numeric(maxRuns,bounds?.max_runs);
-  const runtimeOk=numeric(maxRuntime,bounds?.max_runtime_seconds);
+  const runtimeOk=numeric(maxRuntime,bounds?.max_runtime_seconds)&&Number(maxRuntime)>=MIN_RUNTIME_SECONDS;
   const canConfigure=Boolean(accountRef&&status?.configured===false||accountRef&&status)
     &&recipesOk&&runsOk&&runtimeOk&&enable&&authorize&&!busy;
 
@@ -167,13 +172,16 @@ export function CustomKaggleAllowance({accounts}:{accounts:WorkspaceAccountRow[]
     if(!status||!canConfigure)return;
     setBusy(true);setError("");setNotice("");
     try{
+      // A byte ceiling the status does not carry is OMITTED, so the adapter's own minimum and default
+      // apply; sending 0 would be a value this page invented and the adapter refuses it. A configured
+      // policy's exact values are preserved by passing them through unchanged.
       const result=await configureKaggleCustom({
         account_ref:accountRef,username:status.username||"",
         allowed_recipes:parsedRecipes,enable,launch_authorized:authorize,
         max_runs:Number(maxRuns),max_runtime_seconds:Number(maxRuntime),
-        max_package_bytes:status.max_package_bytes??0,
-        max_input_bytes:status.max_input_bytes??0,
-        max_output_bytes:status.max_output_bytes??0,
+        ...(typeof status.max_package_bytes==="number"&&status.max_package_bytes>0?{max_package_bytes:status.max_package_bytes}:{}),
+        ...(typeof status.max_input_bytes==="number"&&status.max_input_bytes>0?{max_input_bytes:status.max_input_bytes}:{}),
+        ...(typeof status.max_output_bytes==="number"&&status.max_output_bytes>0?{max_output_bytes:status.max_output_bytes}:{}),
         ...(status.target_python?{target_python:status.target_python}:{}),
         // Sent only when the adapter's own status declared a device; the field stays absent otherwise.
         ...(accelerator?{accelerator}:{}),
@@ -213,7 +221,7 @@ export function CustomKaggleAllowance({accounts}:{accounts:WorkspaceAccountRow[]
       <div className="inline-form">
         <label className="field-row"><span>Recipes</span><input aria-label="Allowed project recipes" value={recipes} placeholder="project.training, project.baseline" onChange={e=>setRecipes(e.target.value)}/></label>
         <label className="field-row"><span>Max runs</span><input aria-label="Maximum runs" type="number" min={1} max={bounds?.max_runs} value={maxRuns} onChange={e=>setMaxRuns(e.target.value)}/></label>
-        <label className="field-row"><span>Max runtime (s)</span><input aria-label="Maximum runtime seconds" type="number" min={1} max={bounds?.max_runtime_seconds} value={maxRuntime} onChange={e=>setMaxRuntime(e.target.value)}/></label>
+        <label className="field-row"><span>Max runtime (s)</span><input aria-label="Maximum runtime seconds" type="number" min={MIN_RUNTIME_SECONDS} max={bounds?.max_runtime_seconds} value={maxRuntime} onChange={e=>setMaxRuntime(e.target.value)}/></label>
         <label className="field-row"><span>Accelerator</span>
           <select aria-label="Allowance accelerator" value={accelerator} disabled={busy||!devices.length} onChange={e=>setAccelerator(e.target.value)}>
             {devices.length?devices.map(item=><option key={item} value={item}>{item}</option>):<option value="">No device declared by this account's status</option>}
