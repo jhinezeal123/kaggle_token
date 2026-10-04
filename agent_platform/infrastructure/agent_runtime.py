@@ -15,7 +15,8 @@ import tempfile
 from typing import Callable
 from urllib.parse import urlsplit
 
-from agent_platform.ports.agent_runtime import RuntimeCancelled, RuntimeProgress, RuntimeRequest, RuntimeResult
+from agent_platform.ports.agent_runtime import (RuntimeCancelled, RuntimeProgress, RuntimeRequest,
+                                               RuntimeResult, RuntimeUncertain)
 from agent_platform.ports.research_outputs import (ResearchOutputValidationError, coder_wire_files,
     research_output_schema, structured_role_prompt, validate_research_output)
 
@@ -84,7 +85,11 @@ class HeadlessCliRuntime:
             else:break
         writer.join(timeout=1)
         for reader in readers:reader.join(timeout=1)
-        if proc.poll() is None:self._kill_tree(proc)
+        proven = proc.poll() is not None or self._stop_and_prove(proc)
+        if not proven:
+            # The child survived every stop attempt: its outcome is unknown, so neither a
+            # cancellation nor a timeout nor an oversized response may be reported for it.
+            raise RuntimeUncertain("the configured agent process could not be confirmed stopped")
         if overflow.is_set():raise ValueError("Agent output exceeded its configured size limit")
         if was_cancelled:raise RuntimeCancelled("Agent request cancelled")
         if timed_out:raise TimeoutError("Configured agent exceeded its time limit")
@@ -105,6 +110,24 @@ class HeadlessCliRuntime:
         except (OSError,subprocess.SubprocessError):
             try:proc.kill()
             except OSError:pass
+
+    @classmethod
+    def _stop_and_prove(cls, proc) -> bool:
+        """Kill one process tree and answer whether the child is confirmed dead.
+
+        ``_kill_tree`` is best effort, so the exit status is the only proof: callers must never
+        classify a stopped attempt (cancelled, timed out, oversized) while the child could still
+        be running on this machine.
+        """
+        cls._kill_tree(proc)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:proc.kill()
+            except OSError:pass
+            try:proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:pass
+        return proc.poll() is not None
 
 
 class CodexCliRuntime:
@@ -183,13 +206,11 @@ class CodexCliRuntime:
             try: proc.wait(timeout=min(.1,remaining))
             except subprocess.TimeoutExpired: pass
         if proc.poll() is None:
-            self._kill_tree(proc)
-            try:proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                try:proc.kill()
-                except OSError:pass
-                try:proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:pass
+            proven = self._stop_and_prove(proc)
+            if not proven:
+                # Same rule as the headless adapter: no terminal classification for a child whose
+                # death could not be confirmed, because it may still be running on this machine.
+                raise RuntimeUncertain("the Codex CLI process could not be confirmed stopped")
         for reader in readers: reader.join(timeout=1)
         for stream in (proc.stdout,proc.stderr):
             try:stream.close()
@@ -203,6 +224,7 @@ class CodexCliRuntime:
         return RuntimeResult(result["text"], files=_decode_files(result.get("files",{})), session_id=result.get("session_id"))
 
     _kill_tree = staticmethod(HeadlessCliRuntime._kill_tree)
+    _stop_and_prove = classmethod(HeadlessCliRuntime._stop_and_prove.__func__)
 
 
 def parse_codex_jsonl(raw: bytes, *, role: str | None = None) -> dict:

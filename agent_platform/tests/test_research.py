@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 
 from agent_platform.apps.api.main import create_app
 from agent_platform.ports.agent_runtime import RuntimeCancelled, RuntimePermissionRequired, RuntimeProgress, RuntimeResult
-from agent_platform.ports.agent_runtime import RuntimeRequest
+from agent_platform.ports.agent_runtime import RuntimeRequest, RuntimeUncertain
 from agent_platform.ports.errors import ConflictError
 from agent_platform.infrastructure.agent_runtime import AcpAgentRuntime, ApiAgentRuntime, CodexCliRuntime, HeadlessCliRuntime, parse_codex_jsonl
 
@@ -316,6 +316,46 @@ def test_runtime_adapters_use_local_fixtures_with_bounds(tmp_path,monkeypatch):
     else:raise AssertionError("CLI execution must enforce its timeout")
     acp=AcpAgentRuntime(lambda req,progress,cancelled:RuntimeResult("fixture"))
     assert acp.run(request,lambda _:None,lambda:False).text=="fixture"
+
+
+def _process_alive(pid):
+    """Independent liveness probe, never routed through the adapter's own stop helpers."""
+    if os.name == "nt":
+        probe = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True)
+        return str(pid) in probe.stdout
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def test_runtime_only_reports_a_stopped_attempt_once_the_child_is_confirmed_dead(tmp_path, monkeypatch):
+    """A child that survives every stop attempt is an unknown outcome, never a timeout.
+
+    ``taskkill``/``killpg`` and ``Popen.kill`` are stubbed out so the owned fixture child really
+    does survive the stop window: the adapter must raise ``RuntimeUncertain`` instead of reporting
+    a stopped attempt that may still be running, and this test independently reaps the child.
+    """
+    pid_file = tmp_path / "survivor.pid"
+    code = "import os,sys,time;open(sys.argv[1],'w').write(str(os.getpid()));time.sleep(30)"
+    monkeypatch.setattr(HeadlessCliRuntime, "_kill_tree", staticmethod(lambda proc: None))
+    monkeypatch.setattr(subprocess.Popen, "kill", lambda self: None)
+    runtime = HeadlessCliRuntime(sys.executable, ("-c", code, str(pid_file)))
+    request = RuntimeRequest("req_unconfirmed", "planner", "fixture prompt", tmp_path, timeout_seconds=1)
+    try:
+        runtime.run(request, lambda _: None, lambda: False)
+    except RuntimeUncertain:
+        pass
+    else:
+        raise AssertionError("an unconfirmed child stop must not be reported as a stopped attempt")
+    pid = int(pid_file.read_text(encoding="utf-8"))
+    try:
+        assert _process_alive(pid), "the adapter must not claim a stop its fixture child survived"
+    finally:
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"] if os.name == "nt" else ["kill", "-9", str(pid)],
+                       capture_output=True, check=False)
+    assert not _process_alive(pid), "the owned fixture child must be reaped by this test"
 
 
 def test_codex_jsonl_envelope_requires_completed_final_message_and_decodes_files():

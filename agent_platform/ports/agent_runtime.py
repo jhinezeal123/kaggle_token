@@ -12,6 +12,14 @@ class RuntimePermissionRequired(RuntimeError):
     """An agent requested a tool capability requiring a human decision."""
 
 
+class RuntimeUncertain(RuntimeError):
+    """An agent attempt stopped being observable: its process could not be confirmed dead.
+
+    Killing a local child is best effort, so a caller must treat this as an unknown outcome: no
+    cancellation is acknowledged, no result is reported for the attempt and it is never replayed.
+    """
+
+
 @dataclass(frozen=True, slots=True)
 class RuntimeRequest:
     request_id: str
