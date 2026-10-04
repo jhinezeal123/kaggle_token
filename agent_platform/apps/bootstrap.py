@@ -410,12 +410,16 @@ class Platform:
                                                    self.catalog.data_dir/"datasets")
         # The resolver is always consulted, exactly as before: it decides for itself whether the
         # Codex profile is enabled and returns (None, None) when it is not. The BYO CLI profile is
-        # only composed when that first resolver produced no authorized runtime.
+        # only composed when that first resolver produced no authorized runtime, and its caps are
+        # only adopted when it actually resolved one: with no authorized runtime at all the
+        # configured Codex caps stay in force.
         runtime,authorized_profile=_codex_profile(self.settings)
         max_minutes_cap,max_repair_cap=self.settings.codex_max_minutes,self.settings.codex_max_repairs
         if runtime is None:
-            runtime,authorized_profile=_headless_profile(self.settings)
-            max_minutes_cap,max_repair_cap=self.settings.agent_cli_max_minutes,self.settings.agent_cli_max_repairs
+            headless_runtime,headless_profile=_headless_profile(self.settings)
+            if headless_runtime is not None:
+                runtime,authorized_profile=headless_runtime,headless_profile
+                max_minutes_cap,max_repair_cap=self.settings.agent_cli_max_minutes,self.settings.agent_cli_max_repairs
         research = ResearchService(workspace_id, workbench, self.catalog.data_dir / "research",runtime,
                                    authorized_profile=authorized_profile,max_minutes_cap=max_minutes_cap,
                                    max_repair_cap=max_repair_cap,proposal_inputs=proposal_inputs)

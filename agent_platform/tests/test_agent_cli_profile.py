@@ -195,6 +195,39 @@ def _prepared_workspace(platform, *, slug):
     return workspace, runtime, body
 
 
+def test_owner_caps_stay_configured_when_no_runtime_resolves_at_all(tmp_path, monkeypatch):
+    receipts = tmp_path / "receipts.jsonl"
+    _, script = _fixture(tmp_path)
+    # Non-default Codex caps with Codex and the BYO profile both disabled: nothing resolves, so the
+    # owner-configured caps must stay exactly as configured instead of drifting to the BYO defaults.
+    settings = Settings(catalog_path=tmp_path / "none" / "catalog.sqlite3",
+                        codex_max_minutes=6, codex_max_repairs=2)
+    assert (settings.codex_max_minutes, settings.codex_max_repairs) == (6, 2)
+    assert (settings.agent_cli_max_minutes, settings.agent_cli_max_repairs) == (5, 0)
+    with _running_platform(settings, monkeypatch) as platform:
+        workspace = platform.workspaces.create(name="No runtime", slug="no-runtime", actor_id="local-user")
+        research = platform.workspace(workspace.id).research
+        assert research.runtime is None and research.authorized_profile is None
+        assert (research.max_minutes_cap, research.max_repair_cap) == (6, 2)
+        assert research.selects_authorized_runtime("team-cli", "cli") is False
+        with pytest.raises(ValueError, match="time budget cap"):
+            research.submit("local-user", "over the time cap", "EDA", "", runtime_kind="",
+                            budget={"max_minutes": 7, "max_repair_attempts": 0}, autonomy="propose_only")
+        with pytest.raises(ValueError, match="repair cap"):
+            research.submit("local-user", "over the repair cap", "EDA", "", runtime_kind="",
+                            budget={"max_minutes": 6, "max_repair_attempts": 3}, autonomy="bounded_repairs")
+        request = research.submit("local-user", "exactly within the configured caps", "EDA", "",
+                                  runtime_kind="", budget={"max_minutes": 6, "max_repair_attempts": 2},
+                                  autonomy="bounded_repairs")
+        assert request["status"] == "WAITING_USER", json.dumps(request, indent=2)
+        assert "installed_cli_or_runtime_authorization" in request["missing_items"]
+        with _client(platform) as client:
+            durable = client.get(f"/v1/workspaces/{workspace.id}/requests/{request['id']}").json()
+        assert durable["status"] == "WAITING_USER", json.dumps(durable, indent=2)
+        assert durable["missing_items"] and not durable.get("agent_sessions")
+    assert not list(tmp_path.rglob("receipts.jsonl"))       # the unused fixture never ran
+
+
 def test_settings_default_and_byo_config_contract(tmp_path):
     base = Settings(catalog_path=tmp_path / "catalog.sqlite3")
     assert base.agent_cli_enabled is False and base.agent_cli_profile == "local-cli"
