@@ -23,6 +23,7 @@ export function WorkspaceHealthPanel({workspaceId,onOpenConnections,onOpenRuns}:
   const [error,setError]=useState("");
   const [loading,setLoading]=useState(false);
   const [reload,setReload]=useState(0);
+  const [copied,setCopied]=useState(false);
   const generation=useRef(0);
   const visible=snapshot?.workspace_id===workspaceId?snapshot:null;
 
@@ -52,6 +53,14 @@ export function WorkspaceHealthPanel({workspaceId,onOpenConnections,onOpenRuns}:
   const coordinator=visible?.coordinator;
   const jobs=visible?.jobs;
   const accounts=visible?.accounts;
+  const member=visible?.member_cli;
+  const memberState=!member?"unknown":!member.enabled?"disabled":member.connected?"connected":"waiting";
+  const memberLabel={connected:"Connected",waiting:"Waiting for your connector",disabled:"Disabled on this coordinator",unknown:"Unknown"}[memberState];
+  const copyHint=async()=>{
+    if(!member?.hint)return;
+    try{await navigator.clipboard.writeText(member.hint);setCopied(true);window.setTimeout(()=>setCopied(false),4000);}
+    catch{setCopied(false);}
+  };
   const refreshJobs=accounts?.refresh_jobs;
   const observedRange=accounts?.observed_snapshot_count
     ? accounts.oldest_observed_at===accounts.newest_observed_at
@@ -102,6 +111,27 @@ export function WorkspaceHealthPanel({workspaceId,onOpenConnections,onOpenRuns}:
             {refreshJobs&&<p className="health-note" role="status">Recent refresh jobs: {refreshJobs.counts_by_state.failed} failed of {refreshJobs.sampled_count} sampled (up to {refreshJobs.sample_limit}).</p>}
             {refreshJobs?.recent_failures.map((failure,index)=><p className="health-failure" key={`${failure.updated_at||"unknown"}-${index}`}>{when(failure.updated_at)} · {failure.reason}</p>)}
             {accounts!.status==="unknown"&&<p className="health-note">Account cache freshness is unknown until an observation is saved.</p>}
+          </>}
+        </div>
+        <div className="health-block member-block">
+          <div className="health-block-head">
+            <h3>Your member connector</h3>
+            <span className={`pill ${memberState==="connected"?"local":memberState==="waiting"?"waiting":"unavailable"}`} role="status">{memberLabel}</span>
+          </div>
+          <p className="health-note">This is your own machine's connector for the <code>{member?.profile||"member-local"}</code> profile. Presence is read only for you, and a coordinator restart honestly reports not connected.</p>
+          {!member&&<p className="health-note">This coordinator does not report member connector state.</p>}
+          {member&&<>
+            <div className="setting-line"><span>Profile</span><strong>{member.profile}</strong></div>
+            <div className="setting-line"><span>Last seen from your machine</span><strong>{member.last_seen?`${when(member.last_seen)} (${age(member.last_seen)})`:"No connection from your machine yet"}</strong></div>
+            <div className="setting-line"><span>Limits this coordinator enforces</span><strong>{member.max_minutes} min · {member.max_repairs} repairs</strong></div>
+            {memberState==="disabled"&&<p className="health-note" role="status">This coordinator was started without the member connector enabled, so a member-local request cannot be served here yet.</p>}
+            {memberState==="waiting"&&<p className="health-note" role="status">A member-local request will wait for you. Run the command below on your own machine, keep it in the foreground, then resubmit.</p>}
+            {member.hint&&<>
+              <div className="member-command"><code>{member.hint}</code>
+                <button className="button subtle" onClick={()=>void copyHint()} aria-label="Copy the member connector command">{copied?"Copied":"Copy command"}</button>
+              </div>
+              <p className="health-note">Run this in the project directory on your own machine. It uses this project's configured runtime profile. Never paste tokens or credentials into it.</p>
+            </>}
           </>}
         </div>
       </div>

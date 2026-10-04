@@ -73,3 +73,8 @@
 .notion-notes .alert{flex-wrap:wrap;align-items:flex-start}
 .notion-notes .alert>strong{flex:1 1 100%}
 .notion-notes .alert>span{flex:1 1 100%;overflow-wrap:anywhere}
+.member-block code{font:11px var(--mono);color:var(--text)}
+.member-command{display:flex;gap:8px;align-items:flex-start;margin:6px 0 2px;flex-wrap:wrap}
+.member-command>code{flex:1 1 320px;min-width:240px;padding:6px 8px;border:1px solid var(--line);border-radius:4px;
+  background:var(--surface-sunken,rgba(127,127,127,.06));overflow-wrap:anywhere;user-select:all;line-height:1.5}
+.member-command>button{flex:0 0 auto}

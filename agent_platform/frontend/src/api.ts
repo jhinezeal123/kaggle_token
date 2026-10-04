@@ -136,10 +136,22 @@ export type KaggleAccount = {
 };
 export type AccountRefreshJob = {id:string;account_ref:string;state:string;error?:string|null;updated_at:string};
 
+/**
+ * This actor's own member-local connector state, exactly as Platform.member_status projects it
+ * (bootstrap.py:534-536). A pure read: it resolves no runtime, probes nothing, starts nothing and
+ * writes nothing. `connected` is the caller's own last-seen mark inside a short fixed window, so a
+ * coordinator restart honestly reports not connected rather than guessing.
+ */
+export type MemberCliStatus = {
+  enabled:boolean; profile:string; last_seen:string|null; connected:boolean;
+  max_minutes:number; max_repairs:number; hint:string;
+};
+
 export type WorkspaceHealth = {
   workspace_id:string;checked_at:string;
   coordinator:{status:string;running:boolean;last_successful_tick_at:string|null;last_failure_at:string|null;
     last_failure_category:string|null;consecutive_failures:number;stale_after_seconds:number};
+  member_cli?:MemberCliStatus;
   jobs:Record<"pending"|"running"|"done"|"failed",number>;
   accounts:{status:string;reason?:string;discovery_state?:string;discovery_error?:string|null;account_count?:number;
     stale_account_count?:number;quota_stale_count?:number;sessions_stale_count?:number;observed_snapshot_count?:number;
