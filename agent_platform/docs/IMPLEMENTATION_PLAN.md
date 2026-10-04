@@ -674,7 +674,9 @@ Windows diff integrity, request-stage reconciliation, and ETC Processing runner-
 - [ ] Durable sync versions/cursors, author mapping/conflicts, offline/restart and ambiguous write recovery.
 - [ ] 429/plan/payload errors surfaced; Notion/W&B outage does not block execution/cancellation.
 - [ ] Authorized real Notion/W&B integration checks after owner grants; no secret in browser/exports.
-- [ ] Operator docs: setup/start/stop, CLI watch/follow, policy, troubleshooting, backup/restore.
+- [x] Operator docs: setup/start/stop, CLI watch/follow, policy, troubleshooting, backup/restore.
+
+Local backup/restore operational checkpoint, 2026-10-04 (published `cc76d9154e990c757a68bd47a0358975216174ae`): on the `8be83fad` -> `9e08add0` chain (feature tree exactly `42bea3b`) plus that API fix, a real backup of a genuine smoke data directory restored into a new path left all 20 artifact files byte-identical and both databases `integrity_check=ok` with no foreign-key violations. The restored CPU-only policy came back disabled with its limits and its one spent reservation retained, and the restored coordinator answered all eight `/v1` probes HTTP 200. Re-configuring the public gate with the same verified account and pinned target keeps the runtime pin, so a raised cap is usable and the same cap stays spent (four real-bootstrap cases; the frozen 790/5 suite covers only the feature content).
 
 Local Notion run-mirror backend checkpoint, 2026-10-03 (temporary SQLite and fake HTTP only):
 
