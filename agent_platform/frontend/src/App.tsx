@@ -7,7 +7,7 @@ import {NotionNotesPanel} from "./NotionNotesPanel";
 import {WorkspaceAccountsPanel} from "./WorkspaceAccountsPanel";
 
 type Section = "Experiments" | "Resources" | "Settings";
-type Identity = {id:string; csrf_token:string|null; mode:string; runtime?:RuntimeDescriptor|null; capabilities?:MeCapabilities};
+type Identity = {id:string; csrf_token:string|null; mode:string; runtime?:RuntimeDescriptor|null; capabilities?:MeCapabilities; member_cli_enabled?:boolean};
 const NO_GLOBAL_CAPS:MeCapabilities = {can_admin_accounts:false, can_create_workspace:false};
 type Config = {baseline:Record<string, unknown>; data:Record<string, unknown>; evaluation:Record<string, unknown>};
 type LogPage = {items:Array<{sequence:number;created_at:string;level:string;text:string}>;next_cursor:number;gap?:boolean;retained_from?:number};
@@ -386,9 +386,9 @@ export default function App() {
   const runtimeUsable=runtimeConfigured&&runtime!.owner_allowed===true;
   const sharedAgent=runtimeUsable&&askRuntimeChoice==="shared";
   // The member-local profile is served by the member's OWN connector, so it is offered only when
-  // the coordinator says that profile is enabled. It is chosen explicitly and never becomes the
-  // default: a stored choice is kept, and the neutral save stays available either way.
-  const memberCliEnabled=globalCaps.member_cli_enabled===true;
+  // the coordinator says that profile is enabled. It is read from the top-level field the coordinator
+  // actually returns on /v1/me (sibling of capabilities), which is where that decision lives.
+  const memberCliEnabled=identity?.member_cli_enabled===true;
   const memberAgent=memberCliEnabled&&askRuntimeChoice==="member";
   // The budget maximum is the descriptor's real cap whenever that cap is well formed, even for an
   // actor who may not use the shared runtime: the policy applies to every save in this workspace.

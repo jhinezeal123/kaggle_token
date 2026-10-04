@@ -170,7 +170,7 @@ export class ApiError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
 }
 
-export type MeCapabilities = {can_admin_accounts:boolean; can_create_workspace:boolean; member_cli_enabled?:boolean};
+export type MeCapabilities = {can_admin_accounts:boolean; can_create_workspace:boolean};
 
 /**
  * The one local agent runtime the coordinator resolved at startup, exactly as `/v1/me` reports it.
