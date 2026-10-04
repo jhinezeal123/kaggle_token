@@ -79,6 +79,21 @@ def _assert_pinned_sdk() -> None:
         f"{_SDK_VERSION_PIN_MESSAGE}; installed kagglesdk distribution: {installed}")
 
 
+def _lookup(mapping: Any, *names: str) -> Any:
+    """Read the first present key from a vendor JSON projection.
+
+    The kernels read endpoints answer in JSON field names (camelCase), while the
+    generated request/response classes expose snake_case attributes. Accepting
+    either keeps this adapter readable if the projection is adjusted upstream.
+    """
+    if not isinstance(mapping, dict):
+        return None
+    for name in names:
+        if name in mapping:
+            return mapping[name]
+    return None
+
+
 class KaggleSdkAccountClient:
     """A single-account client. Credentials are arguments, never process globals."""
 
@@ -167,23 +182,75 @@ class KaggleSdkAccountClient:
             return self._in_child("get_kernel", (username, slug, version))
         return self._get_kernel(username, slug, version)
 
+    def _rest_read(self, path: str, params: dict[str, str]) -> dict[str, Any]:
+        """Read one declared REST endpoint with this account's pinned credential.
+
+        The kernels read operations are REST paths served under
+        https://www.kaggle.com/api/v1 with GET and query parameters. The generated
+        KaggleHttpClient cannot reach them: it always POSTs to
+        https://api.kaggle.com/v1/{service}/{method} and ignores the endpoint each
+        request declares, which is why every slug-keyed read answered HTTP 404
+        while the hand-rolled session log stream on the same credential succeeded.
+        This issues the request the endpoint actually declares, through the session
+        that already carries the credential, so no new transport, dependency or
+        credential path is introduced.
+        """
+        import json, requests
+        # An injected offline seam may serve the same REST surface directly, so
+        # request-contract tests never need a live vendor session (mirrors how
+        # identity() delegates to an injected client).
+        seam = getattr(self._api, "rest_get", None)
+        if callable(seam):
+            payload = seam(path, dict(params))
+            if not isinstance(payload, dict):
+                raise RuntimeError(f"Kaggle read {path} returned an unexpected payload shape")
+            return payload
+        url = f"{KAGGLE_LOGS_BASE_URL}{path}"
+        request = requests.Request("GET", url, params=params,
+                                   headers={"Accept": "application/json"})
+        prepared = self._http._session.prepare_request(request)
+        response = self._raw_send(prepared, allow_redirects=False, stream=True,
+                                  timeout=self._timeout)
+        try:
+            if response.status_code >= 300:
+                raise RuntimeError(
+                    f"Kaggle read {path} returned HTTP {response.status_code}; the exact "
+                    "attempt outcome may be ambiguous and must be reconciled before retrying")
+            body = response.raw.read(self._max_response_bytes + 1, decode_content=True)
+        finally:
+            response.close()
+        if len(body) > self._max_response_bytes:
+            raise KaggleResponseLimitError("Kaggle read response exceeds the configured content bound")
+        if not body:
+            raise RuntimeError(f"Kaggle read {path} returned an empty payload")
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeError, ValueError) as exc:
+            raise RuntimeError(f"Kaggle read {path} returned an unparsable payload") from exc
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"Kaggle read {path} returned an unexpected payload shape")
+        return payload
+
     def _get_kernel(self, username: str, slug: str, version: int | None = None) -> dict[str, Any]:
-        from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest
         self._assert_owner(username)
-        request = ApiGetKernelRequest()
-        request.user_name, request.kernel_slug = username, slug
-        if version is not None:
-            request.version_label = str(version)
-        response = self._api.get_kernel(request)
-        metadata = getattr(response, "metadata", None)
-        blob = getattr(response, "blob", None)
-        ref = getattr(metadata, "ref", "")
-        author = getattr(metadata, "author", "")
-        private = getattr(metadata, "is_private", False)
-        current_version = getattr(metadata, "current_version_number", 0)
-        source = getattr(blob, "source", "")
-        blob_slug = getattr(blob, "slug", "")
-        if (not metadata or not blob or ref != f"{username}/{slug}" or author != username
+        # The exact kernel read is the REST endpoint /api/v1/kernels/pull, which
+        # accepts no version label: it answers for the current version, and the
+        # pinned version is checked against it below. Supplying version_label here
+        # is what made every lookup answer "Kernel version with label 'N' not found".
+        payload = self._rest_read("/kernels/pull", {"user_name": username, "kernel_slug": slug})
+        metadata = _lookup(payload, "metadata")
+        blob = _lookup(payload, "blob")
+        ref = _lookup(metadata, "ref")
+        private = _lookup(metadata, "isPrivate", "is_private")
+        current_version = _lookup(metadata, "currentVersionNumber", "current_version_number")
+        source = _lookup(blob, "source")
+        blob_slug = _lookup(blob, "slug")
+        # The vendor projects `author` as a display name ("Cường Huỳnh Trung"), not
+        # the account handle, so the owning account is taken from the canonical ref
+        # and reported as `author` for callers that pin the owner.
+        owner = ref.split("/", 1)[0] if isinstance(ref, str) and "/" in ref else ""
+        if (not isinstance(metadata, dict) or not isinstance(blob, dict)
+                or ref != f"{username}/{slug}" or owner != username
                 or private is not True or type(current_version) is not int or current_version < 1
                 or not isinstance(source, str) or not source or blob_slug not in {slug, ref}):
             raise RuntimeError("Kaggle exact kernel lookup returned incomplete or mismatched private metadata")
@@ -191,8 +258,8 @@ class KaggleSdkAccountClient:
             raise RuntimeError("Kaggle exact kernel version differs from the pinned version")
         if len(source.encode("utf-8")) > 32_000_000:
             raise KaggleResponseLimitError("Kaggle kernel source exceeds the configured content bound")
-        return {"ref": ref, "author": author, "is_private": True,
-                "version_number": current_version, "kernel_id": getattr(metadata, "id", None),
+        return {"ref": ref, "author": owner, "is_private": True,
+                "version_number": current_version, "kernel_id": _lookup(metadata, "id"),
                 "source": source}
 
     def _identity(self) -> dict[str, Any]:
@@ -318,12 +385,17 @@ class KaggleSdkAccountClient:
         finally:response.close()
 
     def _status(self, username: str, slug: str, version: int) -> dict[str, Any]:
-        from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest
         self._assert_owner(username)
-        request = ApiGetKernelSessionStatusRequest()
-        request.user_name, request.kernel_slug, request.version_label = username, slug, str(version)
-        response = self._api.get_kernel_session_status(request)
-        return _fields(response, ("status", "failure_message"))
+        # /api/v1/kernels/status answers for the current version and rejects a
+        # version label outright, so the pinned version is not sent here. Callers
+        # that must pin a version read it through get_kernel first.
+        payload = self._rest_read("/kernels/status", {"user_name": username, "kernel_slug": slug})
+        status = _lookup(payload, "status")
+        if not isinstance(status, str) or not status:
+            raise RuntimeError("Kaggle exact status read omitted its kernel state")
+        failure = _lookup(payload, "failureMessage", "failure_message")
+        return {"status": status.upper(),
+                "failure_message": failure if isinstance(failure, str) else ""}
 
     def output_page(self, username: str, slug: str, version: int,
                     page_token: str | None) -> dict[str, Any]:
@@ -365,33 +437,38 @@ class KaggleSdkAccountClient:
 
     def _output_page(self, username: str, slug: str, version: int,
                      page_token: str | None) -> dict[str, Any]:
-        from kagglesdk.kernels.types.kernels_api_service import ApiListKernelSessionOutputRequest
         self._assert_owner(username)
-        request = ApiListKernelSessionOutputRequest()
-        request.user_name, request.kernel_slug, request.version_label = username, slug, str(version)
-        request.page_size = 100
+        # As with status, the output endpoint answers for the current version and
+        # refuses a version label, so the caller's version pin is enforced by the
+        # exact kernel read that precedes output collection.
+        params = {"user_name": username, "kernel_slug": slug, "page_size": "100"}
         if page_token is not None:
-            request.page_token = page_token
-        response = self._api.list_kernel_session_output(request)
-        raw_files=getattr(response,"files",[]) or []
-        if len(raw_files)>100:raise RuntimeError("Kaggle output page exceeded the file-count limit")
-        files=[]
+            params["page_token"] = page_token
+        payload = self._rest_read("/kernels/output", params)
+        raw_files = _lookup(payload, "files")
+        if raw_files is None:
+            raw_files = []
+        if not isinstance(raw_files, list) or len(raw_files) > 100:
+            raise RuntimeError("Kaggle output page exceeded the file-count limit")
+        files = []
         for item in raw_files:
-            file_name=getattr(item,"file_name","")
-            url=getattr(item,"url","")
-            if (not isinstance(file_name,str) or not isinstance(url,str)
-                    or len(file_name)>255 or len(url)>2048):
+            file_name = _lookup(item, "fileName", "file_name")
+            url = _lookup(item, "url")
+            if (not isinstance(file_name, str) or not isinstance(url, str)
+                    or len(file_name) > 255 or len(url) > 2048):
                 raise RuntimeError("Kaggle output page contained an invalid file record")
-            files.append({"file_name":file_name,"url":url})
-        log=getattr(response,"log","")
-        log_truncated=False
-        if not isinstance(log,str):log=""
-        if len(log.encode("utf-8",errors="replace"))>256_000:
-            raw=log.encode("utf-8",errors="replace")[-256_000:]
-            log="\n[older provider log bytes omitted]\n"+raw.decode("utf-8",errors="replace")
-            log_truncated=True
-        return {"files":files,"log":log,"log_truncated":log_truncated,
-                "next_page_token":getattr(response,"next_page_token","") or ""}
+            files.append({"file_name": file_name, "url": url})
+        log = _lookup(payload, "log")
+        log_truncated = False
+        if not isinstance(log, str):
+            log = ""
+        if len(log.encode("utf-8", errors="replace")) > 256_000:
+            raw = log.encode("utf-8", errors="replace")[-256_000:]
+            log = "\n[older provider log bytes omitted]\n" + raw.decode("utf-8", errors="replace")
+            log_truncated = True
+        next_token = _lookup(payload, "nextPageToken", "next_page_token")
+        return {"files": files, "log": log, "log_truncated": log_truncated,
+                "next_page_token": next_token if isinstance(next_token, str) else ""}
 
     def cancel_session(self, session_id: int) -> None:
         self._ensure_open()

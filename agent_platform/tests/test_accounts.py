@@ -318,21 +318,27 @@ def test_kaggle_sdk_boundary_uses_exact_saved_identity_and_session_only():
     from agent_platform.infrastructure.kaggle_sdk_client import KaggleSdkAccountClient
 
     class Api:
+        def __init__(self):
+            self.rest_calls=[]
+            self.output_payload={"files":[{"fileName":"out.csv","url":"https://storage.googleapis.com/valid"}],
+                                 "log":"provider log","nextPageToken":"next"}
         def identity(self):return {"active":True,"username":"verified-user"}
         def save_kernel(self, request):
             return SimpleNamespace(ref=request.slug,url="https://kaggle.com/kernels/me/job",version_number=7,kernel_id="kern-7",error="",invalid_competition_sources=[])
-        def get_kernel_session_status(self, request):
-            self.status_request=request
-            return SimpleNamespace(status="RUNNING",failure_message="")
-        def get_kernel(self, request):
-            self.kernel_request=request
-            metadata=SimpleNamespace(ref=f"{request.user_name}/{request.kernel_slug}",
-                author=request.user_name,is_private=True,current_version_number=7,id=77)
-            blob=SimpleNamespace(slug=request.kernel_slug,source="exact protected source")
-            return SimpleNamespace(metadata=metadata,blob=blob)
-        def list_kernel_session_output(self, request):
-            self.output_request=request
-            return SimpleNamespace(files=[],next_page_token="next")
+        def rest_get(self, path, params):
+            self.rest_calls.append((path,params))
+            if path == "/kernels/pull":
+                # The vendor projects `author` as a display name, never the account
+                # handle, so an owner check must be satisfied from the canonical ref.
+                return {"metadata":{"ref":f"{params['user_name']}/{params['kernel_slug']}",
+                                    "author":"Verified User (display name)","isPrivate":True,
+                                    "currentVersionNumber":7,"id":77},
+                        "blob":{"slug":params["kernel_slug"],"source":"exact protected source"}}
+            if path == "/kernels/status":
+                return {"status":"complete","failureMessage":""}
+            if path == "/kernels/output":
+                return self.output_payload
+            raise AssertionError(f"unexpected Kaggle read {path}")
         def cancel_kernel_session(self, request):
             self.cancel_request=request
     api=Api()
@@ -340,20 +346,40 @@ def test_kaggle_sdk_boundary_uses_exact_saved_identity_and_session_only():
     saved=client.save_kernel({"slug":"verified-user/unique-attempt-1","is_private":True,
                               "kernel_execution_type":"SAVE_AND_RUN_ALL"})
     assert saved["ref"] == "verified-user/unique-attempt-1" and saved["version_number"] == 7
-    assert client.status("verified-user","unique-attempt-1",7)["status"] == "RUNNING"
-    assert api.status_request.version_label == "7"
+    assert client.status("verified-user","unique-attempt-1",7)["status"] == "COMPLETE"
     recovered=client.get_kernel("verified-user","unique-attempt-1",7)
     assert recovered["ref"]=="verified-user/unique-attempt-1"
+    assert recovered["author"]=="verified-user" and recovered["is_private"] is True
     assert recovered["version_number"]==7 and recovered["source"]=="exact protected source"
-    assert api.kernel_request.version_label=="7"
-    assert client.output_page("verified-user","unique-attempt-1",7,None)["next_page_token"] == "next"
-    assert api.output_request.page_size == 100
-    assert api.output_request.page_token == ""
-    api.list_kernel_session_output=lambda request:SimpleNamespace(
-        files=[SimpleNamespace(file_name="f"*256,url="https://storage.googleapis.com/valid")],next_page_token="")
+    assert recovered["kernel_id"]==77
+    page=client.output_page("verified-user","unique-attempt-1",7,None)
+    assert page["next_page_token"]=="next" and page["log"]=="provider log"
+    assert page["files"]==[{"file_name":"out.csv","url":"https://storage.googleapis.com/valid"}]
+    # Every read resolves the exact owner/slug through the declared REST endpoints
+    # and never sends a version label: the provider rejects a label outright, which
+    # is what made every slug-keyed read answer HTTP 404.
+    assert [path for path,_ in api.rest_calls]==["/kernels/status","/kernels/pull","/kernels/output"]
+    assert all(params.get("user_name")=="verified-user"
+               and params.get("kernel_slug")=="unique-attempt-1" for _,params in api.rest_calls)
+    assert all("version_label" not in params for _,params in api.rest_calls)
+    assert dict(api.rest_calls)["/kernels/output"]["page_size"]=="100"
+    assert client.output_page("verified-user","unique-attempt-1",7,"tok")["next_page_token"]=="next"
+    assert dict(api.rest_calls)["/kernels/output"]=={"user_name":"verified-user",
+        "kernel_slug":"unique-attempt-1","page_size":"100","page_token":"tok"}
+    api.output_payload={"files":[{"fileName":"f"*256,"url":"https://storage.googleapis.com/valid"}],
+                        "nextPageToken":""}
     try:client.output_page("verified-user","unique-attempt-1",7,None)
     except RuntimeError as exc:assert "invalid file record" in str(exc)
     else:raise AssertionError("oversized Kaggle output paths must be rejected, never silently truncated")
+    api.output_payload={"files":[],"log":"x"*300_000,"nextPageToken":""}
+    truncated=client.output_page("verified-user","unique-attempt-1",7,None)
+    assert truncated["log_truncated"] is True
+    assert len(truncated["log"].encode("utf-8"))<300_000
+    api.output_payload={"files":[{"fileName":"out.csv","url":"https://storage.googleapis.com/valid"}],
+                        "log":"provider log","nextPageToken":"next"}
+    try:client.get_kernel("verified-user","unique-attempt-1",4)
+    except RuntimeError as exc:assert "differs from the pinned version" in str(exc)
+    else:raise AssertionError("an exact kernel read must refuse a version other than the pinned one")
     client.cancel_session(53)
     assert api.cancel_request.kernel_session_id == 53
     for invalid in (0,-1,True):
@@ -367,6 +393,102 @@ def test_kaggle_sdk_boundary_uses_exact_saved_identity_and_session_only():
     except ValueError:pass
     else:raise AssertionError("kernel slug cannot select another account")
     client.close()
+
+
+def test_kaggle_sdk_exact_kernel_read_refuses_incomplete_or_mismatched_metadata():
+    from types import SimpleNamespace
+    from agent_platform.infrastructure.kaggle_sdk_client import KaggleSdkAccountClient
+
+    base_meta={"ref":"verified-user/attempt","author":"Display Name","isPrivate":True,
+               "currentVersionNumber":3,"id":11}
+    base_blob={"slug":"attempt","source":"frozen notebook bytes"}
+
+    class Api:
+        def __init__(self):self.payload={"metadata":dict(base_meta),"blob":dict(base_blob)}
+        def rest_get(self, path, params):
+            assert path=="/kernels/pull"
+            return self.payload
+    api=Api();client=KaggleSdkAccountClient("verified-user","secret-token",client=api)
+    # A display-name `author` is expected and must not defeat the owner check.
+    assert client.get_kernel("verified-user","attempt",3)["author"]=="verified-user"
+    refusals={
+        "a foreign owner":{"metadata":{**base_meta,"ref":"someone-else/attempt"}},
+        "a public kernel":{"metadata":{**base_meta,"isPrivate":False}},
+        "no current version":{"metadata":{**base_meta,"currentVersionNumber":0}},
+        "an empty source":{"blob":{**base_blob,"source":""}},
+        "a mismatched blob slug":{"blob":{**base_blob,"slug":"other-slug"}},
+        "absent metadata":{"metadata":None},
+    }
+    for label,patch in refusals.items():
+        api.payload={"metadata":dict(base_meta),"blob":dict(base_blob)}
+        api.payload.update(patch)
+        try:client.get_kernel("verified-user","attempt",3)
+        except RuntimeError:pass
+        else:raise AssertionError(f"exact kernel read must refuse {label}")
+    client.close()
+
+
+def test_kaggle_sdk_rest_read_bounds_and_error_mapping():
+    from types import SimpleNamespace
+    from agent_platform.infrastructure import kaggle_sdk_client as sdk
+
+    class Raw:
+        def __init__(self,body):self._body=body
+        def read(self,amount,decode_content=True):return self._body[:amount]
+    class Response:
+        def __init__(self,status,body):
+            self.status_code=status;self.raw=Raw(body);self.closed=False
+        def close(self):self.closed=True
+    class Session:
+        def __init__(self):
+            self.prepared=[];self.closed=False
+        def prepare_request(self,request):
+            prepared=request.prepare()
+            self.prepared.append(prepared);return prepared
+        def close(self):self.closed=True
+
+    def built(body,status=200,max_response_bytes=1024):
+        client=sdk.KaggleSdkAccountClient("verified-user","secret-token",client=SimpleNamespace())
+        session=Session();seen={}
+        client._http=SimpleNamespace(_session=session)
+        client._max_response_bytes=max_response_bytes
+        def raw_send(prepared,**kwargs):
+            seen["url"]=prepared.url;seen["method"]=prepared.method;seen["timeout"]=kwargs.get("timeout")
+            return Response(status,body)
+        client._raw_send=raw_send
+        return client,session,seen
+
+    client,session,seen=built(b'{"metadata":{}}')
+    assert client._rest_read("/kernels/pull",{"user_name":"verified-user","kernel_slug":"attempt"})=={"metadata":{}}
+    assert seen["method"]=="GET" and seen["url"].startswith("https://www.kaggle.com/api/v1/kernels/pull")
+    assert "user_name=verified-user" in seen["url"] and "version_label" not in seen["url"]
+    client.close()
+
+    client,_,_=built(b"x"*4096)
+    try:client._rest_read("/kernels/pull",{})
+    except sdk.KaggleResponseLimitError:pass
+    else:raise AssertionError("a read beyond the response bound must be refused")
+
+    client,_,_=built(b'{"code":404,"message":"Not found"}',status=404)
+    try:client._rest_read("/kernels/pull",{})
+    except RuntimeError as exc:
+        assert "HTTP 404" in str(exc) and "reconciled before retrying" in str(exc)
+    else:raise AssertionError("an ambiguous read failure must not be silently accepted")
+
+    client,_,_=built(b"")
+    try:client._rest_read("/kernels/pull",{})
+    except RuntimeError as exc:assert "empty payload" in str(exc)
+    else:raise AssertionError("an empty read payload must be refused")
+
+    client,_,_=built(b"not json")
+    try:client._rest_read("/kernels/pull",{})
+    except RuntimeError as exc:assert "unparsable" in str(exc)
+    else:raise AssertionError("an unparsable read payload must be refused")
+
+    client,_,_=built(b"[1,2,3]")
+    try:client._rest_read("/kernels/pull",{})
+    except RuntimeError as exc:assert "unexpected payload shape" in str(exc)
+    else:raise AssertionError("a non-object read payload must be refused")
 
 
 def test_kaggle_sdk_save_errors_and_inexact_responses_are_rejected():
@@ -1119,6 +1241,38 @@ def test_kaggle_log_replay_uses_local_offset_without_fabricating_upstream_page_t
     assert second.next_cursor.split(":",1)[0]==str(len("same\nsame\ncafé\nlast".encode()))
     assert not first.gap and not second.has_more
     assert calls==[("https://www.kaggleusercontent.com/log",1_000_000)]*2
+
+
+def test_kaggle_log_generation_reports_real_ids_only_after_the_handle_is_confirmed(tmp_path):
+    # Until a launch is positively reconciled the durable handle carries no version and
+    # no session, so the log generation must say exactly that instead of implying that
+    # output exists; a confirmed handle must name the exact version and session it reads.
+    from agent_platform.infrastructure.kaggle_notebook_env import KaggleNotebookEnv
+    cookie=tmp_path/"cookie.json";cookie.write_text("fixture",encoding="utf-8")
+    reads=[]
+    class Client:
+        def identity(self):return {"active":True,"username":"alice"}
+        def session_logs(self,session_id):
+            reads.append(session_id)
+            return [{"stream_name":"stdout","time":1.0,"data":"hello\n"},
+                    {"stream_name":"stderr","time":2.0,"data":"boom\n"}]
+        def close(self):pass
+    env=KaggleNotebookEnv(tmp_path,lambda ref:None,
+        lambda ref:{"api_token":"fixture","cookie_file":str(cookie)},client_factory=lambda *args:Client())
+    ref="alice/ailab-"+"a"*32
+    value={"adapter":"kaggle-v1","run_id":"run_"+"a"*32,"slug":ref,"actual_ref":ref,
+           "username":"alice","account_ref":"alice.txt"}
+    env._handle=lambda raw:dict(value)
+    unrecovered=env.pull_logs("opaque","",10,final=False)
+    assert unrecovered.generation==f"{ref}:vNone:sNone"
+    assert unrecovered.entries==() and not unrecovered.has_more and not unrecovered.gap
+    assert reads==[],"an unreconciled launch must not be asked for logs at all"
+    value.update(version=1,script_version_id=72,kernel_id=73,session_id=74)
+    confirmed=env.pull_logs("opaque","",10,final=False)
+    assert confirmed.generation==f"{ref}:v1:s74"
+    assert reads==[74]
+    assert [(entry["text"],entry["level"]) for entry in confirmed.entries]==[("hello\n","INFO"),
+                                                                           ("boom\n","ERROR")]
 
 
 def test_kaggle_log_snapshot_cursor_handles_partial_utf8_and_rotation(tmp_path):

@@ -328,6 +328,23 @@ account/browser functions until parity. Prefer per-account reused SDK/client for
 calls rather than starting a new Kaggle CLI for every read. Browser only where API lacks the needed
 account feature. Measure provider timings independently from fast cached UI reads.
 
+### 11.1 Kernel read transport (measured on the live API, 2026-10-04)
+
+The kernel read operations are REST paths under `https://www.kaggle.com/api/v1`, called with GET and
+query parameters: `/kernels/pull`, `/kernels/status`, `/kernels/output` and
+`/kernels/sessions/{kernel_session_id}/logs/stream`. The generated `kagglesdk` `KaggleHttpClient`
+cannot reach them: `call()` always POSTs to `https://api.kaggle.com/v1/{service}/{method}` and ignores
+the endpoint each request class declares. `SaveKernel` is served on that RPC surface, which is why a
+launch succeeds while every slug-keyed read answers HTTP 404 — including for kernels that plainly
+exist and are owned by the calling account.
+
+- Do not send `version_label` to these reads. They answer for the current version, and a label is
+  rejected outright with `Kernel version with label '<n>' not found.` Pin a version by comparing
+  `currentVersionNumber` from `/kernels/pull` against the intended version and refusing a mismatch.
+- The `/kernels/pull` projection reports `metadata.author` as a display name, never the account
+  handle. Pin the owning account from the canonical `metadata.ref` (`owner/slug`) instead.
+- `/kernels/status` answers a lowercase state (`complete`), which the adapter normalises before use.
+
 ## 12. UI implementation target
 
 Integrated resource/account view inside one dashboard, no separate daily account-manager app.
