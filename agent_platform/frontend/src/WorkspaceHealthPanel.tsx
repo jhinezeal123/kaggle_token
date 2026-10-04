@@ -1,5 +1,5 @@
 import {useEffect, useRef, useState} from "react";
-import {request, WorkspaceHealth, workspacePath} from "./api";
+import {memberStatus, request, MemberCliStatus, WorkspaceHealth, workspacePath} from "./api";
 
 const when = (value?:string|null) => value ? new Date(value).toLocaleString([], {dateStyle:"medium",timeStyle:"short"}) : "No observation recorded";
 const age = (value?:string|null) => {
@@ -50,10 +50,34 @@ export function WorkspaceHealthPanel({workspaceId,onOpenConnections,onOpenRuns}:
     return()=>{alive=false;generation.current++;window.clearInterval(timer);};
   },[workspaceId,reload]);
 
+  // The connector block reads the caller's OWN status endpoint. Fall back to the health snapshot
+  // only when that endpoint is not served yet, so a writer is never dependent on owner-only
+  // diagnostics to find out whether their own connector is visible.
+  const [ownConnector,setOwnConnector]=useState<MemberCliStatus|null>(null);
+  const [ownConnectorError,setOwnConnectorError]=useState("");
+  useEffect(()=>{
+    if(!workspaceId)return;
+    let alive=true;let polling=false;
+    const poll=async()=>{
+      if(document.visibilityState!=="visible"||polling)return;
+      polling=true;
+      try{
+        const result=await memberStatus(workspaceId);
+        if(alive){setOwnConnector(result);setOwnConnectorError("");}
+      }catch(reason){
+        if(alive){setOwnConnector(null);setOwnConnectorError((reason as Error).message);}
+      }finally{polling=false;}
+    };
+    void poll();
+    const timer=window.setInterval(()=>void poll(),10000);
+    return()=>{alive=false;window.clearInterval(timer);};
+  },[workspaceId,reload]);
+
   const coordinator=visible?.coordinator;
   const jobs=visible?.jobs;
   const accounts=visible?.accounts;
-  const member=visible?.member_cli;
+  const member=ownConnector||visible?.member_cli;
+  const memberSource=ownConnector?"own":visible?.member_cli?"health":"none";
   const memberState=!member?"unknown":!member.enabled?"disabled":member.connected?"connected":"waiting";
   const memberLabel={connected:"Connected",waiting:"Waiting for your connector",disabled:"Off on this coordinator",unknown:"Not reported"}[memberState];
   // The documented CLI template. Only two values are filled from context the page already knows
@@ -130,7 +154,10 @@ export function WorkspaceHealthPanel({workspaceId,onOpenConnections,onOpenRuns}:
             <span className={`pill ${memberState==="connected"?"local":memberState==="waiting"?"waiting":"unavailable"}`} role="status">{memberLabel}</span>
           </div>
           <p className="health-note">Runs your own stage jobs on your own machine instead of the coordinator's.</p>
-          {!member&&<p className="health-note">This coordinator does not report member connector state.</p>}
+          {!member&&<p className="health-note">{ownConnectorError
+            ?"Your connector state could not be read from this coordinator."
+            :"This coordinator does not report member connector state yet."}</p>}
+          {member&&memberSource==="health"&&<p className="health-note">Read from the workspace health snapshot.</p>}
           {member&&<>
             <div className="setting-line"><span>Profile</span><strong>{member.profile}</strong></div>
             <div className="setting-line"><span>Last seen from your machine</span><strong>{member.last_seen?`${when(member.last_seen)} (${age(member.last_seen)})`:"No connection from your machine yet"}</strong></div>

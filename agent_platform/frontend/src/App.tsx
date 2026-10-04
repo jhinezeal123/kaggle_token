@@ -16,7 +16,7 @@ type Artifact = {id:string;kind:string;relative_path:string;sha256:string;size_b
 // approval endpoint checks, baseline_id pins the proposal to one workspace experiment, and
 // report carries the validated proposal pins. The reviewed diff bytes are not addressable
 // through any endpoint, so the UI shows pins and hashes and never claims the code was read.
-type RequestRecord = {id:string;text:string;task_kind:string;status:string;agent_profile?:string;waiting_reason?:string;required_action?:string;stages:Array<{stage:string;state:string;detail:string}>;created_by?:string;autonomy?:string;baseline_id?:string;metrics_allowed?:boolean;evaluation?:Record<string,unknown>|null;data_spec?:Record<string,unknown>;diff_sha256?:string;files?:string[];report?:ProposalReport};
+type RequestRecord = {id:string;text:string;task_kind:string;status:string;agent_profile?:string;waiting_reason?:string;required_action?:string;missing_items?:string[];approved_by?:string|null;launched_by?:string|null;stages:Array<{stage:string;state:string;detail:string}>;created_by?:string;autonomy?:string;baseline_id?:string;metrics_allowed?:boolean;evaluation?:Record<string,unknown>|null;data_spec?:Record<string,unknown>;diff_sha256?:string;files?:string[];report?:ProposalReport};
 
 // Owner approval intents. The key is minted once per exact launch scope (workspace, request,
 // actor and the pinned proposal identity) and persisted BEFORE the first POST, so an ambiguous
@@ -192,7 +192,7 @@ export default function App() {
   // The next save's runtime choice. The neutral save stays available to every writer; the
   // coordinator agent can only be chosen when the descriptor resolved one and this actor is the
   // machine owner, so a member never posts the shared profile and never earns a 403 for it.
-  const [askRuntimeChoice,setAskRuntimeChoice]=useState<"save"|"shared">("save");
+  const [askRuntimeChoice,setAskRuntimeChoice]=useState<"save"|"shared"|"member">("save");
   // True once the user typed a budget themselves: the descriptor may clamp an untouched default
   // down to the real cap, but it never rewrites a number someone entered.
   const askMinutesTouched=useRef(false);
@@ -293,6 +293,11 @@ export default function App() {
     &&typeof runtime!.owner_allowed==="boolean";
   const runtimeUsable=runtimeConfigured&&runtime!.owner_allowed===true;
   const sharedAgent=runtimeUsable&&askRuntimeChoice==="shared";
+  // The member-local profile is served by the member's OWN connector, so it is offered only when
+  // the coordinator says that profile is enabled. It is chosen explicitly and never becomes the
+  // default: a stored choice is kept, and the neutral save stays available either way.
+  const memberCliEnabled=globalCaps.member_cli_enabled===true;
+  const memberAgent=memberCliEnabled&&askRuntimeChoice==="member";
   // The budget maximum is the descriptor's real cap whenever that cap is well formed, even for an
   // actor who may not use the shared runtime: the policy applies to every save in this workspace.
   const runtimeCap=runtimeCapsValid?runtime!.max_minutes as number:null;
@@ -303,7 +308,8 @@ export default function App() {
   // Minutes are whole minutes: a fractional entry is refused instead of being rounded for the user.
   const askMinutesValid=Number.isInteger(askMinutes)&&askMinutes>=1&&!askCapExceeded;
   // Static, descriptor-derived wording. Never a live probe, a path or an environment name.
-  const askHint=!runtimeKnown?"Saves only · the coordinator runtime descriptor could not be read; refresh to retry."
+  const askHint=memberAgent?"Runs on your own machine through your member connector; if it is not running, the request waits for you."
+    :!runtimeKnown?"Saves only · the coordinator runtime descriptor could not be read; refresh to retry."
     :sharedAgent?`Uses ${runtime!.profile} · propose only · 0 repairs`
     :runtimeConfigured?(runtime!.owner_allowed?"Saves only · the coordinator agent stays available for the owner."
       :"Saves only · using the coordinator agent is coordinator-owner only here.")
@@ -553,7 +559,10 @@ export default function App() {
   function proposalGate(req:RequestRecord):{eligible:boolean;reason:string}{
     const actor=identity?.id||"";
     if(!actor)return {eligible:false,reason:"The signed-in actor is not known yet."};
-    if(req.created_by!==actor)return {eligible:false,reason:"Only the request owner may approve its saved proposal."};
+    // A saved proposal may be approved by its own author, or by the workspace owner acting on
+    // someone else's proposal. The author and the approving actor are separate identities and are
+    // shown separately; approving never rewrites who proposed the work.
+    if(req.created_by!==actor&&chosenWorkspace?.role!=="owner")return {eligible:false,reason:"Only the request author or the workspace owner may approve a saved proposal."};
     if(chosenWorkspace?.role!=="owner")return {eligible:false,reason:"Approving spends shared local compute, which stays with the workspace owner."};
     // The server requires the configured coordinator owner as well as the workspace owner, because
     // approval spends the machine's shared local compute. Members who own their own workspace are
@@ -578,8 +587,8 @@ export default function App() {
     // A neutral save sends empty selection fields, which the schema accepts and the server persists
     // as a durable WAITING_USER request. The coordinator agent is only ever selected when the
     // descriptor resolved it and this actor is the machine owner.
-    const submittedProfile=sharedAgent?(runtime?.profile||""):"";
-    const body={text:draft,task_kind:askType,agent_profile:submittedProfile,runtime_kind:sharedAgent?"cli":"",budget:{max_minutes:askMinutes,max_repair_attempts:0},autonomy:"propose_only"};
+    const submittedProfile=memberAgent?"member-local":sharedAgent?(runtime?.profile||""):"";
+    const body={text:draft,task_kind:askType,agent_profile:submittedProfile,runtime_kind:(sharedAgent||memberAgent)?"cli":"",budget:{max_minutes:askMinutes,max_repair_attempts:0},autonomy:"propose_only"};
     // The key covers the whole submitted body -- text, task kind, the exact budget numbers, the
     // profile, the runtime kind and the autonomy -- so retrying an unchanged body replays one intent
     // while any change to it (including the constant repair budget) mints a new one.
@@ -753,7 +762,7 @@ export default function App() {
           {experiments.map(exp=><div className="experiment-row" key={exp.id}><div><strong>{exp.name}</strong><small>{exp.change_summary||exp.objective}</small></div><code>{String(exp.config?.recipe||"—")}</code><span className="muted">{exp.status}</span><button className="button mini primary" disabled={busy||!launchProvider||(launchProvider==="kaggle"?(!chosenLaunch||!canLaunchKaggle):!canRunLocal)} onClick={()=>void launch(exp)}>Start run</button></div>)}
           {!experiments.length&&<div className="empty-state"><span>◫</span><strong>No experiments yet</strong><small>Create an experiment above, then start a run from its pinned local recipe.</small></div>}
           <details className="requests-box"><summary>Requests <span className="count">{requests.length} saved</span></summary>
-          <form className="ask-form" onSubmit={submitAsk}><label className="sr-only" htmlFor="ask">Describe a task</label><textarea id="ask" value={ask} onChange={e=>setAsk(e.target.value)} placeholder="Describe a research or analysis task…" required/><div><select aria-label="Task type" value={askType} onChange={e=>{selectionChanged();setAskType(e.target.value);}}>{["TRAINING","EDA","Processing","Testing","Other"].map(x=><option key={x} value={x}>{x+(["EDA","Testing","Other"].includes(x)?" · proposal only":"")}</option>)}</select><label>Agent<select aria-label="Agent profile" value={sharedAgent?"shared":"save"} onChange={e=>{selectionChanged();setAskRuntimeChoice(e.target.value==="shared"?"shared":"save");}}><option value="save">Save request only</option>{runtimeConfigured&&<option value="shared" disabled={!runtimeUsable}>Use coordinator agent · {runtime?.profile} · cap {runtimeCap} min / {runtime?.max_repairs} repairs</option>}</select></label><label>Budget (minutes)<input aria-label="Agent time budget in minutes" type="number" min={1} max={runtimeCap??120} value={askMinutes} onChange={e=>{askMinutesTouched.current=true;selectionChanged();setAskMinutes(Number(e.target.value));}}/></label><span className="muted">{askHint}</span>{["EDA","Testing","Other"].includes(askType)&&<small className="muted">Proposal only · this kind cannot be approved or run from this screen. To execute it, create a New experiment with Notebook type ETC and subtype {askType}.</small>}{askCapExceeded&&<small className="warning-text" role="alert">Cap is {runtimeCap} minutes for this coordinator; lower the budget or ask the owner to raise it.</small>}<button className="button subtle" disabled={busy||!ask||!canWriteRequest||!askMinutesValid}>Submit request ↗</button></div>{!canWriteRequest&&<small className="muted">Your workspace role is read-only, so a request cannot be saved here.</small>}{askKeyRefusal&&<div className="alert warning">{askKeyRefusal}</div>}</form>
+          <form className="ask-form" onSubmit={submitAsk}><label className="sr-only" htmlFor="ask">Describe a task</label><textarea id="ask" value={ask} onChange={e=>setAsk(e.target.value)} placeholder="Describe a research or analysis task…" required/><div><select aria-label="Task type" value={askType} onChange={e=>{selectionChanged();setAskType(e.target.value);}}>{["TRAINING","EDA","Processing","Testing","Other"].map(x=><option key={x} value={x}>{x+(["EDA","Testing","Other"].includes(x)?" · proposal only":"")}</option>)}</select><label>Agent<select aria-label="Agent profile" value={memberAgent?"member":sharedAgent?"shared":"save"} onChange={e=>{selectionChanged();setAskRuntimeChoice(e.target.value==="member"?"member":e.target.value==="shared"?"shared":"save");}}><option value="save">Save request only</option>{runtimeConfigured&&<option value="shared" disabled={!runtimeUsable}>Use coordinator agent · {runtime?.profile} · cap {runtimeCap} min / {runtime?.max_repairs} repairs</option>}{memberCliEnabled&&<option value="member">Use my own machine · member-local · runs on your connector</option>}</select></label><label>Budget (minutes)<input aria-label="Agent time budget in minutes" type="number" min={1} max={runtimeCap??120} value={askMinutes} onChange={e=>{askMinutesTouched.current=true;selectionChanged();setAskMinutes(Number(e.target.value));}}/></label><span className="muted">{askHint}</span>{["EDA","Testing","Other"].includes(askType)&&<small className="muted">Proposal only · this kind cannot be approved or run from this screen. To execute it, create a New experiment with Notebook type ETC and subtype {askType}.</small>}{askCapExceeded&&<small className="warning-text" role="alert">Cap is {runtimeCap} minutes for this coordinator; lower the budget or ask the owner to raise it.</small>}<button className="button subtle" disabled={busy||!ask||!canWriteRequest||!askMinutesValid}>Submit request ↗</button></div>{!canWriteRequest&&<small className="muted">Your workspace role is read-only, so a request cannot be saved here.</small>}{askKeyRefusal&&<div className="alert warning">{askKeyRefusal}</div>}</form>
           {requests.map(req=>{
             const gate=proposalGate(req);
             const scopeId=approvalId(workspaceId,req.id,identity?.id||"");
@@ -779,8 +788,8 @@ export default function App() {
             return <div className="request-row" key={req.id}><div>
               <strong>{req.text}</strong>
               <small>{req.task_kind} · {req.stages.map(s=>`${s.stage}: ${s.state}`).join(" / ")}</small>
-              <small className="warning-text">{req.waiting_reason} {req.required_action}</small>
-              <small>{mode} · actor {req.created_by||"unknown"} · {req.agent_profile?`agent profile ${req.agent_profile}`:"no agent selected"} · proposal {req.id.slice(0,12)}</small>
+              <small className="warning-text">{req.waiting_reason} {req.required_action}{req.missing_items?.length?` Missing: ${req.missing_items.join(", ")}.`:""}</small>
+              <small>{mode} · proposed by {req.created_by||"unknown"}{req.approved_by?` · approved by ${req.approved_by}`:""}{req.launched_by&&req.launched_by!==req.approved_by?` · launched by ${req.launched_by}`:""} · {req.agent_profile?`agent profile ${req.agent_profile}`:"no agent selected"} · proposal {req.id.slice(0,12)}</small>
               {req.baseline_id&&<small>Pinned baseline {req.baseline_id.slice(0,12)}{pinnedDiff?` · proposal diff SHA ${pinnedDiff.slice(0,12)}`:""}{req.files?.length?` · validated files ${req.files.join(", ")}`:""}</small>}
               {evidence&&<small>Static validation only: {String(evidence.source_validation||"unreported")}, executed {String(evidence.source_executed)}, runtime verified {String(evidence.runtime_verified)}, comparability {String(req.report?.comparability||"UNVERIFIED")}</small>}
               {req.status==="SUCCEEDED"&&<small className="muted">{accepted?"Proposal prepared, then approved once.":awaiting?"Proposal prepared; an approval is stored here but its execution is unconfirmed.":"Proposal prepared only; nothing has run from it yet."}</small>}

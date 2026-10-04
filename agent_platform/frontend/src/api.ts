@@ -170,7 +170,7 @@ export class ApiError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
 }
 
-export type MeCapabilities = {can_admin_accounts:boolean; can_create_workspace:boolean};
+export type MeCapabilities = {can_admin_accounts:boolean; can_create_workspace:boolean; member_cli_enabled?:boolean};
 
 /**
  * The one local agent runtime the coordinator resolved at startup, exactly as `/v1/me` reports it.
@@ -217,6 +217,15 @@ export type WorkspaceAccountGrant = {
 };
 
 export function workspaceAccounts(id:string) { return request<WorkspaceAccountsPayload>(`${workspacePath(id)}/accounts`); }
+
+/**
+ * This caller's OWN member connector state, through the narrow membership-guarded endpoint rather
+ * than the owner-facing health snapshot. Every writer may read their own readiness here, so a
+ * member never needs owner-only diagnostics to find out whether their connector is seen.
+ */
+export function memberStatus(workspaceId:string) {
+  return request<MemberCliStatus>(`${workspacePath(workspaceId)}/member-status`);
+}
 
 // Owner approval of one saved proposal. The server requires an explicit idempotency key and a
 // confirmation body; a reused key with a different intent is refused, never silently replayed.
