@@ -15,6 +15,7 @@ is read or written.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -268,6 +269,65 @@ def _server_env(origin, catalog, account_root):
     return env
 
 
+def _read_only_dump(path):
+    """Every persisted row of one SQLite file as a deterministic logical dump.
+
+    Only reads are issued. A ``mode=ro`` URI is preferred; a WAL database can refuse a
+    read-only handle while another process holds it open, so the fallback opens an
+    ordinary connection and executes nothing but SELECT and ``iterdump``.
+    """
+    for attempt in range(4):
+        db = None
+        try:
+            try:
+                db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+            except sqlite3.OperationalError:
+                db = sqlite3.connect(path)
+            tables = {name: db.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
+                      for (name,) in db.execute(
+                          "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")}
+            return tables, "\n".join(db.iterdump())
+        except sqlite3.OperationalError:
+            if attempt == 3:
+                raise
+            time.sleep(0.2)
+        finally:
+            if db is not None:
+                db.close()
+
+
+def _logical_snapshot(root):
+    """Full-row snapshot of every SQLite file a served API can read."""
+    snapshot = {}
+    for path in sorted(root.rglob("*.sqlite3")):
+        tables, dump = _read_only_dump(path)
+        snapshot[path.relative_to(root).as_posix()] = {
+            "tables": tables, "sha256": hashlib.sha256(dump.encode("utf-8")).hexdigest(), "dump": dump}
+    return snapshot
+
+
+def _merged_table_counts(snapshot):
+    merged = {}
+    for entry in snapshot.values():
+        for name, count in entry["tables"].items():
+            merged[name] = merged.get(name, 0) + count
+    return merged
+
+
+def _assert_server_snapshot_unchanged(before, after):
+    """Full-row proof over the actual served files: file set, table counts and every dumped line."""
+    assert sorted(before) == sorted(after), (sorted(before), sorted(after))
+    for name, entry in before.items():
+        other = after[name]
+        assert other["tables"] == entry["tables"], (name, entry["tables"], other["tables"])
+        if other["sha256"] != entry["sha256"]:
+            expected_lines, actual_lines = entry["dump"].splitlines(), other["dump"].splitlines()
+            assert len(expected_lines) == len(actual_lines), (name, len(expected_lines), len(actual_lines))
+            for index, (expected, actual) in enumerate(zip(expected_lines, actual_lines)):
+                assert expected == actual, (name, index, expected, actual)
+        assert other["dump"] == entry["dump"], name
+
+
 def test_scoped_cli_request_executions_matches_route_over_owned_api(tmp_path, platform):
     prepared = report_harness._training_success(platform)
     workspace_id = prepared.workspace.id
@@ -283,7 +343,8 @@ def test_scoped_cli_request_executions_matches_route_over_owned_api(tmp_path, pl
     print("copied=" + json.dumps(copied) + " skipped=" + json.dumps(skipped))
     server_catalog = server_dir / "catalog.sqlite3"
     workspace_db = server_dir / "workspaces" / f"{workspace_id}.sqlite3"
-    before = report_harness._db_counts(server_catalog), report_harness._db_counts(workspace_db)
+    # Controls only: the harness databases the owned server was copied from. They are not
+    # proof about the served files; the server-side snapshot below is that proof.
     before_rows = report_harness._run_snapshot(prepared.runtime, workspace_id)
     before_request = report_harness._request_snapshot(prepared.runtime, workspace_id, request_id)
 
@@ -307,6 +368,23 @@ def test_scoped_cli_request_executions_matches_route_over_owned_api(tmp_path, pl
                 time.sleep(0.05)
         else:
             raise TimeoutError("Owned API did not become healthy")
+
+        # Taken from the actual served files, after health/identity initialization and before
+        # any report request: every request/stage, run, job and event payload is in the dump.
+        before_server = _logical_snapshot(server_dir)
+        assert workspace_db.relative_to(server_dir).as_posix() in before_server, sorted(before_server)
+        presence = _merged_table_counts(before_server)
+        for table in ("requests", "runs", "jobs", "events", "run_execution"):
+            assert presence.get(table, 0) >= 1, (table, presence)
+        assert "request_stages" in presence, sorted(presence)
+        server_dumps = "\n".join(entry["dump"] for entry in before_server.values())
+        assert request_id in server_dumps and prepared.run_id in server_dumps
+        assert "Propose a bounded synthetic training change" in server_dumps
+        assert "run.submit" in server_dumps
+        print("server-snapshot-before=" + json.dumps(
+            {"files": {name: entry["tables"] for name, entry in before_server.items()},
+             "sha256": {name: entry["sha256"] for name, entry in before_server.items()},
+             "merged_counts": presence}))
 
         with httpx.Client(base_url=origin, timeout=15) as client:
             route = f"/v1/workspaces/{workspace_id}/requests/{request_id}/executions"
@@ -346,7 +424,14 @@ def test_scoped_cli_request_executions_matches_route_over_owned_api(tmp_path, pl
         print("cli-child-receipts=" + json.dumps(receipts))
         print("owned-api=" + json.dumps({"pid": server.pid, "origin": origin, "catalog": str(server_catalog)}))
 
-        assert (report_harness._db_counts(server_catalog), report_harness._db_counts(workspace_db)) == before
+        after_server = _logical_snapshot(server_dir)
+        _assert_server_snapshot_unchanged(before_server, after_server)
+        print("server-snapshot-after=" + json.dumps(
+            {"files": {name: entry["tables"] for name, entry in after_server.items()},
+             "sha256": {name: entry["sha256"] for name, entry in after_server.items()},
+             "unchanged": True}))
+
+        # Controls only (see above): the fixture databases stayed untouched too.
         assert report_harness._run_snapshot(prepared.runtime, workspace_id) == before_rows
         assert report_harness._request_snapshot(prepared.runtime, workspace_id, request_id) == before_request
     finally:
