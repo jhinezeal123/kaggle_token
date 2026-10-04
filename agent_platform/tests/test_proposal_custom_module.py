@@ -407,71 +407,6 @@ def test_custom_approval_refuses_tampered_helper_and_replays_one_run(platform):
         assert len(runtime.runs.list(workspace_id=workspace.id)) == 1
 
 
-def test_pinned_project_local_wheel_is_installed_offline_and_imported(tmp_path):
-    """One tiny wheel is really installed offline from an isolated temp project root.
-
-    Every byte this case writes lives under its own ``tmp_path``; the checkout's own
-    ``agent_platform/wheelhouse`` is captured before and compared after, and a
-    pre-existing unrelated wheel outside the project proves it was never touched.
-    """
-    from agent_platform.execution.runner import install_bundle_dependencies
-
-    project = tmp_path / "isolated-project"
-    wheel = _build_probe_wheel(project / "agent_platform" / "wheelhouse")
-    # The frozen child harness is copied into the isolated project too: create_bundle
-    # renders it from project_root, and every byte must stay outside the checkout.
-    (project / "agent_platform").mkdir(parents=True, exist_ok=True)
-    (project / "agent_platform" / "__init__.py").write_bytes(
-        (PROJECT_ROOT / "agent_platform" / "__init__.py").read_bytes())
-    for name in ("bundle.py", "runner.py", "supervisor.py"):
-        target = project / "agent_platform" / "execution" / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes((PROJECT_ROOT / "agent_platform" / "execution" / name).read_bytes())
-    unrelated = tmp_path / "unrelated-sentinel-0.0.1-py3-none-any.whl"
-    unrelated.write_bytes(b"pre-existing unrelated wheel bytes\n")
-    sentinel = (hashlib.sha256(unrelated.read_bytes()).hexdigest(), unrelated.stat().st_size)
-    checkout_wheelhouse = PROJECT_ROOT / "agent_platform" / "wheelhouse"
-    checkout_before = (sorted(path.name for path in checkout_wheelhouse.iterdir())
-                       if checkout_wheelhouse.is_dir() else None)
-
-    contract = normalize_module_contract({**_contract(), "editable_files": ["workload.py"]},
-                                         task_kind="Processing")
-    source = _processing_module()
-    request_id = "req_" + "0" * 32
-    spec = {"recipe": contract["recipe"], "notebook_type": "ETC", "task_subtype": "Processing",
-            "source_path": f"research-proposals/{request_id}/workload.py",
-            "source_sha256": hashlib.sha256(source).hexdigest(), "source_files": [],
-            "module_contract": contract, "module_contract_sha256": contract["contract_sha256"],
-            "config": {"column": "custom_value", "transform": "normalize"},
-            "evaluation": {}, "baseline": {}, "data_spec": {},
-            "dependencies": [{"name": "ailab-probe", "version": "0.0.1",
-                              "wheel_path": "agent_platform/wheelhouse/" + wheel.name,
-                              "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest()}],
-            "research_proposal": {"request_id": request_id, "context_sha256": "0" * 64,
-                                  "diff_sha256": "0" * 64,
-                                  "source_sha256": hashlib.sha256(source).hexdigest(),
-                                  "data_sha256": None}}
-    bundle, manifest_sha256 = create_bundle(tmp_path / "artifacts", "run_" + "c" * 32, spec,
-                                            project_root=project, proposal_source=source)
-    assert (bundle / "wheelhouse" / wheel.name).read_bytes() == wheel.read_bytes()
-    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
-    # The declared wheel digest is pinned in the manifest and its bytes are in the bundle.
-    assert spec["dependencies"][0]["sha256"] in json.dumps(manifest, sort_keys=True)
-
-    # The existing offline install path, unchanged, on the pinned bytes.
-    python = install_bundle_dependencies(bundle, manifest_sha256, tmp_path / "venvs")
-    probe = subprocess.run([str(python), "-c", "import ailab_probe; print(ailab_probe.PROBE_VALUE)"],
-                           capture_output=True, text=True, timeout=120, check=False)
-    assert probe.returncode == 0, (probe.returncode, probe.stdout, probe.stderr)
-    assert probe.stdout.strip() == "42"
-
-    assert (hashlib.sha256(unrelated.read_bytes()).hexdigest(), unrelated.stat().st_size) == sentinel
-    checkout_after = (sorted(path.name for path in checkout_wheelhouse.iterdir())
-                      if checkout_wheelhouse.is_dir() else None)
-    assert checkout_after == checkout_before
-    assert not wheel.exists() or wheel.is_relative_to(tmp_path)  # only the temp project was written
-
-
 def test_custom_approval_from_a_foreign_workspace_is_refused(platform):
     """A custom proposal is only approvable through its own workspace, creating nothing."""
     workspace, runtime, experiment, service, agent, request = _prepare_custom(
@@ -993,6 +928,32 @@ def test_custom_code_variants_compare_through_the_existing_verdict(platform):
     withheld = _reports(runtime, workspace, _MissingArtifactEvidence(runtime.workbench, run_ids[1]))
     assert reports._attempt_comparison(primary, primary_verification, reference,
                                        withheld._verify(reference))["state"] == "not_comparable"
+    # Removing or nulling BOTH custom fields must not fall through to the builtin branch:
+    # the frozen spec still carries the custom Research proposal identity, so the digest
+    # proof is still required on either side.
+    for side, target, other, other_verification in (
+            ("reference", reference, primary, primary_verification),
+            ("primary", primary, reference, reference_verification)):
+        base_snapshot = json.loads(json.dumps(target.spec_snapshot))
+        assert "module_contract" in base_snapshot["execution_spec"]
+        for mutation in ("null-both", "remove-both"):
+            mutated = json.loads(json.dumps(base_snapshot))
+            execution = mutated["execution_spec"]
+            if mutation == "null-both":
+                execution["module_contract"] = None
+                execution["module_contract_sha256"] = None
+            else:
+                execution.pop("module_contract", None)
+                execution.pop("module_contract_sha256", None)
+            edited = replace(target, spec_snapshot=mutated)
+            verification = reports._verify(edited)
+            assert "module_contract_pin_mismatch" in verification.reasons, (side, mutation, verification.reasons)
+            assert verification.metric is None, (side, mutation)
+            if side == "primary":
+                pair = (edited, verification, other, other_verification)
+            else:
+                pair = (other, other_verification, edited, verification)
+            assert reports._attempt_comparison(*pair)["state"] == "not_comparable", (side, mutation)
     # And the same mutation on the primary operand prevents it just as well.
     primary_snapshot = json.loads(json.dumps(primary.spec_snapshot))
     primary_snapshot["execution_spec"]["module_contract"]["max_file_bytes"] = 131072
@@ -1018,3 +979,107 @@ def test_non_string_payload_type_and_unicode_recipe_park_with_zero_runtime_calls
                                           task_kind="Processing")
         assert request["missing_items"], (label, request)
         _zero_runtime(workspace, runtime, agent, request)
+def test_owner_declared_dependency_runs_through_the_real_pipeline(platform, tmp_path):
+    """A coder-approved custom module really uses an owner-declared pinned wheel on CPU."""
+    project = tmp_path / "isolated-project"
+    wheel = _build_probe_wheel(project / "agent_platform" / "wheelhouse")
+    (project / "agent_platform").mkdir(parents=True, exist_ok=True)
+    (project / "agent_platform" / "__init__.py").write_bytes(
+        (PROJECT_ROOT / "agent_platform" / "__init__.py").read_bytes())
+    for name in ("bundle.py", "runner.py", "supervisor.py"):
+        target = project / "agent_platform" / "execution" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((PROJECT_ROOT / "agent_platform" / "execution" / name).read_bytes())
+    unrelated = tmp_path / "unrelated-sentinel-0.0.1-py3-none-any.whl"
+    unrelated.write_bytes(b"pre-existing unrelated wheel bytes\n")
+    sentinel = (hashlib.sha256(unrelated.read_bytes()).hexdigest(), unrelated.stat().st_size)
+    wheelhouse = PROJECT_ROOT / "agent_platform" / "wheelhouse"
+    listed_before = sorted(item.name for item in wheelhouse.iterdir()) if wheelhouse.is_dir() else None
+
+    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    dependencies = [{"name": "ailab-probe", "version": "0.0.1",
+                     "wheel_path": "agent_platform/wheelhouse/" + wheel.name, "sha256": digest}]
+    module = (_processing_module()
+              .replace(b"import csv, json\n", b"import csv, json\nimport ailab_probe\n")
+              .replace(b'{"task_subtype": "Processing", "total": total(values)}',
+                       b'{"task_subtype": "Processing", "total": total(values),'
+                       b' "probe": ailab_probe.PROBE_VALUE}'))
+    assert b"import ailab_probe" in module and b'"probe"' in module
+
+    # The isolated temp project root is injected through the existing bundle-store seam,
+    # so the declared wheel resolves without writing anything into the checkout.
+    platform.project_root = project
+    try:
+        workspace, runtime, experiment, service, agent, request = _prepare_custom(
+            platform, task_kind="Processing", workload=module, helper=_helper(),
+            contract=dict(_contract(), dependencies=dependencies))
+        with _client(platform) as client:
+            response = _approve(client, workspace.id, request["id"], "wheel-e2e-1")
+            assert response.status_code == 202, response.text
+            run_id = response.json()["id"]
+            spec = runtime.runs.require(run_id).spec_snapshot["execution_spec"]
+            assert spec["module_contract"]["dependencies"] == dependencies
+            assert spec["module_contract_sha256"] == spec["module_contract"]["contract_sha256"]
+        _run_queued(platform, runtime, run_id)
+        run = runtime.runs.require(run_id)
+        assert run.status.value == "SUCCEEDED", run.error_message
+        bundle = Path(runtime.workbench.execution(run_id).bundle_ref)
+        assert (bundle / "wheelhouse" / wheel.name).read_bytes() == wheel.read_bytes()
+        manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+        assert digest in json.dumps(manifest, sort_keys=True)
+        report = json.loads((bundle / "output" / "report.json").read_text(encoding="utf-8"))
+        assert report["probe"] == 42 and report["total"] == 6
+        attempt = _attempts(platform, workspace.id, request["id"])["attempts"][0]
+        # ETC keeps its real contract: no registered metric, outputs_only, not measured -
+        # the wheel import and the collected report payload are the evidence here.
+        assert attempt["measured"] is False and attempt["metric"] is None, attempt
+        assert attempt["scope"]["task_scope"] == "outputs_only", attempt["scope"]
+        outputs = sorted(item.name for item in (bundle / "output").iterdir())
+        assert "report.json" in outputs and len(outputs) >= 3, outputs
+        assert run.metrics == {}
+    finally:
+        platform.project_root = PROJECT_ROOT
+    assert (hashlib.sha256(unrelated.read_bytes()).hexdigest(), unrelated.stat().st_size) == sentinel
+    listed_after = sorted(item.name for item in wheelhouse.iterdir()) if wheelhouse.is_dir() else None
+    assert listed_after == listed_before
+
+
+def test_owner_template_and_post_intent_drift_refuse(platform, tmp_path, monkeypatch):
+    """Template hash drift refuses before intent and again after durable intent."""
+    from agent_platform.apps import bootstrap as bootstrap_module
+
+    workloads = tmp_path / "workloads"
+    workloads.mkdir()
+    template = workloads / "project_template.py"
+    template.write_bytes((PROJECT_ROOT / TEMPLATE_PATH).read_bytes())
+    original = bootstrap_module.LocalResearchProposalInputs
+
+    def factory(research_root, data_root, **kwargs):
+        return original(research_root, data_root, workloads_root=workloads, **kwargs)
+
+    monkeypatch.setattr(bootstrap_module, "LocalResearchProposalInputs", factory)
+    contract = dict(_contract())
+    assert contract["template"]["sha256"] == hashlib.sha256(template.read_bytes()).hexdigest()
+    workspace, runtime, experiment, service, agent, request = _prepare_custom(
+        platform, task_kind="Processing", workload=_processing_module(), helper=_helper(),
+        contract=contract)
+    assert request["status"] == "SUCCEEDED" and request["missing_items"] == [], request
+
+    template.write_bytes(template.read_bytes() + b"# owner edited the template\n")
+    with _client(platform) as client:
+        _refuse_approval(runtime, client, workspace.id, request["id"], "template-drift-pre",
+                         "template changed after the proposal was approved")
+    template.write_bytes((PROJECT_ROOT / TEMPLATE_PATH).read_bytes())
+    with _client(platform) as client:
+        response = _approve(client, workspace.id, request["id"], "template-drift-ok")
+        assert response.status_code == 202, response.text
+        run_id = response.json()["id"]
+    assert len(runtime.runs.list(workspace_id=workspace.id)) == 1
+
+    template.write_bytes(template.read_bytes() + b"# edited after durable intent\n")
+    job = runtime.jobs.dequeue(kind="run.submit", require_execution=True)
+    assert job is not None
+    platform._process_submission(runtime, job)
+    run = runtime.runs.require(run_id)
+    assert run.status.value in {"FAILED", "SUBMISSION_UNCERTAIN", "BLOCKED"}, run.status
+    template.write_bytes((PROJECT_ROOT / TEMPLATE_PATH).read_bytes())

@@ -98,7 +98,7 @@ def _recomputed_contract_digest(contract: dict[str, Any]) -> str | None:
     """
     try:
         return module_contract_sha256(contract)
-    except (TypeError, ValueError, OverflowError):
+    except (AttributeError, TypeError, ValueError, OverflowError):
         return None
 
 
@@ -109,7 +109,7 @@ def _finite(value: Any) -> float | None:
         return None
     try:
         number = float(value)
-    except (OverflowError, ValueError):
+    except (AttributeError, TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) else None
 
@@ -201,6 +201,23 @@ def _data_scope(spec: dict[str, Any]) -> str:
     return "unspecified"
 
 
+def _custom_contract_identity(spec: dict[str, Any]) -> bool:
+    """Whether a frozen spec identifies an owner-declared module contract at all.
+
+    Markers: the contract key itself (builtin spec builders omit it, so even an explicit
+    null marks a custom spec), a surviving digest pin, a custom ``project.*`` recipe in
+    the frozen Research proposal, or a real contract pinned in the frozen baseline. A
+    direct generic ``project.*`` run with none of these, and every builtin proposal, stay
+    unmarked and keep their old behaviour.
+    """
+    if "module_contract" in spec or _digest(spec.get("module_contract_sha256")) is not None:
+        return True
+    recipe = _mapping(spec.get("research_proposal")).get("recipe")
+    if isinstance(recipe, str) and recipe.startswith("project."):
+        return True
+    return bool(_mapping(_mapping(spec.get("baseline")).get("module_contract")))
+
+
 def _approved_attempt(run: Run, request: dict[str, Any], request_id: str, workspace_id: str) -> bool:
     """Whether the frozen run pins still match the saved request that released them.
 
@@ -230,20 +247,28 @@ def _approved_attempt(run: Run, request: dict[str, Any], request_id: str, worksp
     source = _digest(proposal.get("source_sha256"))
     if source is None or source != spec.get("source_sha256"):
         return False
-    contract = _mapping(spec.get("module_contract"))
-    if contract:
-        # The approved custom contract must still be the exact one the frozen spec and
-        # the persisted request carry: the digest is recomputed from the carried bytes,
-        # so a re-pointed or edited owner contract is never an approved attempt.
+    contract = spec.get("module_contract")
+    # A custom path is marked by the contract key itself (builtin spec builders omit the
+    # key entirely, so even an explicit null marks a custom spec), by a surviving digest
+    # pin, or by a Research proposal whose recipe is a custom ``project.*`` recipe. A
+    # direct generic ``project.*`` run without a Research proposal and every builtin
+    # ``etc.``/``training.`` proposal stay unmarked.
+    marked = _custom_contract_identity(spec)
+    if marked:
+        # A marked spec must carry a valid non-empty mapping that the frozen spec, the
+        # persisted request and both digest pins all agree on: {}, null, a list or a
+        # deleted contract is not an approved attempt just because a pin survived.
+        contract_mapping = _mapping(contract)
         recomputed = _recomputed_contract_digest(contract)
-        if (recomputed is None
-                or _digest(contract.get("contract_sha256")) != recomputed
-                or spec.get("module_contract_sha256") != recomputed
-                or _mapping(request.get("module_contract")) != contract
-                or (request.get("module_contract_sha256") not in (None, recomputed))
-                or contract.get("editable_files") is None
-                or contract.get("task_kind") != ("TRAINING" if spec.get("notebook_type") == "TRAINING"
-                                                 else "Processing")):
+        if (not isinstance(contract, dict) or not contract_mapping
+                or recomputed is None
+                or _digest(contract_mapping.get("contract_sha256")) != recomputed
+                or _digest(spec.get("module_contract_sha256")) != recomputed
+                or _mapping(request.get("module_contract")) != contract_mapping
+                or _digest(request.get("module_contract_sha256")) != recomputed
+                or contract_mapping.get("editable_files") is None
+                or contract_mapping.get("task_kind") != ("TRAINING" if spec.get("notebook_type") == "TRAINING"
+                                                         else "Processing")):
             return False
     if spec.get("data_spec") != request.get("data_spec"):
         return False
@@ -400,16 +425,22 @@ class ResearchExecutionReports:
             reasons.append("required_artifact_metadata_invalid")
         if run.error_message:
             reasons.append("run_records_a_failure_message")
-        contract_pins = _mapping(spec.get("module_contract"))
-        if contract_pins:
-            # The declared owner contract is part of the frozen proof: the digest is
-            # recomputed from the contract bytes actually carried by the frozen spec and
-            # must equal both stored pins, so editing a contract while keeping its old
-            # digest fields is still unmeasured rather than silently trusted.
+        # A custom owner contract is present when the frozen spec carries any of its
+        # markers: the contract itself, its digest pin, or the custom proposal identity.
+        # Builtin specs (and direct generic workload runs) carry none of them and keep
+        # their old behaviour. For a marked spec a valid non-empty mapping whose digest
+        # equals both pins is mandatory: {}, null, a list or a deleted contract while the
+        # digest pin survives is a mismatch, never a silent fall-through to the builtin
+        # branch.
+        contract_pins = spec.get("module_contract")
+        custom_marked = _custom_contract_identity(spec)
+        if custom_marked:
+            contract_mapping = _mapping(contract_pins)
             recomputed = _recomputed_contract_digest(contract_pins)
-            if (recomputed is None
-                    or _digest(contract_pins.get("contract_sha256")) != recomputed
-                    or spec.get("module_contract_sha256") != recomputed):
+            if (not isinstance(contract_pins, dict) or not contract_mapping
+                    or recomputed is None
+                    or _digest(contract_mapping.get("contract_sha256")) != recomputed
+                    or _digest(spec.get("module_contract_sha256")) != recomputed):
                 reasons.append("module_contract_pin_mismatch")
         if contract == "registered_training_metric" and not claim_is_registered:
             reasons.append("persisted_metric_claim_mismatches_frozen_evaluation")
