@@ -465,7 +465,8 @@ def test_an_approved_remote_activation_maps_its_device_and_pins_its_policy():
                                                        "timeout_seconds": 7200, "max_output_bytes": 8192})
     assert pinned["device"] == "cuda" and pinned["timeout_seconds"] == 60 and pinned["max_output_bytes"] == 8192
     assert pinned["target_runtime"] == {"provider": "kaggle", "python": "3.11.9"}
-    assert pinned["policy_sha256"] == digest
+    # The bundling helper reads this exact top-level name, and the proposal pin keeps its own copy.
+    assert pinned["custom_policy_sha256"] == digest and "policy_sha256" not in pinned
     assert pinned["research_proposal"]["remote_target"]["policy_sha256"] == digest
     assert pinned["research_proposal"]["approved_by"] == TS_OWNER_ID
 

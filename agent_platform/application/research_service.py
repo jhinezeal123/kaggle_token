@@ -359,7 +359,8 @@ class ResearchService:
                 "device": target["device"],
                 # The digest sits beside the device so a bundling or prepare helper can compare the
                 # policy the attempt was approved against without walking into the frozen proposal.
-                "policy_sha256": target["policy_sha256"],
+                # This is the exact field name the bundling helper reads.
+                "custom_policy_sha256": target["policy_sha256"],
                 "timeout_seconds": min(timeout, target["timeout_seconds"]),
                 "max_output_bytes": min(output, target["max_output_bytes"]),
                 "account_ref": target["account_ref"], "account_username": target["account_username"],
