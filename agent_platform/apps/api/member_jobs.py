@@ -23,12 +23,13 @@ WRITE_REQUIRED = "Workspace write permission is required"
 
 
 def router() -> APIRouter:
-    api = APIRouter()
+    api = APIRouter(prefix="/v1")
 
     @api.post("/workspaces/{workspace_id}/member-jobs/claim")
     async def claim(workspace_id: str, request: Request, who: Actor = Depends(actor)) -> dict[str, Any]:
         service = _service(request, workspace_id, who)
         job = _scoped(service.claim, workspace_id=workspace_id, actor_id=who.id, now=_now())
+        _seen(workspace_id, who.id)
         if job is None:
             return {"job": None}
         return {"job": {"job_id": job.id, "role": job.role, "prompt": job.prompt,
@@ -47,9 +48,10 @@ def router() -> APIRouter:
         service = _service(request, workspace_id, who)
         body = await _bounded_json(request)
         nonce = _required_nonce(body)
-        _seen(request, workspace_id, who.id)
-        return _scoped(service.heartbeat, job_id=job_id, workspace_id=workspace_id, actor_id=who.id,
-                       nonce=nonce, now=_now())
+        receipt = _scoped(service.heartbeat, job_id=job_id, workspace_id=workspace_id, actor_id=who.id,
+                          nonce=nonce, now=_now())
+        _seen(workspace_id, who.id)
+        return receipt
 
     @api.post("/workspaces/{workspace_id}/member-jobs/{job_id}/result")
     async def result(workspace_id: str, job_id: str, request: Request,
@@ -57,16 +59,18 @@ def router() -> APIRouter:
         service = _service(request, workspace_id, who)
         body = await _bounded_json(request)
         nonce = _required_nonce(body)
-        _seen(request, workspace_id, who.id)
         if body.get("outcome") == "cancelled":
             receipt = _scoped(service.confirm_cancel, job_id=job_id, workspace_id=workspace_id,
                               actor_id=who.id, nonce=nonce, now=_now())
+            _seen(workspace_id, who.id)
             return {**receipt, "confirmed": True}
         if body.get("outcome") not in (None, "done"):
             raise HTTPException(status_code=409, detail="Unknown member job outcome")
-        return _scoped(service.submit_result, job_id=job_id, workspace_id=workspace_id, actor_id=who.id,
-                       nonce=nonce, context_digest=body.get("context_digest"),
-                       payload=body.get("payload"), now=_now())
+        receipt = _scoped(service.submit_result, job_id=job_id, workspace_id=workspace_id, actor_id=who.id,
+                          nonce=nonce, context_digest=body.get("context_digest"),
+                          payload=body.get("payload"), now=_now())
+        _seen(workspace_id, who.id)
+        return receipt
 
     return api
 
@@ -82,28 +86,32 @@ def _scoped(call, **kwargs):
 
 
 # -- guards --------------------------------------------------------------------
-def _bundle(request: Request) -> Any:
-    platform = getattr(request.app.state, "platform", None)
-    return getattr(platform, "member_jobs", None) if platform is not None else None
+PRESENCE: dict[tuple[str, str], str] = {}
+
+
+def presence_snapshot() -> dict[tuple[str, str], str]:
+    """Small process-local last-seen map: (workspace_id, actor_id) -> iso timestamp."""
+    return dict(PRESENCE)
 
 
 def _service(request: Request, workspace_id: str, who: Actor) -> Any:
-    bundle = _bundle(request)
-    if bundle is None or not getattr(bundle, "enabled", False):
+    """Production composition: setting guard, catalog authorization, then the workspace service."""
+    platform = getattr(request.app.state, "platform", None)
+    settings = getattr(platform, "settings", None)
+    if platform is None or not getattr(settings, "member_cli_enabled", False):
         raise HTTPException(status_code=403, detail=NOT_ENABLED)
     if who is None or not getattr(who, "id", None):
         raise HTTPException(status_code=403, detail="An actor identity is required")
-    role = bundle.role(workspace_id, who.id)
-    if role not in WRITE_ROLES:
-        raise HTTPException(status_code=403, detail=WRITE_REQUIRED)
-    return bundle.service
+    platform.catalog.authorize(workspace_id, who.id, write=True)
+    runtime = platform.workspace(workspace_id)
+    service = getattr(runtime, "member_jobs", None)
+    if service is None:
+        raise HTTPException(status_code=403, detail=NOT_ENABLED)
+    return service
 
 
-def _seen(request: Request, workspace_id: str, actor_id: str) -> None:
-    bundle = _bundle(request)
-    record = getattr(bundle, "seen", None)
-    if callable(record):
-        record(workspace_id, actor_id)
+def _seen(workspace_id: str, actor_id: str) -> None:
+    PRESENCE[(workspace_id, actor_id)] = _now().isoformat()
 
 
 async def _bounded_json(request: Request) -> dict[str, Any]:

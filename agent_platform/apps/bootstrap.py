@@ -48,6 +48,8 @@ from agent_platform.infrastructure.persistence.queue import JobQueue
 from agent_platform.infrastructure.persistence.repositories import (
     CommentRepository, EventStore, ExperimentRepository, RunRepository,
 )
+from agent_platform.application.member_job_service import MemberJobService
+from agent_platform.infrastructure.persistence.member_jobs import SqliteMemberJobsStore
 from agent_platform.infrastructure.persistence.session import SQLiteSession
 from agent_platform.infrastructure.persistence.workbench import WorkbenchStore
 from agent_platform.infrastructure.persistence.tracking_cache import SQLiteTrackingCache
@@ -307,6 +309,7 @@ class WorkspaceRuntime:
     notion: NotionMirrorService
     notion_logs: NotionLogService
     notion_notes: NotionNotesService
+    member_jobs: MemberJobService | None = None
 
 
 class _WorkspaceEvents:
@@ -526,7 +529,8 @@ class Platform:
         notion_notes = NotionNotesService(workspace_id, SQLiteNotionNotesStore(session, jobs),
                                           self.notion_transport,
                                           owner_probe=self._notion_owner_probe(workspace_id))
-        return WorkspaceRuntime(session, experiments, runs, collaboration, events, jobs, run_repo, workbench, execution, research, tracking, notion, notion_logs, notion_notes)
+        return WorkspaceRuntime(session, experiments, runs, collaboration, events, jobs, run_repo, workbench, execution, research, tracking, notion, notion_logs, notion_notes,
+                              MemberJobService(session, SqliteMemberJobsStore(session)))
 
     def _notion_owner_probe(self, workspace_id):
         """Read-only permission probe for one workspace: `actor_id -> bool`.
