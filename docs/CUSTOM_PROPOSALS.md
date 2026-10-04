@@ -82,7 +82,7 @@ Approving or launching re-checks the approved intent against the live workspace 
 or child exists: the saved contract is re-digested and must equal the frozen request and run-spec
 digests; the live baseline contract is re-validated and must digest the same; the declared template
 is re-read through the same port and re-hashed; and the data declaration and evaluation scope are
-compared over the union of both declared snapshots, so a removed key, an added key, a 
+compared over the union of both declared snapshots, so a removed key, an added key, a
 ull and a
 changed type are all drift. Restoring the approved object verbatim is not drift.
 
