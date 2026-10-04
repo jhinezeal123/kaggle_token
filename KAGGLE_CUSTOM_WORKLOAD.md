@@ -115,6 +115,42 @@ custom_policy_digest(value) -> str             # module level
    custom bundle while the document is missing, disabled or edited, and
    `submit()` refuses a document whose digest differs from the intent's pin.
 
+## Capabilities and bounds an owner may declare
+
+`gate.custom_status(account_ref)["bounds"]` is the single source for what this gate
+accepts, so a client can offer exactly those choices instead of hardcoding them:
+
+| Bound | Value | Why that value |
+| --- | --- | --- |
+| `max_runs` | 1 000 | an owner budget, spent one reservation per attempt |
+| `max_runtime_seconds` | 43 200 (12 h) | sent as the request's `session_timeout_seconds`; the provider still enforces its own ceiling |
+| `max_package_bytes` | 22 000 000 | real technical constraint of the private deployment transfer |
+| `max_input_bytes` | 20 000 000 | real technical constraint of the single embedded pinned file |
+| `max_output_bytes` | 100 000 000 | the collector's own aggregate bound, `min(100_000_000, declared_cap)` |
+| `max_artifact_output_bytes` | 8 000 000 | one artifact is fetched whole into memory; a larger single file needs a streaming helper first |
+| `accelerators` | `["CPU"]` | nothing is accepted that the frozen manifest cannot describe |
+
+Every value stays a bounded, explicit owner declaration and the allowance is still off
+by default (`enabled` and `launch_authorized` must both be given). G1 smoke keeps its own
+separate, much smaller caps, its own reservation counter and its own document.
+
+## Not available on this route
+
+* **Free GPU/TPU.** The request builder already carries `enable_gpu`/`enable_tpu` and the
+  SDK client already forwards `enable_gpu`, `enable_tpu` and `machine_shape`, but the pinned
+  manifest and the runner hardcode `device: "cpu"` (`execution/bundle.py:284`,
+  `execution/runner.py:116`) and the gate requires `resource_limits.device == "cpu"` and
+  `environment.device == "cpu"`. Asking the provider for a GPU while the frozen manifest
+  says CPU would be a false claim and would leave local CPU runs indistinguishable from GPU
+  ones, so no accelerator is offered until the device vocabulary and a real in-runner device
+  assertion exist.
+* **Mounted competition or dataset input.** The request sends empty source lists and the
+  policy requires exactly one embedded, hash-pinned file. A mount must be pinned to exact
+  immutable bytes (owner, slug and version) before it can be frozen in the manifest; an
+  unversioned slug is not a pin, so nothing is written as a placeholder.
+* **Custom resume or checkpoint.** An attempt with `parent_run_id` or `resume_checkpoint`
+  is still refused.
+
 ## Local backup and restore
 
 The custom allowance is archived state, not free-form data-directory content.

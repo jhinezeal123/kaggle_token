@@ -15,8 +15,10 @@ import pytest
 
 from agent_platform.execution.bundle import create_bundle, load_verified
 from agent_platform.infrastructure.kaggle_gate import (
-    CUSTOM_MAX_INPUT_BYTES, CUSTOM_MAX_PACKAGE_BYTES, CUSTOM_POLICY_NAME, CUSTOM_RESERVATIONS_NAME,
-    KaggleLaunchGate, custom_policy_digest, custom_policy_is_valid, policy_is_valid,
+    CUSTOM_ACCELERATORS, CUSTOM_MAX_ARTIFACT_BYTES, CUSTOM_MAX_INPUT_BYTES,
+    CUSTOM_MAX_OUTPUT_BYTES, CUSTOM_MAX_PACKAGE_BYTES, CUSTOM_MAX_RUNTIME_SECONDS, CUSTOM_MAX_RUNS,
+    CUSTOM_POLICY_KEYS, CUSTOM_POLICY_NAME, CUSTOM_RESERVATIONS_NAME, KaggleLaunchGate,
+    custom_policy_digest, custom_policy_is_valid, policy_is_valid,
 )
 from agent_platform.ports.research_outputs import normalize_module_contract
 
@@ -186,6 +188,64 @@ def smoke_policy(**more) -> dict:
     return value
 
 
+def custom_policy(**more) -> dict:
+    """A custom document at the previous, smaller ceilings: an old file must stay valid."""
+    value = {"version": 1, "enabled": True, "launch_authorized": True, "account_ref": ACCOUNT,
+             "username": USERNAME, "private": True, "accelerator": "CPU",
+             "data_scope": "embedded-pinned-file", "target_python": PROVEN_PYTHON,
+             "allowed_recipes": ["project.measurements"], "max_runs": 3,
+             "max_runtime_seconds": 1800, "max_package_bytes": 1_000_000,
+             "max_input_bytes": 1_000_000, "max_output_bytes": 8_000_000,
+             "allowed_competitions": [], "allowed_datasets": []}
+    value.update(more)
+    assert set(value) == set(CUSTOM_POLICY_KEYS)
+    return value
+
+
+def test_a_document_saved_under_the_previous_ceilings_still_validates(tmp_path):
+    assert custom_policy_is_valid(custom_policy())
+    assert custom_policy_is_valid(custom_policy(max_runs=CUSTOM_MAX_RUNS,
+                                                max_runtime_seconds=CUSTOM_MAX_RUNTIME_SECONDS,
+                                                max_output_bytes=CUSTOM_MAX_OUTPUT_BYTES))
+    # The two real technical constraints of the private transfer are unchanged.
+    assert custom_policy_is_valid(custom_policy(max_package_bytes=CUSTOM_MAX_PACKAGE_BYTES + 1)) is False
+    assert custom_policy_is_valid(custom_policy(max_input_bytes=CUSTOM_MAX_INPUT_BYTES + 1)) is False
+    # A GPU or TPU claim is still refused while the manifest carries no device vocabulary
+    # for it: no accelerator is accepted here that the frozen manifest cannot describe.
+    assert custom_policy_is_valid(custom_policy(accelerator="GPU")) is False
+    assert custom_policy_is_valid(custom_policy(accelerator="CUDA")) is False
+    # G1's own validator keeps its exact smoke shape: a custom document is not one.
+    assert policy_is_valid(custom_policy()) is False and policy_is_valid(smoke_policy())
+    assert set(CUSTOM_ACCELERATORS) == {"CPU"}
+
+
+def test_an_owner_can_declare_a_budget_that_carries_real_training(tmp_path):
+    gate = gate_for(tmp_path)
+    saved = gate.configure_custom(ACCOUNT, USERNAME, allowed_recipes=["project.measurements"],
+                                  enable=True, launch_authorized=True, max_runs=CUSTOM_MAX_RUNS,
+                                  max_runtime_seconds=CUSTOM_MAX_RUNTIME_SECONDS,
+                                  max_output_bytes=CUSTOM_MAX_OUTPUT_BYTES)
+    assert saved["max_runs"] == 1_000 and saved["max_runtime_seconds"] == 43_200
+    assert saved["max_output_bytes"] == 100_000_000
+    status = gate.custom_status(ACCOUNT)
+    assert status["ready"] is True
+    # A client offers exactly what this gate would accept, so the two can never disagree.
+    assert status["bounds"] == {"max_runs": CUSTOM_MAX_RUNS,
+                                "max_runtime_seconds": CUSTOM_MAX_RUNTIME_SECONDS,
+                                "max_package_bytes": CUSTOM_MAX_PACKAGE_BYTES,
+                                "max_input_bytes": CUSTOM_MAX_INPUT_BYTES,
+                                "max_output_bytes": CUSTOM_MAX_OUTPUT_BYTES,
+                                "max_artifact_output_bytes": CUSTOM_MAX_ARTIFACT_BYTES,
+                                "accelerators": ["CPU"]}
+    for field, value in (("max_runs", CUSTOM_MAX_RUNS + 1),
+                         ("max_runtime_seconds", CUSTOM_MAX_RUNTIME_SECONDS + 1),
+                         ("max_output_bytes", CUSTOM_MAX_OUTPUT_BYTES + 1)):
+        with pytest.raises(ValueError):
+            gate.configure_custom(ACCOUNT, USERNAME, allowed_recipes=["project.measurements"],
+                                  **{field: value})
+    assert gate.custom_status(ACCOUNT)["used_runs"] == 0
+
+
 def test_custom_policy_is_absent_by_default_and_pins_only_a_proven_python(tmp_path):
     gate = gate_for(tmp_path)
     absent = gate.custom_status()
@@ -209,7 +269,9 @@ def test_custom_policy_is_absent_by_default_and_pins_only_a_proven_python(tmp_pa
     assert custom_policy_is_valid({**good, "private": False}) is False
     assert custom_policy_is_valid({**good, "allowed_recipes": ["training.linear_synthetic"]}) is False
     assert custom_policy_is_valid({**good, "allowed_datasets": ["someone/data"]}) is False
-    assert custom_policy_is_valid({**good, "max_runtime_seconds": 1801}) is False
+    assert custom_policy_is_valid({**good, "max_runtime_seconds": CUSTOM_MAX_RUNTIME_SECONDS + 1}) is False
+    assert custom_policy_is_valid({**good, "max_runs": CUSTOM_MAX_RUNS + 1}) is False
+    assert custom_policy_is_valid({**good, "max_output_bytes": CUSTOM_MAX_OUTPUT_BYTES + 1}) is False
     assert custom_policy_is_valid({**good, "max_package_bytes": CUSTOM_MAX_PACKAGE_BYTES + 1}) is False
     assert custom_policy_is_valid({**good, "max_input_bytes": CUSTOM_MAX_INPUT_BYTES + 1}) is False
     assert custom_policy_is_valid({**good, "target_python": "discover"}) is False

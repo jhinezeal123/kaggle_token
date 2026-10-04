@@ -53,13 +53,23 @@ def policy_is_valid(value: Any) -> bool:
 CUSTOM_POLICY_NAME = "kaggle-custom-policy.json"
 CUSTOM_RESERVATIONS_NAME = "kaggle-custom-reservations"
 CUSTOM_POLICY_VERSION = 1
-# The custom allowance reuses the existing private-package transfer limit and the
-# bundle's own local bounds; it never raises one of them.
+# The custom allowance keeps the two limits that are real technical constraints of the
+# private transfer (the 22 MB compressed deployment and the single embedded input file),
+# and otherwise lets an owner declare a budget that can carry real training: many attempts,
+# up to the provider's own session length, and an output aggregate the collector can
+# actually fetch. The provider still enforces its own ceiling on the request; these are the
+# values the local gate refuses to exceed, and they are reported so a client can offer the
+# same choices. G1 smoke keeps its own, much smaller, separate caps.
 CUSTOM_MAX_PACKAGE_BYTES = 22_000_000
 CUSTOM_MAX_INPUT_BYTES = 20_000_000
-CUSTOM_MAX_OUTPUT_BYTES = 8_000_000
-CUSTOM_MAX_RUNTIME_SECONDS = 1800
-CUSTOM_MAX_RUNS = 3
+# The collector's aggregate bound (`min(100_000_000, declared_cap)`) is what actually ships.
+CUSTOM_MAX_OUTPUT_BYTES = 100_000_000
+CUSTOM_MAX_RUNTIME_SECONDS = 43_200
+CUSTOM_MAX_RUNS = 1_000
+# One artifact is still fetched whole into memory, so its own bound stays where the SDK
+# client's download bound already is; a larger single file needs a streaming helper first.
+CUSTOM_MAX_ARTIFACT_BYTES = 8_000_000
+CUSTOM_ACCELERATORS = ("CPU",)
 CUSTOM_POLICY_KEYS = (
     "version", "enabled", "launch_authorized", "account_ref", "username", "private",
     "accelerator", "data_scope", "target_python", "allowed_recipes", "max_runs",
@@ -393,7 +403,14 @@ class KaggleLaunchGate:
                 "max_package_bytes":policy["max_package_bytes"],
                 "max_input_bytes":policy["max_input_bytes"],
                 "max_output_bytes":policy["max_output_bytes"],
-                "accelerator":"CPU","private":True,"data_scope":"one embedded pinned input file"}
+                "accelerator":"CPU","private":True,"data_scope":"one embedded pinned input file",
+                # The exact choices a client may offer come from the gate, so a CLI or
+                # view never has to hardcode a bound this gate would refuse.
+                "bounds":{"max_runs":CUSTOM_MAX_RUNS,"max_runtime_seconds":CUSTOM_MAX_RUNTIME_SECONDS,
+                          "max_package_bytes":CUSTOM_MAX_PACKAGE_BYTES,"max_input_bytes":CUSTOM_MAX_INPUT_BYTES,
+                          "max_output_bytes":CUSTOM_MAX_OUTPUT_BYTES,
+                          "max_artifact_output_bytes":CUSTOM_MAX_ARTIFACT_BYTES,
+                          "accelerators":list(CUSTOM_ACCELERATORS)}}
 
     def configure_custom(self, account_ref: str, username: str, *, allowed_recipes: list[str],
                          target_python: str | None = None, enable: bool = False,
