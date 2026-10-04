@@ -459,7 +459,9 @@ class KaggleNotebookEnv:
             return RunObservation("CANCELLED",observed,detail=detail,**identity)
         if status=="TIMED_OUT":
             return RunObservation("TIMED_OUT",observed,detail=detail or "Kaggle reported that the exact session timed out",**identity)
-        return RunObservation("UNKNOWN",observed,detail="Kaggle returned an unrecognized status for the exact kernel version",**identity)
+        # An unrecognized status is not a proven observation of this attempt, so it
+        # carries no identity even though the version and session ids resolved.
+        return RunObservation("UNKNOWN",observed,detail="Kaggle returned an unrecognized status for the exact kernel version")
 
     def _recover_save_receipt(self, value: dict[str, Any]) -> dict[str, Any]:
         """Adopt only an exact private slug/version whose protected notebook matches intent."""

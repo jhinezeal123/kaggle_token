@@ -7,7 +7,7 @@ temporary SQLite catalog and workspace file through the shared fixture.
 """
 from __future__ import annotations
 import hashlib, time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -168,11 +168,10 @@ def test_kaggle_inspect_emits_no_identity_when_any_gate_fails(tmp_path, monkeypa
     env, receipts, _ref, _session = _kaggle_env(tmp_path, monkeypatch, **kwargs)
     observed = env.inspect("opaque")
     assert observed.state == "UNKNOWN"
-    if gate == "unrecognized_status":
-        # Identity IS proven here; only the status is one this adapter does not know.
-        assert observed.remote_ref == _ref and observed.remote_run_id == "812"
-    else:
-        assert observed.remote_ref is None and observed.remote_run_id is None
+    # An UNKNOWN observation proves no exact attempt, so it emits no identity even
+    # when the version and session ids themselves resolved.
+    assert observed.remote_ref is None and observed.remote_run_id is None
+    if gate != "unrecognized_status":
         assert not receipts, "an unproven observation must not persist a receipt"
 
 
@@ -272,6 +271,101 @@ def test_collection_still_happens_before_success_is_recorded(platform, tmp_path)
     stored = runtime.runs.require(run_id)
     assert stored.status != RunStatus.SUCCEEDED
     assert not _events(runtime, ws, run_id, "run.succeeded")
+
+
+def test_unknown_observation_carrying_identity_cannot_persist_it(platform, tmp_path):
+    platform.scheduler.stop()
+    ws = platform.workspaces.create(name="Unknown identity", slug="unknown-identity",
+                                    actor_id=platform.settings.local_user)
+    runtime = platform.workspace(ws.id)
+    run_id = "run_" + "9" * 32
+    _running_run(runtime, ws, run_id, platform.settings.local_user)
+    # An adapter that wrongly attaches identity to an unproven observation.
+    env = _DetachedEnv(_observed(state="UNKNOWN", remote_ref="alice/ailab-probe",
+                                 remote_run_id="4242"))
+    _drive(runtime, run_id, env, tmp_path)
+    stored = runtime.runs.require(run_id)
+    assert stored.remote_ref is None and stored.remote_run_id is None
+    assert not _events(runtime, ws, run_id, "run.remote_identity")
+
+
+def test_unknown_identity_is_dropped_before_conflict_handling(platform, tmp_path):
+    platform.scheduler.stop()
+    ws = platform.workspaces.create(name="Unknown vs pinned", slug="unknown-vs-pinned",
+                                    actor_id=platform.settings.local_user)
+    runtime = platform.workspace(ws.id)
+    run_id = "run_" + "a" * 32
+    _running_run(runtime, ws, run_id, platform.settings.local_user,
+                 remote_ref="alice/ailab-original", remote_run_id="111")
+    env = _DetachedEnv(_observed(state="UNKNOWN", remote_ref="alice/ailab-other",
+                                 remote_run_id="999"))
+    _drive(runtime, run_id, env, tmp_path)
+    stored = runtime.runs.require(run_id)
+    # The unproven claim is ignored rather than treated as a conflict: the pin holds
+    # and no conflict is reported.
+    assert stored.remote_ref == "alice/ailab-original" and stored.remote_run_id == "111"
+    log_text = " ".join(item["text"] for item in runtime.workbench.logs(run_id, 0, 50)["items"])
+    assert "disagrees with the identity already persisted" not in log_text
+
+
+@pytest.mark.parametrize("offset_seconds", [-3600, 3600], ids=["stale", "future"])
+def test_conflicting_identity_fails_closed_regardless_of_measurement_freshness(
+        platform, tmp_path, offset_seconds):
+    platform.scheduler.stop()
+    ws = platform.workspaces.create(name="Identity freshness", slug="identity-freshness",
+                                    actor_id=platform.settings.local_user)
+    runtime = platform.workspace(ws.id)
+    run_id = "run_" + ("b" if offset_seconds < 0 else "c") * 32
+    _running_run(runtime, ws, run_id, platform.settings.local_user,
+                 remote_ref="alice/ailab-original", remote_run_id="111")
+    collected = []
+    observed = RunObservation("SUCCEEDED", NOW,
+                              measurement_at=NOW + timedelta(seconds=offset_seconds),
+                              remote_ref="alice/ailab-other", remote_run_id="999")
+    env = _DetachedEnv(observed, collect=lambda: collected.append(True) or OutputManifest(
+        run_id, {"measurements": {"mse": 0.1}}, ()))
+    _drive(runtime, run_id, env, tmp_path)
+
+    stored = runtime.runs.require(run_id)
+    assert stored.remote_ref == "alice/ailab-original" and stored.remote_run_id == "111"
+    assert stored.status == RunStatus.RUNNING, "a conflict must not record success"
+    assert not _events(runtime, ws, run_id, "run.succeeded")
+    assert not collected, "a rejected identity must not reach output collection"
+    log_text = " ".join(item["text"] for item in runtime.workbench.logs(run_id, 0, 50)["items"])
+    assert "disagrees with the identity already persisted" in log_text
+
+
+def test_stale_metrics_without_a_conflict_keep_the_existing_freshness_behavior(platform, tmp_path):
+    platform.scheduler.stop()
+    ws = platform.workspaces.create(name="Stale metrics", slug="stale-metrics",
+                                    actor_id=platform.settings.local_user)
+    runtime = platform.workspace(ws.id)
+    run_id = "run_" + "d" * 32
+    _running_run(runtime, ws, run_id, platform.settings.local_user)
+    observed = RunObservation("RUNNING", NOW, progress=0.5,
+                              measurement_at=NOW - timedelta(seconds=3600))
+    _drive(runtime, run_id, _DetachedEnv(observed), tmp_path)
+    stored = runtime.runs.require(run_id)
+    # Unchanged: a stale sample is simply not recorded, and the cycle still returns.
+    assert stored.progress is None and stored.metrics == {} and stored.status == RunStatus.RUNNING
+
+
+def test_valid_terminal_identity_is_recorded_atomically_with_success(platform, tmp_path):
+    platform.scheduler.stop()
+    ws = platform.workspaces.create(name="Terminal identity", slug="terminal-identity",
+                                    actor_id=platform.settings.local_user)
+    runtime = platform.workspace(ws.id)
+    run_id = "run_" + "e" * 32
+    _running_run(runtime, ws, run_id, platform.settings.local_user)
+    observed = RunObservation("SUCCEEDED", NOW, remote_ref="alice/ailab-final",
+                              remote_run_id="4242")
+    env = _DetachedEnv(observed, collect=lambda: OutputManifest(
+        run_id, {"measurements": {"mse": 0.25}}, ()))
+    _drive(runtime, run_id, env, tmp_path)
+    stored = runtime.runs.require(run_id)
+    assert stored.status == RunStatus.SUCCEEDED
+    assert stored.remote_ref == "alice/ailab-final" and stored.remote_run_id == "4242"
+    assert len(_events(runtime, ws, run_id, "run.remote_identity")) == 1
 
 
 # ---------------------------------------------------------------- local adapter

@@ -233,6 +233,10 @@ class RunExecutionService:
         when it carries a usable one, and (False,None) when a claimed value cannot be a
         proven identifier. Adapters that predate these fields yield (True,None).
         """
+        # An UNKNOWN observation proves no exact attempt, so any identity it carries is
+        # unproven too and is dropped rather than persisted. Every other state, and the
+        # metric/status handling below, is unaffected.
+        if str(getattr(observed,"state","")).upper()=="UNKNOWN":return True,None
         ref=getattr(observed,"remote_ref",None);remote_id=getattr(observed,"remote_run_id",None)
         if ref is None and remote_id is None:return True,None
         for value in (ref,remote_id):
@@ -257,11 +261,33 @@ class RunExecutionService:
         if remote_id and not current.remote_run_id:update["remote_run_id"]=remote_id
         return ("changed",update) if update else ("same",None)
 
+    def _identity_precheck(self,run,identity):
+        """Detect a conflicting pinned identity before any metric freshness gate.
+
+        Identity validation and metric freshness are independent concerns: a stale or
+        future measurement must never be able to hide an identity conflict, so this
+        reads the run on its own instead of sharing the metric path's early exit. It is
+        a guard only, and the authoritative check still runs inside the transaction.
+        """
+        current=self.runs.get(run.id)
+        return current is None or self._identity_update(current,identity)[0]!="conflict"
+
+    def _identity_conflict(self,run_id):
+        self.evidence.append_log(run_id,
+            "Provider identity observed for this run disagrees with the identity already persisted; "
+            "the persisted identity was kept and this observation was not applied.","ERROR")
+
     def _save_observation(self,run,observed,job=None):
         progress=observed.progress
         metrics=observed.metrics or {}
         identity_ok,identity=self._observed_identity(observed)
         if not identity_ok:return False
+        if identity is not None and not self._identity_precheck(run,identity):
+            # A rejected identity ends this monitor cycle here, before the freshness
+            # gate and before the terminal/success path below, so this cycle can
+            # neither overwrite the pinned identity nor accept success or outputs.
+            self._identity_conflict(run.id)
+            return False
         if progress is None and not metrics and identity is None:return True
         measured_at=observed.measurement_at or observed.observed_at
         wall_now=datetime.now(tz=measured_at.tzinfo) if measured_at.tzinfo else datetime.utcnow()
@@ -288,12 +314,11 @@ class RunExecutionService:
                         if identity_kind=="conflict":
                             # A proven identifier that disagrees with the persisted one
                             # must never overwrite it, and this observation must not be
-                            # allowed to advance the run to a success either. Tracking
-                            # stops here for reconciliation; the persisted fields and
-                            # the run state stay exactly as they were.
-                            self.evidence.append_log(current.id,
-                                "Provider identity observed for this run disagrees with the identity already persisted; "
-                                "the persisted identity was kept and this observation was not applied.","ERROR")
+                            # allowed to advance the run to a success either. The pinned
+                            # identity and the run state stay exactly as they were, and
+                            # this monitor cycle ends here; a later cycle may observe the
+                            # run again and will be refused again while they disagree.
+                            self._identity_conflict(current.id)
                             return False
                     eta=None;measured=False
                     if current.status in {RunStatus.RUNNING,RunStatus.CANCEL_REQUESTED}:
