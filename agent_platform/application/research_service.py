@@ -512,13 +512,27 @@ class ResearchService:
 
     @staticmethod
     def _custom_scope_drift(current_data, data_spec, current_evaluation, approved_evaluation):
-        """Owner-declared scope keys that changed after approval, as refusal names."""
-        drifted=[key for key in sorted(set(current_data)&set(data_spec))
-                 if current_data[key]!=data_spec[key]]
-        live=current_evaluation if isinstance(current_evaluation,dict) else {}
-        approved=approved_evaluation if isinstance(approved_evaluation,dict) else {}
-        drifted+=["evaluation."+key for key in sorted(set(live)|set(approved))
-                  if live.get(key)!=approved.get(key)]
+        """Owner-declared scope keys that changed after approval, as refusal names.
+
+        The whole declared snapshot is compared over the union of both sides, so a
+        removed key, a newly added key, a ``null`` that became a value (or the reverse)
+        and a changed type are all drift, exactly as the immutable JSON context pins
+        distinguish them. Restoring the approved object verbatim is not drift.
+        """
+        drifted: list[str] = []
+        absent = object()
+        for key in sorted(set(current_data) | set(data_spec)):
+            live, approved = current_data.get(key, absent), data_spec.get(key, absent)
+            if live is absent or approved is absent or type(live) is not type(approved) or live != approved:
+                drifted.append(str(key))
+        live = current_evaluation if isinstance(current_evaluation, dict) else {}
+        approved = approved_evaluation if isinstance(approved_evaluation, dict) else {}
+        for key in sorted(set(live) | set(approved)):
+            current_value = live.get(key, absent)
+            approved_value = approved.get(key, absent)
+            if (current_value is absent or approved_value is absent
+                    or type(current_value) is not type(approved_value) or current_value != approved_value):
+                drifted.append("evaluation." + str(key))
         return drifted
 
     def submit(self, actor_id: str, text: str, task_kind: str, agent_profile: str = "", *,

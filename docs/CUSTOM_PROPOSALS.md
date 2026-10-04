@@ -1,9 +1,8 @@
 # Custom owner-declared proposal modules
 
-A **custom proposal module** lets the workspace owner declare, in the existing baseline JSON,
-that a proposal request should run a project-specific Python module instead of the two built-in
-synthetic recipes. The declaration is the only switch: nothing is inferred from request prose,
-from coder output, or from a mutable client override.
+A **custom proposal module** lets the workspace owner declare, in the existing baseline JSON, that a
+proposal request runs a project-specific Python module instead of the two built-in synthetic recipes.
+The declaration is the only switch: nothing is inferred from request prose, coder output or a client override.
 
 ## Where the contract lives
 
@@ -69,34 +68,23 @@ Rules enforced before anything is created:
 
 ## What is executed
 
-The coder is handed the actual hash-verified template bytes and the frozen contract. The template
-is read from the managed `agent_platform/workloads` tree of the imported checkout (bound at
+The coder is handed the actual hash-verified template bytes and the frozen contract, read from the`n`agent_platform/workloads` tree of the imported checkout (bound at
 adapter construction; independent of the catalog/datasets root, the CWD, and client or environment
 paths, and injectable only for isolated containment tests). A template that cannot be read, or
 whose bytes do not match the pinned `template.sha256`, parks the request in `WAITING_USER` before
 the planner runs — it never falls back to another filesystem location.
 
-A declared helper (`source/features.py`) is persisted by the coder under the proposal source root
-(`<request>/source/source/features.py`) and rendered into the bundle exactly once at
-`<bundle>/source/features.py`, so the module's `from source.features import ...` import resolves
-inside the bundle. Every helper byte is re-hashed against the approved spec at bundle creation and
-again by `load_verified`. The bundle then contains `workload.py` plus every declared helper,
-reusing the existing global resource bounds, decoding, compile, approval and offline wheelhouse
-paths unchanged; a declared pinned wheel is installed offline by the existing `pip --no-index`
-path and is importable by the workload.
+A declared helper (`source/features.py`) is rendered into the bundle exactly once at`n`<bundle>/source/features.py`, so its `from source.features import ...` import resolves inside the`nbundle; every helper byte is re-hashed against the approved spec at bundle creation and again by`n`load_verified`. The bundle reuses the existing resource bounds, decoding, compile, approval and`noffline wheelhouse paths unchanged, and a declared pinned wheel is installed offline by the existing`n`pip --no-index` path.
 
 ## Owner drift is a refusal, never a re-pin
 
-Approving or launching a custom request re-checks the approved intent against the live workspace
-before any run, job or child process exists:
-
-* the saved contract is re-digested from its own bytes and must equal the digest frozen in the
-  request and in the run spec;
-* the live `baseline.module_contract` is re-validated and re-normalized and must digest to the
-  same value;
-* the declared template is re-read through the same port and re-hashed;
-* the workspace data declaration and evaluation scope are compared with the approved pins; for
-  custom Training the dataset bytes, version, split and evaluation scope must all match.
+Approving or launching re-checks the approved intent against the live workspace before any run, job
+or child exists: the saved contract is re-digested and must equal the frozen request and run-spec
+digests; the live baseline contract is re-validated and must digest the same; the declared template
+is re-read through the same port and re-hashed; and the data declaration and evaluation scope are
+compared over the union of both declared snapshots, so a removed key, an added key, a 
+ull and a
+changed type are all drift. Restoring the approved object verbatim is not drift.
 
 ## Refusals that stay refusals
 
@@ -104,8 +92,15 @@ before any run, job or child process exists:
 * custom Training must use a registered finite evaluation with its truthful scope; the metric is
   read only from the real run envelope — never from agent text, and a real computed `0.0` is a
   valid measurement;
-* custom Processing stays `outputs_only`: no score, no comparability, and a custom-contract run
-  never produces a cross-run comparison verdict;
+* custom Processing stays `outputs_only`: it has no registered metric, so the existing
+  `compare_runs` answers "ETC outputs have no registered metric for score comparison";
+* custom Training keeps the existing comparison semantics unchanged: two runs with the same
+  pinned data, evaluation, split and scope but different owner code or config are compared by the
+  existing pure `compare_runs` and can return the existing comparable verdict, with
+  `source_changed` / `config_changed` / `helpers_changed` recording what differed. Neither value
+  is an official competition score, and the reference operand goes through the same verifier as the
+  primary one, so a mutated contract digest, metric or collection proof on **either** side
+  prevents a verdict;
 * a missing required artifact, or a malformed, non-finite, out-of-range or mismatching metric
   discovered after launch, leaves the attempt `measured: false`; it is never converted into a
   score;
@@ -120,8 +115,7 @@ before any run, job or child process exists:
 
 ## Fixture limits
 
-`agent_platform/tests/test_proposal_custom_module.py` drives the real API, SQLite catalog,
-`ResearchService`, local queue, bundle, offline wheel install and CPU runner on a pinned three-row
-CSV. The planner, coder and analyst are a deterministic offline fixture runtime, and proposal
-files are written and read back through the real coder and adapter paths; it is **not**
-native-model evidence, and no provider, vendor, GPU or paid call is made in these flows.
+The suite drives the real API, catalog, service, queue, bundle, offline wheel install and CPU
+runner on a pinned three-row CSV with a deterministic offline fixture planner, coder and analyst;
+every byte a case writes lives under its own temporary root, and this is **not** native-model
+evidence.

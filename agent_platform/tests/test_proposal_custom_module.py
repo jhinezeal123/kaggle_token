@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import textwrap
 from uuid import uuid4
 
@@ -312,8 +313,11 @@ def test_custom_processing_module_with_declared_helper_runs_through_real_pipelin
 
 
 def test_custom_training_module_reports_a_real_registered_zero_metric(platform):
+    # The zero is arithmetic on the pinned CSV (values 1,2,3 -> mean 2.0 -> |2.0-2.0|),
+    # not a literal the module was told to return.
     workspace, runtime, _, _, _, done = _prepare_custom(
-        platform, task_kind="TRAINING", workload=_training_module("0.0"), evaluation=_evaluation())
+        platform, task_kind="TRAINING", workload=_training_module("abs(mean - 2.0)"),
+        evaluation=_evaluation())
     request_id = done["id"]
     with _client(platform) as client:
         response = _approve(client, workspace.id, request_id, "custom-train-zero")
@@ -323,8 +327,14 @@ def test_custom_training_module_reports_a_real_registered_zero_metric(platform):
     run = runtime.runs.require(run_id)
     assert run.status.value == "SUCCEEDED", run.error_message
     assert run.metrics == {"rmse": 0.0}
+    artifact = json.loads((Path(runtime.workbench.execution(run_id).bundle_ref)
+                           / "output" / "report.json").read_text(encoding="utf-8"))
+    assert artifact["mean"] == 2.0 and artifact["rows"] == 3
     attempt = _attempts(platform, workspace.id, request_id)["attempts"][0]
     assert attempt["scope"]["score_registered"] is True
+    assert attempt["measured"] is True
+    assert attempt["scope"]["evaluation_direction"] == "minimize"
+    assert attempt["scope"]["evaluation_metric"] == "rmse"
     assert attempt["scope"]["data"] == "pinned_file"
     assert attempt["measured"] is True
     assert attempt["metric"]["value"] == 0.0
@@ -395,6 +405,86 @@ def test_custom_approval_refuses_tampered_helper_and_replays_one_run(platform):
         run_id = accepted.json()["id"]
         assert _approve(client, workspace.id, request_id, "custom-tamper-2").json()["id"] == run_id
         assert len(runtime.runs.list(workspace_id=workspace.id)) == 1
+
+
+def test_pinned_project_local_wheel_is_installed_offline_and_imported(tmp_path):
+    """One tiny wheel is really installed offline from an isolated temp project root.
+
+    Every byte this case writes lives under its own ``tmp_path``; the checkout's own
+    ``agent_platform/wheelhouse`` is captured before and compared after, and a
+    pre-existing unrelated wheel outside the project proves it was never touched.
+    """
+    from agent_platform.execution.runner import install_bundle_dependencies
+
+    project = tmp_path / "isolated-project"
+    wheel = _build_probe_wheel(project / "agent_platform" / "wheelhouse")
+    # The frozen child harness is copied into the isolated project too: create_bundle
+    # renders it from project_root, and every byte must stay outside the checkout.
+    (project / "agent_platform").mkdir(parents=True, exist_ok=True)
+    (project / "agent_platform" / "__init__.py").write_bytes(
+        (PROJECT_ROOT / "agent_platform" / "__init__.py").read_bytes())
+    for name in ("bundle.py", "runner.py", "supervisor.py"):
+        target = project / "agent_platform" / "execution" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((PROJECT_ROOT / "agent_platform" / "execution" / name).read_bytes())
+    unrelated = tmp_path / "unrelated-sentinel-0.0.1-py3-none-any.whl"
+    unrelated.write_bytes(b"pre-existing unrelated wheel bytes\n")
+    sentinel = (hashlib.sha256(unrelated.read_bytes()).hexdigest(), unrelated.stat().st_size)
+    checkout_wheelhouse = PROJECT_ROOT / "agent_platform" / "wheelhouse"
+    checkout_before = (sorted(path.name for path in checkout_wheelhouse.iterdir())
+                       if checkout_wheelhouse.is_dir() else None)
+
+    contract = normalize_module_contract({**_contract(), "editable_files": ["workload.py"]},
+                                         task_kind="Processing")
+    source = _processing_module()
+    request_id = "req_" + "0" * 32
+    spec = {"recipe": contract["recipe"], "notebook_type": "ETC", "task_subtype": "Processing",
+            "source_path": f"research-proposals/{request_id}/workload.py",
+            "source_sha256": hashlib.sha256(source).hexdigest(), "source_files": [],
+            "module_contract": contract, "module_contract_sha256": contract["contract_sha256"],
+            "config": {"column": "custom_value", "transform": "normalize"},
+            "evaluation": {}, "baseline": {}, "data_spec": {},
+            "dependencies": [{"name": "ailab-probe", "version": "0.0.1",
+                              "wheel_path": "agent_platform/wheelhouse/" + wheel.name,
+                              "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest()}],
+            "research_proposal": {"request_id": request_id, "context_sha256": "0" * 64,
+                                  "diff_sha256": "0" * 64,
+                                  "source_sha256": hashlib.sha256(source).hexdigest(),
+                                  "data_sha256": None}}
+    bundle, manifest_sha256 = create_bundle(tmp_path / "artifacts", "run_" + "c" * 32, spec,
+                                            project_root=project, proposal_source=source)
+    assert (bundle / "wheelhouse" / wheel.name).read_bytes() == wheel.read_bytes()
+    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    # The declared wheel digest is pinned in the manifest and its bytes are in the bundle.
+    assert spec["dependencies"][0]["sha256"] in json.dumps(manifest, sort_keys=True)
+
+    # The existing offline install path, unchanged, on the pinned bytes.
+    python = install_bundle_dependencies(bundle, manifest_sha256, tmp_path / "venvs")
+    probe = subprocess.run([str(python), "-c", "import ailab_probe; print(ailab_probe.PROBE_VALUE)"],
+                           capture_output=True, text=True, timeout=120, check=False)
+    assert probe.returncode == 0, (probe.returncode, probe.stdout, probe.stderr)
+    assert probe.stdout.strip() == "42"
+
+    assert (hashlib.sha256(unrelated.read_bytes()).hexdigest(), unrelated.stat().st_size) == sentinel
+    checkout_after = (sorted(path.name for path in checkout_wheelhouse.iterdir())
+                      if checkout_wheelhouse.is_dir() else None)
+    assert checkout_after == checkout_before
+    assert not wheel.exists() or wheel.is_relative_to(tmp_path)  # only the temp project was written
+
+
+def test_custom_approval_from_a_foreign_workspace_is_refused(platform):
+    """A custom proposal is only approvable through its own workspace, creating nothing."""
+    workspace, runtime, experiment, service, agent, request = _prepare_custom(
+        platform, task_kind="Processing", workload=_processing_module(), helper=_helper())
+    other = platform.workspaces.create(name="Foreign", slug=f"foreign-{uuid4().hex}",
+                                       actor_id="local-user")
+    other_runtime = platform.workspace(other.id)
+    with _client(platform) as client:
+        response = _approve(client, other.id, request["id"], "foreign-approve-1")
+    assert response.status_code in {403, 404}, response.text
+    assert other_runtime.runs.list(workspace_id=other.id) == []
+    assert runtime.runs.list(workspace_id=workspace.id) == []
+    assert runtime.jobs.dequeue(kind="run.submit", require_execution=True) is None
 
 
 def test_custom_proposal_resume_is_refused_before_any_process(platform, tmp_path):
@@ -508,6 +598,13 @@ def test_module_contract_grammar_and_schema_strictness():
         patched(template={"path": TEMPLATE_PATH, "sha256": TEMPLATE_SHA256, "extra": 1}),
         patched(template=[]), patched(preflight={"enabled": True, "rows": 3, "extra": 1}),
         patched(max_file_bytes=0), patched(max_total_bytes=10 ** 12),
+        # A JSON list or object where a payload type name belongs is a finding, not a crash.
+        patched(result_schema=schema(required_payload_types=dict(types, rows=["integer"]))),
+        patched(result_schema=schema(required_payload_types=dict(types, rows={"type": "integer"}))),
+        patched(result_schema=schema(required_payload_types=dict(types, rows=1))),
+        # The recipe grammar is the bundle's own ASCII grammar, never Unicode identifiers.
+        patched(recipe="project.\u00e9"), patched(recipe="project."), patched(recipe="project.a b"),
+        patched(recipe="Project.Custom"), patched(recipe="project.caf\u00e9_1"),
     ]
     for contract in refused:
         assert _findings(contract), contract
@@ -551,46 +648,46 @@ def _refuse_approval(runtime, client, workspace_id, request_id, key, expect):
     assert runtime.jobs.dequeue(kind="run.submit", require_execution=True) is None
 
 
-def test_owner_contract_template_and_data_drift_refuse_before_any_run(platform):
-    """Contract, template and data drift after approval never reaches a launch."""
-    probe = PROJECT_ROOT / "agent_platform/workloads/zz_contract_drift_probe.py"
-    probe.write_bytes((PROJECT_ROOT / TEMPLATE_PATH).read_bytes())
-    try:
-        contract = dict(_contract(), template={
-            "path": "agent_platform/workloads/zz_contract_drift_probe.py",
-            "sha256": hashlib.sha256(probe.read_bytes()).hexdigest()})
-        workspace, runtime, experiment, service, agent, request = _prepare_custom(
-            platform, task_kind="Processing", workload=_processing_module(), helper=_helper(),
-            contract=contract)
-        with _client(platform) as client:
-            config = runtime.workbench.config()
-            runtime.workbench.save_config(dict(config, baseline={"module_contract": dict(
-                contract, max_file_bytes=131072)}))
-            _refuse_approval(runtime, client, workspace.id, request["id"], "drift-contract-1",
-                             "changed after the proposal was approved")
-            runtime.workbench.save_config(config)
+def test_owner_contract_and_data_drift_refuse_before_any_run(platform):
+    """Contract and data drift after approval never reaches a launch.
 
-            probe.write_bytes(probe.read_bytes() + b"# owner edited the template\n")
-            _refuse_approval(runtime, client, workspace.id, request["id"], "drift-template-1",
-                             "template changed after the proposal was approved")
-            probe.write_bytes((PROJECT_ROOT / TEMPLATE_PATH).read_bytes())
+    Every scope mutation is compared over the union of the declared snapshots, so a
+    removed key, an added key, a null and a changed type are all drift. The template is
+    the real read-only owner template of this checkout; the template-drift case lives in
+    its own test with an injected temporary workloads root.
+    """
+    contract = dict(_contract())
+    workspace, runtime, experiment, service, agent, request = _prepare_custom(
+        platform, task_kind="Processing", workload=_processing_module(), helper=_helper(),
+        contract=contract)
+    with _client(platform) as client:
+        config = runtime.workbench.config()
+        runtime.workbench.save_config(dict(config, baseline={"module_contract": dict(
+            contract, max_file_bytes=131072)}))
+        _refuse_approval(runtime, client, workspace.id, request["id"], "drift-contract-1",
+                         "changed after the proposal was approved")
+        runtime.workbench.save_config(config)
 
-            changed_data = dict(config["data"], split="another-split")
-            runtime.workbench.save_config(dict(config, data=changed_data))
-            _refuse_approval(runtime, client, workspace.id, request["id"], "drift-data-1",
+        approved_data = config["data"]
+        mutations = [("replace", dict(approved_data, split="another-split")),
+                     ("remove", {key: item for key, item in approved_data.items() if key != "split"}),
+                     ("add", dict(approved_data, extra_scope="added")),
+                     ("null", dict(approved_data, split=None)),
+                     ("type", dict(approved_data, split=7))]
+        for label, changed in mutations:
+            runtime.workbench.save_config(dict(config, data=changed))
+            _refuse_approval(runtime, client, workspace.id, request["id"], f"drift-data-{label}",
                              "scope changed after the proposal was pinned")
-            runtime.workbench.save_config(config)
+        runtime.workbench.save_config(config)
 
-            # Restored to the approved state, the same request still launches and runs.
-            response = _approve(client, workspace.id, request["id"], "drift-ok-1")
-            assert response.status_code == 202, response.text
-            run_id = response.json()["id"]
-        _run_queued(platform, runtime, run_id)
-        run = runtime.runs.require(run_id)
-        assert run.status.value == "SUCCEEDED", run.error_message
-        assert run.metrics == {}
-    finally:
-        probe.unlink(missing_ok=True)
+        # Restored to the approved object, the same request still launches and runs.
+        response = _approve(client, workspace.id, request["id"], "drift-ok-1")
+        assert response.status_code == 202, response.text
+        run_id = response.json()["id"]
+    _run_queued(platform, runtime, run_id)
+    run = runtime.runs.require(run_id)
+    assert run.status.value == "SUCCEEDED", run.error_message
+    assert run.metrics == {}
 
 
 def test_custom_training_scope_drift_refuses_before_any_run(platform):
@@ -732,39 +829,6 @@ def _build_probe_wheel(directory: Path) -> Path:
     return wheel
 
 
-def test_pinned_project_local_wheel_is_installed_offline_and_imported(platform):
-    """The declared dependency is a real wheel, really installed offline, really imported."""
-    wheel_dir = PROJECT_ROOT / "agent_platform" / "wheelhouse"
-    wheel = _build_probe_wheel(wheel_dir)
-    try:
-        dependencies = [{"name": "ailab-probe", "version": "0.0.1",
-                         "wheel_path": "agent_platform/wheelhouse/" + wheel.name,
-                         "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest()}]
-        module = (_processing_module().replace(b"import csv, json\n", b"import csv, json\nimport ailab_probe\n")
-                  .replace(b'{"task_subtype": "Processing", "total": total(values)}',
-                           b'{"task_subtype": "Processing", "total": total(values),'
-                           b' "probe": ailab_probe.PROBE_VALUE}'))
-        workspace, runtime, experiment, service, agent, request = _prepare_custom(
-            platform, task_kind="Processing", workload=module, helper=_helper(),
-            contract=dict(_contract(), dependencies=dependencies))
-        with _client(platform) as client:
-            response = _approve(client, workspace.id, request["id"], "wheel-approve-1")
-            assert response.status_code == 202, response.text
-            run_id = response.json()["id"]
-            spec = runtime.runs.require(run_id).spec_snapshot["execution_spec"]
-            assert spec["dependencies"] == dependencies
-        _run_queued(platform, runtime, run_id)
-        run = runtime.runs.require(run_id)
-        assert run.status.value == "SUCCEEDED", run.error_message
-        bundle = Path(runtime.workbench.execution(run_id).bundle_ref)
-        assert (bundle / "wheelhouse" / wheel.name).read_bytes() == wheel.read_bytes()
-        report = json.loads((bundle / "output" / "report.json").read_text(encoding="utf-8"))
-        assert report["probe"] == 42 and report["total"] == 6
-    finally:
-        wheel.unlink(missing_ok=True)
-        if wheel_dir.is_dir() and not any(wheel_dir.iterdir()):
-            wheel_dir.rmdir()
-
 
 # ---------------------------------------------------------------------------
 # Post-launch integrity, resume refusal and the comparison boundary
@@ -863,15 +927,22 @@ def test_custom_training_resume_is_refused_without_creating_anything(platform):
     assert runtime.jobs.dequeue(kind="run.submit", require_execution=True) is None
 
 
-def test_custom_operands_are_never_compared(platform):
-    """Two measured custom runs in one workspace still produce no comparison verdict."""
+def test_custom_code_variants_compare_through_the_existing_verdict(platform):
+    """Same pinned data/evaluation, different owner code: the existing comparison applies.
+
+    One run computes ``|mean - 2.0|`` (a real computed zero) and the other
+    ``|mean - 5.0|`` (a real computed nonzero) on the same pinned three-row CSV, so the
+    measured values differ only because the owner code differs.
+    """
+    from dataclasses import replace
+
     contract = _contract(task_kind="Training", metric="rmse")
     workspace, runtime, experiment = _workspace_with_contract(platform, contract,
                                                              task_kind="TRAINING",
                                                              evaluation=_evaluation())
     run_ids, request_ids = [], []
-    for index in range(2):
-        agent = CustomFixtureRuntime(_training_module("abs(mean - 2.0)"))
+    for index, expression in enumerate(("abs(mean - 2.0)", "abs(mean - 5.0)")):
+        agent = CustomFixtureRuntime(_training_module(expression))
         service, request = _submit_custom(platform, runtime, experiment, agent, task_kind="TRAINING")
         assert request["status"] == "PENDING" and request["missing_items"] == [], request
         done = service.run_fixture_or_authorized(request["id"])
@@ -883,7 +954,67 @@ def test_custom_operands_are_never_compared(platform):
             run_ids.append(response.json()["id"])
         _run_queued(platform, runtime, run_ids[-1])
         assert runtime.runs.require(run_ids[-1]).status.value == "SUCCEEDED"
-    report = _reports(runtime, workspace).build(request_ids[0], reference_run_id=run_ids[1])
-    assert report["comparison"]["state"] == "no_comparable_attempt", report["comparison"]
-    assert report["attempts"][0]["comparison"]["state"] == "not_comparable"
-    assert report["attempts"][0]["measured"] is True
+    assert runtime.runs.require(run_ids[0]).metrics == {"rmse": 0.0}
+    assert runtime.runs.require(run_ids[1]).metrics == {"rmse": 3.0}
+
+    reports = _reports(runtime, workspace)
+    report = reports.build(request_ids[0], reference_run_id=run_ids[1])
+    assert report["comparison"]["state"] == "verdicts", report["comparison"]
+    assert report["attempts"][0]["comparison"]["state"] == "verdict"
+    verdict = report["attempts"][0]["comparison"]["verdict"]
+    assert verdict["comparable"] is True, verdict
+    assert verdict["metric"] == "rmse"
+    assert verdict["left_run_id"] == run_ids[0] and verdict["right_run_id"] == run_ids[1]
+    # Different owner code, identical pinned data, evaluation and configuration keys.
+    assert verdict["source_changed"] is True
+    assert verdict["data_identity_changed"] is False and verdict["evaluation_changed"] is False
+
+    # The reference operand is held to the same proof as the primary one: mutating its
+    # contract digest, its metric or its collected artifacts prevents the verdict too.
+    primary, reference = runtime.runs.require(run_ids[0]), runtime.runs.require(run_ids[1])
+    primary_verification, reference_verification = reports._verify(primary), reports._verify(reference)
+    assert reports._attempt_comparison(primary, primary_verification, reference,
+                                       reference_verification)["state"] == "verdict"
+
+    snapshot = json.loads(json.dumps(reference.spec_snapshot))
+    snapshot["execution_spec"]["module_contract"]["max_file_bytes"] = 131072
+    edited = replace(reference, spec_snapshot=snapshot)
+    assert "module_contract_pin_mismatch" in reports._verify(edited).reasons
+    assert reports._attempt_comparison(primary, primary_verification, edited,
+                                       reports._verify(edited))["state"] == "not_comparable"
+
+    for bad in (float("inf"), float("nan"), 10 ** 400, "3.0", True):
+        tampered = replace(reference, metrics={"rmse": bad})
+        verification = reports._verify(tampered)
+        assert verification.metric is None, (bad, verification.metric)
+        assert reports._attempt_comparison(primary, primary_verification, tampered,
+                                           verification)["state"] == "not_comparable"
+
+    withheld = _reports(runtime, workspace, _MissingArtifactEvidence(runtime.workbench, run_ids[1]))
+    assert reports._attempt_comparison(primary, primary_verification, reference,
+                                       withheld._verify(reference))["state"] == "not_comparable"
+    # And the same mutation on the primary operand prevents it just as well.
+    primary_snapshot = json.loads(json.dumps(primary.spec_snapshot))
+    primary_snapshot["execution_spec"]["module_contract"]["max_file_bytes"] = 131072
+    edited_primary = replace(primary, spec_snapshot=primary_snapshot)
+    assert "module_contract_pin_mismatch" in reports._verify(edited_primary).reasons
+    assert reports._attempt_comparison(edited_primary, reports._verify(edited_primary), reference,
+                                       reference_verification)["state"] == "not_comparable"
+
+
+def test_non_string_payload_type_and_unicode_recipe_park_with_zero_runtime_calls(platform):
+    """Both invalid contracts are findings that park the request, never a crash."""
+    cases = [("payload-type", dict(_contract(), result_schema=dict(
+        _contract()["result_schema"], required_payload_types={
+            "rows": ["integer"], "synthetic": "boolean",
+            "column": "string", "transform": "string"}))),
+        ("unicode-recipe", dict(_contract(), recipe="project.\u00e9"))]
+    for label, contract in cases:
+        assert _findings(contract), label
+        workspace, runtime, experiment = _workspace_with_contract(platform, contract,
+                                                                 task_kind="Processing")
+        agent = CustomFixtureRuntime(_processing_module(), _helper())
+        service, request = _submit_custom(platform, runtime, experiment, agent,
+                                          task_kind="Processing")
+        assert request["missing_items"], (label, request)
+        _zero_runtime(workspace, runtime, agent, request)

@@ -461,7 +461,9 @@ def _module_result_schema(value: Any, task_kind: str) -> dict[str, Any] | None:
                               "required_payload_types": {}}
     for field in schema["required_payload_fields"]:
         declared = types.get(field)
-        if declared not in MODULE_CONTRACT_PAYLOAD_TYPES:
+        # A JSON list, object or number is not a declared payload type name: it is
+        # reported as an invalid contract rather than raising out of the validation.
+        if not isinstance(declared, str) or declared not in MODULE_CONTRACT_PAYLOAD_TYPES:
             return None
         schema["required_payload_types"][field] = declared
     return schema
@@ -507,10 +509,13 @@ def module_contract_findings(value: Any, *, task_kind: str) -> list[str]:
     if type(value["version"]) is not int or value["version"] != MODULE_CONTRACT_VERSION:
         findings.append(f"baseline.module_contract.version must be the integer {MODULE_CONTRACT_VERSION}")
     recipe = value["recipe"]
+    # The recipe name must satisfy the bundle's own ASCII recipe grammar
+    # (execution.bundle._RECIPE), so an admitted contract can never name a recipe the
+    # execution layer would refuse.
     if (not isinstance(recipe, str) or not recipe.startswith("project.")
-            or not recipe[len("project."):].isidentifier() or recipe != recipe.lower()
-            or len(recipe) > 56):
-        findings.append("baseline.module_contract.recipe must be a bounded project.<identifier> name")
+            or re.fullmatch(r"[a-z][a-z0-9_]{0,47}", recipe[len("project."):]) is None
+            or recipe != recipe.lower() or len(recipe) > 56):
+        findings.append("baseline.module_contract.recipe must be a bounded project.<ascii identifier> name")
     declared_kind = _MODULE_TASK_KINDS.get(value["task_kind"]) if isinstance(value["task_kind"], str) else None
     if declared_kind is None:
         findings.append("baseline.module_contract.task_kind must be Training or Processing")

@@ -540,13 +540,15 @@ class ResearchExecutionReports:
             # score is not evidence that the comparison could execute.
             return {"state": "not_comparable", "reference_run_id": reference.id, "verdict": None,
                     "reason": "Both attempts need a measured score corroborated by their collected evidence before any verdict."}
-        if (_mapping(verification.spec.get("module_contract"))
-                or _mapping(reference_verification.spec.get("module_contract"))):
-            # Owner-declared module code is not the released baseline, so two runs from
-            # it are never presented as comparable even when both scores were measured.
-            return {"state": "not_comparable", "reference_run_id": reference.id, "verdict": None,
-                    "reason": "An owner-declared module contract is never comparable: the measured score "
-                              "comes from owner code, not from the released baseline recipe."}
+        for side, item in (("primary", verification), ("reference", reference_verification)):
+            # The reference operand is held to the same collected, verified proof as the
+            # primary one: a mutated contract pin, a missing required artifact or an
+            # incomplete inventory on either side prevents any verdict.
+            if (item.reasons or item.required is None or item.missing
+                    or not item.inventory_complete):
+                return {"state": "not_comparable", "reference_run_id": reference.id, "verdict": None,
+                        "reason": f"The {side} attempt is not a verified collected measurement; "
+                                  "no comparison verdict is claimed."}
         # Existing pure comparison of two persisted run snapshots.
         return {"state": "verdict", "reference_run_id": reference.id, "reason": None,
                 "verdict": compare_runs(run, reference)}
