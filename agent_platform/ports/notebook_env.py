@@ -17,6 +17,11 @@ class RunObservation:
     metrics: dict[str, float] | None = None
     measurement_at: datetime | None = None
     detail: str | None = None
+    # Opaque provider identity, both optional and provider-neutral. An adapter
+    # may set them only once it has proven the exact remote attempt; they are
+    # never a local path, PID, token or a value reconstructed from a handle.
+    remote_ref: str | None = None
+    remote_run_id: str | None = None
 
 @dataclass(frozen=True)
 class LogDelta:
