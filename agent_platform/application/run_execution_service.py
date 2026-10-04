@@ -261,17 +261,6 @@ class RunExecutionService:
         if remote_id and not current.remote_run_id:update["remote_run_id"]=remote_id
         return ("changed",update) if update else ("same",None)
 
-    def _identity_precheck(self,run,identity):
-        """Detect a conflicting pinned identity before any metric freshness gate.
-
-        Identity validation and metric freshness are independent concerns: a stale or
-        future measurement must never be able to hide an identity conflict, so this
-        reads the run on its own instead of sharing the metric path's early exit. It is
-        a guard only, and the authoritative check still runs inside the transaction.
-        """
-        current=self.runs.get(run.id)
-        return current is None or self._identity_update(current,identity)[0]!="conflict"
-
     def _identity_conflict(self,run_id):
         self.evidence.append_log(run_id,
             "Provider identity observed for this run disagrees with the identity already persisted; "
@@ -282,16 +271,17 @@ class RunExecutionService:
         metrics=observed.metrics or {}
         identity_ok,identity=self._observed_identity(observed)
         if not identity_ok:return False
-        if identity is not None and not self._identity_precheck(run,identity):
-            # A rejected identity ends this monitor cycle here, before the freshness
-            # gate and before the terminal/success path below, so this cycle can
-            # neither overwrite the pinned identity nor accept success or outputs.
-            self._identity_conflict(run.id)
-            return False
-        if progress is None and not metrics and identity is None:return True
+        # Identity and metric freshness are independent concerns. A stale or future
+        # sample is discarded here exactly as before, but discarding it must never skip
+        # the authoritative transactional identity check below: a proven identity is
+        # always reread, checked and updated inside the transaction regardless of how
+        # fresh the measurement is. Identity keeps observed_at; metrics keep measurement_at.
+        observed_at=observed.observed_at
         measured_at=observed.measurement_at or observed.observed_at
         wall_now=datetime.now(tz=measured_at.tzinfo) if measured_at.tzinfo else datetime.utcnow()
-        if (measured_at-wall_now).total_seconds()>5 or (wall_now-measured_at).total_seconds()>60:return True
+        if (measured_at-wall_now).total_seconds()>5 or (wall_now-measured_at).total_seconds()>60:
+            progress=None;metrics={}
+        if progress is None and not metrics and identity is None:return True
         spec=run.spec_snapshot.get("execution_spec",{});evaluation=spec.get("evaluation",{})
         registered=evaluation.get("metrics",[evaluation.get("metric")])
         if not isinstance(registered,list):registered=[]
@@ -307,7 +297,7 @@ class RunExecutionService:
                 with self.uow.transaction():
                     if job:self.jobs.renew(job)
                     current=self.runs.get(run.id)
-                    if current is None:return True
+                    if current is None:return identity is None
                     identity_kind,identity_update=("same",None)
                     if identity is not None:
                         identity_kind,identity_update=self._identity_update(current,identity)
@@ -337,7 +327,7 @@ class RunExecutionService:
                     if measured or identity_kind=="changed":
                         self.runs.save(current)
                         if identity_kind=="changed":
-                            self._event(current,"run.remote_identity",{"observed_at":measured_at.isoformat(),
+                            self._event(current,"run.remote_identity",{"observed_at":observed_at.isoformat(),
                                 "remote_ref":current.remote_ref,"remote_run_id":current.remote_run_id})
                         if measured:
                             self._event(current,"run.observed",{"observed_at":measured_at.isoformat(),"eta_seconds":current.eta_seconds})
@@ -347,7 +337,10 @@ class RunExecutionService:
                     try:self.jobs.renew(job)
                     except ConflictError:return False
                 continue
-        return True
+        # The retry budget is exhausted without reaching an authoritative decision. A
+        # proven identity fails closed here rather than reporting the cycle as accepted,
+        # because acceptance is what lets the caller record terminal state and outputs.
+        return identity is None
 
     def execute_submission(self,job,should_stop=lambda:False):
         run_id=job.payload["run_id"];handle=None;started=False;submission_started=False

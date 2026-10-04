@@ -7,6 +7,7 @@ temporary SQLite catalog and workspace file through the shared fixture.
 """
 from __future__ import annotations
 import hashlib, time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -309,15 +310,44 @@ def test_unknown_identity_is_dropped_before_conflict_handling(platform, tmp_path
 
 
 @pytest.mark.parametrize("offset_seconds", [-3600, 3600], ids=["stale", "future"])
-def test_conflicting_identity_fails_closed_regardless_of_measurement_freshness(
-        platform, tmp_path, offset_seconds):
+def test_conflicting_identity_at_the_transactional_reread_fails_closed(
+        platform, tmp_path, monkeypatch, offset_seconds):
     platform.scheduler.stop()
-    ws = platform.workspaces.create(name="Identity freshness", slug="identity-freshness",
+    ws = platform.workspaces.create(name="Identity reread", slug="identity-reread",
                                     actor_id=platform.settings.local_user)
     runtime = platform.workspace(ws.id)
     run_id = "run_" + ("b" if offset_seconds < 0 else "c") * 32
-    _running_run(runtime, ws, run_id, platform.settings.local_user,
-                 remote_ref="alice/ailab-original", remote_run_id="111")
+    _running_run(runtime, ws, run_id, platform.settings.local_user)
+    # The run is unpinned when the cycle starts and a conflicting exact attempt is
+    # present at the authoritative transactional reread. The removed
+    # out-of-transaction precheck could not decide this race, and the freshness gate
+    # used to return before the transaction could decide it either. The pin is
+    # therefore introduced only inside the transaction boundary, and only as an
+    # in-memory value that is never saved, so it cannot leak into the run object the
+    # caller is already holding.
+    real_get = runtime.execution.runs.get
+    real_transaction = runtime.execution.uow.transaction
+    in_transaction = []
+
+    @contextmanager
+    def flagging_transaction():
+        in_transaction.append(1)
+        try:
+            with real_transaction():
+                yield
+        finally:
+            in_transaction.pop()
+
+    def pinning_get(current_run_id):
+        stored = real_get(current_run_id)
+        if current_run_id == run_id and stored is not None and in_transaction:
+            stored.remote_ref = "alice/ailab-concurrent"
+            stored.remote_run_id = "999"
+        return stored
+
+    monkeypatch.setattr(runtime.execution.uow, "transaction", flagging_transaction)
+    monkeypatch.setattr(runtime.execution.runs, "get", pinning_get)
+
     collected = []
     observed = RunObservation("SUCCEEDED", NOW,
                               measurement_at=NOW + timedelta(seconds=offset_seconds),
@@ -327,12 +357,48 @@ def test_conflicting_identity_fails_closed_regardless_of_measurement_freshness(
     _drive(runtime, run_id, env, tmp_path)
 
     stored = runtime.runs.require(run_id)
-    assert stored.remote_ref == "alice/ailab-original" and stored.remote_run_id == "111"
+    # Nothing was ever adopted: the run keeps its original unpinned identity even
+    # though two different identities were in play.
+    assert stored.remote_ref is None and stored.remote_run_id is None
     assert stored.status == RunStatus.RUNNING, "a conflict must not record success"
     assert not _events(runtime, ws, run_id, "run.succeeded")
+    assert not _events(runtime, ws, run_id, "run.remote_identity")
     assert not collected, "a rejected identity must not reach output collection"
     log_text = " ".join(item["text"] for item in runtime.workbench.logs(run_id, 0, 50)["items"])
     assert "disagrees with the identity already persisted" in log_text
+
+
+def test_there_is_no_out_of_transaction_identity_authority():
+    # The transaction is the single authority; the advisory precheck is gone.
+    from agent_platform.application.run_execution_service import RunExecutionService
+    assert not hasattr(RunExecutionService, "_identity_precheck")
+
+
+@pytest.mark.parametrize("offset_seconds", [-3600, 3600], ids=["stale", "future"])
+def test_valid_identity_with_non_fresh_measurement_records_identity_only(
+        platform, tmp_path, offset_seconds):
+    platform.scheduler.stop()
+    ws = platform.workspaces.create(name="Identity late", slug="identity-late",
+                                    actor_id=platform.settings.local_user)
+    runtime = platform.workspace(ws.id)
+    run_id = "run_" + ("f" if offset_seconds < 0 else "0") * 32
+    _running_run(runtime, ws, run_id, platform.settings.local_user)
+    observed = RunObservation("RUNNING", NOW, progress=0.75, metrics={"mse": 0.5},
+                              measurement_at=NOW + timedelta(seconds=offset_seconds),
+                              remote_ref="alice/ailab-late", remote_run_id="4242")
+    _drive(runtime, run_id, _DetachedEnv(observed), tmp_path)
+
+    stored = runtime.runs.require(run_id)
+    # The proven identity is recorded; the non-fresh sample is discarded as before.
+    assert stored.remote_ref == "alice/ailab-late" and stored.remote_run_id == "4242"
+    assert stored.progress is None and stored.metrics == {}
+    assert len(_events(runtime, ws, run_id, "run.remote_identity")) == 1
+    assert not _events(runtime, ws, run_id, "run.observed")
+    assert stored.status == RunStatus.RUNNING
+
+    # A repeated identical observation adds no further identity event.
+    _drive(runtime, run_id, _DetachedEnv(observed), tmp_path)
+    assert len(_events(runtime, ws, run_id, "run.remote_identity")) == 1
 
 
 def test_stale_metrics_without_a_conflict_keep_the_existing_freshness_behavior(platform, tmp_path):
