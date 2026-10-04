@@ -1528,3 +1528,6 @@ Integration result: 11 focused node groups (runtime descriptor, architecture, bu
 pipeline, eight named custom nodes) on the A+B tree - 31 passed, 1 warning in 105.38 s, guard PID
 20336 OS exit 0, receipts `.receipts/integration-int1.*`. The 59-test CP-B scope and A's 10-test BYO
 scope are reused, not rerun; this note and the doc typo fix are doc-only edits after the guard.
+### Request-type honesty labels (2026-10-04, source `647c6bbb70ba34b27b4d8148b424f51d1aa2cfe2`, base `3da7ebe1dfcf6769f93edeede498a918fb548a41`)
+- Request type list keeps all five saved kinds and marks `EDA`/`Testing`/`Other` as **proposal only**, pointing at New experiment with Notebook type ETC and the matching subtype; the frontend build `npm run build` exited 0 in 9.3 s (PID 4324) and one served smoke case passed 23 checks / 0 failed against the built bundle with a temporary SQLite catalog and an owned browser profile.
+- Scoped local acceptance only: the old A/B backend suites were reused from their own sources and no backend test was rerun, so nothing here is native or live evidence; the new `dist/assets/index-DqpxaRs3.js` `d049310e8e7d20a5ec14be2cb30a9c7ab2d989baabc9be093adfcc93465f38bb` was built once and the CSS stays byte-unchanged `7a5be2ff1b2ebcfcfecabd632b5165955f3dd468bd1fffc1ff9be36833ddef64`.
