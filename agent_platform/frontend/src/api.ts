@@ -235,11 +235,54 @@ export type CustomKaggleStatus = {
   max_runs?:number; used_runs?:number; remaining_runs?:number;
   max_runtime_seconds?:number; max_package_bytes?:number; max_input_bytes?:number; max_output_bytes?:number;
   accelerator?:string|null; private?:boolean; data_scope?:string|null; bounds?:CustomKaggleBounds|null;
+  // Optional list a coordinator may report when its own bounds cover more than one device. It is read
+  // verbatim and never assumed: a coordinator that declares only `accelerator` offers only that one.
+  accelerators?:string[];
 };
 
-/** Owner-only. The GET returns the adapter's status verbatim; it never raises a raw policy document. */
-export function kaggleCustomStatus(accountRef:string) {
-  return request<CustomKaggleStatus>(`/v1/kaggle/custom?account_ref=${encodeURIComponent(accountRef)}`);
+/**
+ * Owner-only. The GET returns the adapter's status verbatim; it never raises a raw policy document.
+ * An abort signal scopes the read to the workspace and actor that asked for it, so a late answer
+ * cannot become the readiness of another account.
+ */
+export function kaggleCustomStatus(accountRef:string, signal?:AbortSignal) {
+  return request<CustomKaggleStatus>(`/v1/kaggle/custom?account_ref=${encodeURIComponent(accountRef)}`,
+    signal?{signal:AbortSignal.any([signal,AbortSignal.timeout(30_000)])}:undefined);
+}
+
+/**
+ * Measured facts about the runs approved from one saved request, exactly as the read-only
+ * `/requests/{id}/executions` report projects them. `launched_by` is the persisted run's own
+ * requester and `approved_by` is the actor frozen into the approved proposal pin; both may be
+ * absent, and an absent value is shown as unrecorded rather than filled in from anything else.
+ */
+export type RequestExecutionAttempt = {
+  run_id:string; experiment_id:string; status:string; terminal:boolean; provider:string;
+  launched_by?:string|null; approved_by?:string|null;
+  created_at?:string|null; started_at?:string|null; finished_at?:string|null;
+  measured?:boolean; reasons?:string[];
+  provenance?:{request_id?:string|null; diff_sha256?:string|null; source_sha256?:string|null; frozen?:boolean};
+  scope?:{recipe?:string|null; task_subtype?:string|null; provider?:string|null; official_score?:boolean};
+  comparison?:{state?:string; verdict?:unknown; reference_run_id?:string|null};
+};
+export type RequestExecutionReport = {
+  kind?:string; workspace_id?:string;
+  request?:{id?:string|null; created_by?:string|null; status?:string|null}|null;
+  page?:{limit:number; returned:number; truncated:boolean; next_after?:string|null};
+  attempts:RequestExecutionAttempt[];
+  integrity?:{unlinked_mismatched_rows?:number; writes_performed?:boolean};
+};
+
+/** Strictly read-only. It never launches, approves, refreshes or writes anything. */
+export function requestExecutions(workspaceId:string, requestId:string,
+                                  options:{signal?:AbortSignal; referenceRunId?:string; after?:string; limit?:number}={}) {
+  const query=new URLSearchParams();
+  if(options.referenceRunId)query.set("reference_run_id",options.referenceRunId);
+  if(options.after)query.set("after",options.after);
+  query.set("limit",String(options.limit??5));
+  return request<RequestExecutionReport>(
+    `${workspacePath(workspaceId)}/requests/${encodeURIComponent(requestId)}/executions?${query}`,
+    options.signal?{signal:AbortSignal.any([options.signal,AbortSignal.timeout(20_000)])}:undefined);
 }
 
 /**

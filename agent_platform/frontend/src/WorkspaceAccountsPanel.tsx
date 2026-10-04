@@ -103,6 +103,18 @@ export function WorkspaceAccountsPanel({workspaceId,workspaceName,canAdmin,paylo
 }
 
 /**
+ * The device options the adapter's OWN status declares: the `accelerators` list when it reports one,
+ * and otherwise the single `accelerator` it pinned. Nothing is assumed, so an adapter that declares
+ * no device offers no choice here and the request simply carries no accelerator field.
+ */
+export function deviceOptions(status:CustomKaggleStatus|null|undefined){
+  if(!status)return [] as string[];
+  const listed=Array.isArray(status.accelerators)?status.accelerators.filter((item):item is string=>typeof item==="string"&&item.length>0):[];
+  const declared=typeof status.accelerator==="string"&&status.accelerator?[status.accelerator]:[];
+  return [...new Set([...listed,...declared])];
+}
+
+/**
  * The custom-Kaggle allowance for one exact account. Owner-admin only. Every field is read from
  * the adapter's own status: bounds are never hardcoded, so an accelerator is offered only when the
  * response actually carries its bounds, and a missing configuration shows a reason instead of
@@ -120,6 +132,7 @@ export function CustomKaggleAllowance({accounts}:{accounts:WorkspaceAccountRow[]
   const [maxRuntime,setMaxRuntime]=useState("");
   const [enable,setEnable]=useState(false);
   const [authorize,setAuthorize]=useState(false);
+  const [accelerator,setAccelerator]=useState("");
 
   const load=async(ref:string)=>{
     setAccountRef(ref);setStatus(null);setError("");setNotice("");
@@ -132,11 +145,15 @@ export function CustomKaggleAllowance({accounts}:{accounts:WorkspaceAccountRow[]
       setMaxRuns(result.max_runs!==undefined?String(result.max_runs):"");
       setMaxRuntime(result.max_runtime_seconds!==undefined?String(result.max_runtime_seconds):"");
       setEnable(Boolean(result.enabled));setAuthorize(Boolean(result.enabled&&result.ready));
+      // The device is preselected from the adapter's own status, never hardcoded: a coordinator that
+      // declares one device preselects exactly that one, and one that declares none preselects none.
+      setAccelerator(deviceOptions(result)[0]||"");
     }catch(reason){setError((reason as Error).message);}
     finally{setBusy(false);}
   };
 
   const bounds=status?.bounds||null;
+  const devices=deviceOptions(status);
   const parsedRecipes=recipes.split(",").map(item=>item.trim()).filter(Boolean);
   const numeric=(value:string,limit:number|undefined)=>
     Number.isInteger(Number(value))&&Number(value)>0&&(limit===undefined||Number(value)<=limit);
@@ -158,6 +175,8 @@ export function CustomKaggleAllowance({accounts}:{accounts:WorkspaceAccountRow[]
         max_input_bytes:status.max_input_bytes??0,
         max_output_bytes:status.max_output_bytes??0,
         ...(status.target_python?{target_python:status.target_python}:{}),
+        // Sent only when the adapter's own status declared a device; the field stays absent otherwise.
+        ...(accelerator?{accelerator}:{}),
       });
       setStatus(result);
       setNotice(result.ready?"Custom Kaggle is configured and ready for this account.":"Configuration stored, but this account is not ready yet.");
@@ -195,7 +214,13 @@ export function CustomKaggleAllowance({accounts}:{accounts:WorkspaceAccountRow[]
         <label className="field-row"><span>Recipes</span><input aria-label="Allowed project recipes" value={recipes} placeholder="project.training, project.baseline" onChange={e=>setRecipes(e.target.value)}/></label>
         <label className="field-row"><span>Max runs</span><input aria-label="Maximum runs" type="number" min={1} max={bounds?.max_runs} value={maxRuns} onChange={e=>setMaxRuns(e.target.value)}/></label>
         <label className="field-row"><span>Max runtime (s)</span><input aria-label="Maximum runtime seconds" type="number" min={1} max={bounds?.max_runtime_seconds} value={maxRuntime} onChange={e=>setMaxRuntime(e.target.value)}/></label>
+        <label className="field-row"><span>Accelerator</span>
+          <select aria-label="Allowance accelerator" value={accelerator} disabled={busy||!devices.length} onChange={e=>setAccelerator(e.target.value)}>
+            {devices.length?devices.map(item=><option key={item} value={item}>{item}</option>):<option value="">No device declared by this account's status</option>}
+          </select>
+        </label>
       </div>
+      {!devices.length&&<p className="health-note" role="status">This account's status declares no device, so no accelerator is sent and the coordinator keeps its own default.</p>}
       <label className="checkbox-row"><input type="checkbox" checked={enable} onChange={e=>setEnable(e.target.checked)}/><span>Enable the custom allowance for this account</span></label>
       <label className="checkbox-row"><input type="checkbox" checked={authorize} onChange={e=>setAuthorize(e.target.checked)}/><span>I authorize launches under these limits</span></label>
       {!recipesOk&&recipes.length>0&&<p className="health-note warning-text">Every recipe must be an exact project recipe beginning with “project.”.</p>}

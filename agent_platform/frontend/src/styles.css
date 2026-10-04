@@ -79,3 +79,8 @@
   background:var(--surface-sunken,rgba(127,127,127,.06));overflow-wrap:anywhere;user-select:all;line-height:1.5}
 .member-command>button{flex:0 0 auto}
 .member-copy-failed{font-weight:600}
+/* One approved proposal's own launch target: provider, exact account and the device that account's
+   own allowance declares. Three tight columns, with the readiness note and recheck across the row. */
+.proposal-target{grid-template-columns:repeat(3,minmax(0,1fr));margin:8px 0 4px;padding:9px}
+.proposal-target .text-link{grid-column:1/-1;justify-self:start}
+.proposal-target select:disabled{opacity:.6}

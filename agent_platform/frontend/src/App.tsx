@@ -1,5 +1,5 @@
 import {FormEvent, useCallback, useEffect, useMemo, useRef, useState} from "react";
-import {API, AccountRefreshJob, ApprovalTarget, approveProposalRun, Experiment, grantWorkspaceAccount, KaggleAccount, MeCapabilities, ProposalReport, request, revokeWorkspaceAccount, Run, RuntimeDescriptor, setCSRF, Workspace, WorkspaceAccountsPayload, workspacePath} from "./api";
+import {API, AccountRefreshJob, ApprovalTarget, approveProposalRun, CustomKaggleStatus, Experiment, grantWorkspaceAccount, KaggleAccount, kaggleCustomStatus, MeCapabilities, ProposalReport, request, requestExecutions, RequestExecutionAttempt, revokeWorkspaceAccount, Run, RuntimeDescriptor, setCSRF, Workspace, WorkspaceAccountsPayload, workspacePath} from "./api";
 import {WorkspaceHealthPanel} from "./WorkspaceHealthPanel";
 import {WandbTrackingPanel} from "./WandbTrackingPanel";
 import {NotionRunMirrorPanel} from "./NotionRunMirrorPanel";
@@ -26,7 +26,10 @@ type RequestRecord = {id:string;text:string;task_kind:string;status:string;agent
 const APPROVAL_STORE_VERSION=1;
 const APPROVAL_STORE_KEY=`ailab.proposal-approvals.v${APPROVAL_STORE_VERSION}`;
 const APPROVAL_BODY={confirm:true};
-type ApprovalRecord={workspaceId:string;requestId:string;actorId:string;proposalIdentity:string;bodyHash:string;key:string;runId?:string;acceptedAt?:string};
+// `target` is the exact launch target the POST carried. It is optional only so a record written by
+// the previous build stays readable instead of making the whole store unusable; a record that has
+// one is frozen, and a retry replays that stored target rather than whatever the selectors say now.
+type ApprovalRecord={workspaceId:string;requestId:string;actorId:string;proposalIdentity:string;bodyHash:string;key:string;target?:ApprovalTarget;runId?:string;acceptedAt?:string};
 type ApprovalStore={version:number;records:Record<string,ApprovalRecord>};
 const approvalId=(workspaceId:string,requestId:string,actorId:string)=>`${workspaceId}\u0000${requestId}\u0000${actorId}`;
 // FNV-1a: a synchronous, dependency-free digest, used only to fingerprint the proposal pins and
@@ -54,6 +57,18 @@ function isApprovalRecord(value:unknown):value is ApprovalRecord{
   if(typeof record.proposalIdentity!=="string"||!record.proposalIdentity)return false;
   if(typeof record.bodyHash!=="string"||!record.bodyHash)return false;
   if(typeof record.key!=="string"||!/^[A-Za-z0-9._:-]{1,160}$/.test(record.key))return false;
+  // A stored target is only trusted when it is exactly one of the two shapes the POST can carry:
+  // "local" with no selectors at all, or "kaggle" naming one exact account. Anything else would be
+  // replayed as a body this page cannot vouch for, so it fails the whole store closed instead.
+  if(record.target!==undefined){
+    const target=record.target as Partial<ApprovalTarget>|null;
+    if(!target||typeof target!=="object"||Array.isArray(target))return false;
+    if(target.provider!=="local"&&target.provider!=="kaggle")return false;
+    if(target.provider==="local"&&(target.account_ref!==undefined||target.accelerator!==undefined))return false;
+    if(target.provider==="kaggle"&&(typeof target.account_ref!=="string"||!target.account_ref))return false;
+    if(target.account_ref!==undefined&&typeof target.account_ref!=="string")return false;
+    if(target.accelerator!==undefined&&(typeof target.accelerator!=="string"||!target.accelerator))return false;
+  }
   if(record.runId!==undefined&&typeof record.runId!=="string")return false;
   if(record.acceptedAt!==undefined&&typeof record.acceptedAt!=="string")return false;
   return true;
@@ -91,14 +106,45 @@ function writeApprovalRecord(record:ApprovalRecord):boolean{
 // Reuse the persisted key only when it belongs to this exact proposal and approval body. Anything
 // else describes a different intent, so this fails closed and leaves the stored record untouched:
 // replacing it could launch the same proposal twice under two keys.
-function approvalIntentFor(workspaceId:string,requestId:string,actorId:string,proposalIdentity:string,bodyHash:string){
+//
+// `frozen` is the target the caller must actually post. When the stored record already carries one,
+// the stored target wins over whatever the selectors show now: an unknown result is retried with the
+// same body under the same key, so a reload or a moved selector cannot turn one approval into two
+// different launch intents.
+function sameApprovalTarget(a:ApprovalTarget,b:ApprovalTarget){
+  if(a.provider!==b.provider)return false;
+  if(a.provider==="local")return true;
+  return (a.account_ref||"")===(b.account_ref||"")&&(a.accelerator||"")===(b.accelerator||"");
+}
+function approvalIntentFor(workspaceId:string,requestId:string,actorId:string,proposalIdentity:string,target:ApprovalTarget){
+  const bodyHash=approvalBodyHash(target);
   const existing=readApprovalStore()?.records[approvalId(workspaceId,requestId,actorId)];
   if(existing){
-    if(existing.proposalIdentity===proposalIdentity&&existing.bodyHash===bodyHash)
-      return {key:existing.key,existing,conflict:false};
-    return {key:"",existing:null,conflict:true};
+    if(existing.proposalIdentity===proposalIdentity&&existing.bodyHash===bodyHash&&existing.target)
+      return {key:existing.key,existing,conflict:false,bodyHash,frozen:existing.target,reason:""};
+    if(existing.proposalIdentity===proposalIdentity&&existing.bodyHash===bodyHash&&!existing.target){
+      // A record written before the target was stored. Only a local launch is provably the same
+      // intent: the previous build's default was local, and its body carried no selectors at all.
+      // A Kaggle launch cannot be proven to reuse that key, so it is refused instead of guessed.
+      if(target.provider==="local")return {key:existing.key,existing,conflict:false,bodyHash,frozen:{provider:"local" as const},reason:""};
+      return {key:"",existing:null,conflict:true,bodyHash,frozen:null,
+        reason:"An approval for this proposal was already stored by an earlier build without recording its launch target, so a Kaggle launch from here cannot be proven to reuse that key. The stored record was kept. Retry as a local approval, or inspect this workspace's run history and reload."};
+    }
+    if(existing.target&&!sameApprovalTarget(existing.target,target))
+      return {key:"",existing:null,conflict:true,bodyHash,frozen:null,
+        reason:"This proposal already has an approval stored for a different launch target, so this one was not sent and the stored key was kept. A stored approval is never replaced, because the server may already have launched it."};
+    return {key:"",existing:null,conflict:true,bodyHash,frozen:null,
+      reason:"This proposal does not match the approval already stored for it in this browser, so the launch was not sent and the stored key was kept. Inspect this workspace's run history and reload; do not clear site data, which would discard a key the server may already have accepted."};
   }
-  return {key:newApprovalKey(),existing:null,conflict:false};
+  return {key:newApprovalKey(),existing:null,conflict:false,bodyHash,frozen:target,reason:""};
+}
+// The device an account's own allowance declares, read verbatim. Nothing is invented: when the
+// status reports no device, no accelerator is offered and none is sent.
+function acceleratorsOf(status:CustomKaggleStatus|null|undefined){
+  if(!status)return [] as string[];
+  const listed=Array.isArray(status.accelerators)?status.accelerators.filter(item=>typeof item==="string"&&item.length>0):[];
+  const declared=typeof status.accelerator==="string"&&status.accelerator?[status.accelerator]:[];
+  return [...new Set([...listed,...declared])];
 }
 // A run proves this proposal was already accepted when the immutable execution spec it was launched
 // from names this exact request and actor, and when its pinned workspace, baseline experiment and
@@ -159,6 +205,37 @@ async function readBoundedText(path:string,limit=500_000,timeoutMs=10_000){
 function unifiedChange(before:string,after:string){const a=before.split("\n"),b=after.split("\n");let start=0;while(start<a.length&&start<b.length&&a[start]===b[start])start++;let suffix=0;while(suffix<a.length-start&&suffix<b.length-start&&a[a.length-1-suffix]===b[b.length-1-suffix])suffix++;return ["--- previous pinned source","+++ selected pinned source",...a.slice(start,a.length-suffix).map(x=>"-"+x),...b.slice(start,b.length-suffix).map(x=>"+"+x)].join("\n");}
 
 function Metric({label,value}:{label:string;value:React.ReactNode}) { return <div className="metric"><span>{label}</span><strong>{value}</strong></div>; }
+
+/**
+ * The recorded approval and launch actors for one request, read from the read-only executions
+ * report. It shows only values that report actually carries: an absent actor stays "not recorded"
+ * instead of being filled in with the proposal author, who is a different identity and is already
+ * shown separately. The read is scoped to this workspace, request and actor and is aborted when the
+ * selection moves on, so a late answer can never label another proposal's row.
+ */
+function RequestExecutionFacts({workspaceId,requestId,actor,runId}:{workspaceId:string;requestId:string;actor:string;runId:string}) {
+  const [attempt,setAttempt]=useState<RequestExecutionAttempt|null>(null);
+  const [error,setError]=useState("");
+  const [loading,setLoading]=useState(true);
+  useEffect(()=>{
+    if(!workspaceId||!requestId||!actor||!runId){setAttempt(null);setError("");setLoading(false);return;}
+    let alive=true;const controller=new AbortController();
+    setLoading(true);setError("");setAttempt(null);
+    requestExecutions(workspaceId,requestId,{signal:controller.signal})
+      .then(report=>{
+        if(!alive)return;
+        const attempts=Array.isArray(report?.attempts)?report.attempts:[];
+        setAttempt(attempts.find(item=>item.run_id===runId)||attempts[attempts.length-1]||null);
+        setLoading(false);
+      })
+      .catch(reason=>{if(alive){setError((reason as Error).message);setLoading(false);}});
+    return()=>{alive=false;controller.abort();};
+  },[workspaceId,requestId,actor,runId]);
+  if(error)return <small className="muted" role="status">Recorded approval facts could not be read: {error}</small>;
+  if(loading)return <small className="muted" role="status">Reading the recorded approval facts…</small>;
+  if(!attempt)return <small className="muted" role="status">No attempt recorded from this request is visible yet, so no approval or launch actor is recorded for it.</small>;
+  return <small className="muted" role="status">Approved by {attempt.approved_by||"not recorded"} · launched by {attempt.launched_by||"not recorded"} · attempt {attempt.status}{attempt.measured?" · measured score":""}</small>;
+}
 
 export default function App() {
   const [identity,setIdentity]=useState<Identity|null>(null),[workspaces,setWorkspaces]=useState<Workspace[]>([]),[workspaceId,setWorkspaceId]=useState("");
@@ -230,6 +307,15 @@ export default function App() {
   // The ref above is the correctness guard; this mirrors it only so the button can render its
   // in-flight state. A ref alone would not re-render.
   const [approving,setApproving]=useState<Record<string,boolean>>({});
+  // The launch target chosen beside ONE proposal. Keyed by the same scope id as the approval
+  // record, so switching workspace or actor can never move a selection onto another proposal.
+  const [targetChoices,setTargetChoices]=useState<Record<string,{provider:"local"|"kaggle";accountRef:string;accelerator:string}>>({});
+  // One account's custom-Kaggle allowance, read through the owner-only status endpoint and keyed by
+  // the exact workspace, actor and account it was read for. A readiness value is therefore never
+  // reused for another workspace, actor or account, and an aborted read publishes nothing.
+  const [kaggleReadiness,setKaggleReadiness]=useState<Record<string,{status:CustomKaggleStatus|null;error:string}>>({});
+  const [kaggleReadNonce,setKaggleReadNonce]=useState(0);
+  const kaggleReadGeneration=useRef(0);
   // Settlement is filed under the exact scope that produced it, so a held response for workspace
   // A can only ever surface on A's own row when the user returns to it.
   const [settlements,setSettlements]=useState<Record<string,{kind:"ok"|"error";text:string}>>({});
@@ -310,6 +396,15 @@ export default function App() {
   const askCapExceeded=runtimeCap!==null&&Number.isInteger(askMinutes)&&askMinutes>runtimeCap;
   // Minutes are whole minutes: a fractional entry is refused instead of being rounded for the user.
   const askMinutesValid=Number.isInteger(askMinutes)&&askMinutes>=1&&!askCapExceeded;
+  // Why Submit is off, stated on the control instead of only after a click. Every listed reason is a
+  // fact this page already holds: the role the server reported, whether the coordinator says the
+  // member connector is enabled, and whether the resolved descriptor is usable by this actor. The
+  // chosen agent is never silently switched to a neutral save to make the button light up.
+  const askBlockedReason=!canWriteRequest?"Your workspace role is read-only, so a request cannot be saved here."
+    :askRuntimeChoice==="member"&&!memberCliEnabled?"The member-local profile is not enabled on this coordinator, so this request cannot use your own machine. Choose another agent or save the request only."
+    :askRuntimeChoice==="shared"&&!runtimeUsable?"The coordinator agent is not usable right now, so it cannot be selected. Choose another agent or save the request only."
+    :!askMinutesValid?`Choose a whole number of minutes from 1 to ${runtimeCap ?? 120}.`
+    :"";
   // Static, descriptor-derived wording. Never a live probe, a path or an environment name.
   const askHint=memberAgent?"Runs on your own machine through your member connector; if it is not running, the request waits for you."
     :!runtimeKnown?"Saves only · the coordinator runtime descriptor could not be read; refresh to retry."
@@ -328,6 +423,16 @@ export default function App() {
     ? accounts.filter(a=>a.identity_verified&&a.capabilities?.remote_execution==="AVAILABLE").map(a=>({ref:a.account_ref,label:`${a.alias}${a.username?` · ${a.username}`:""}`,granted:Boolean(scoped?.accounts.some(r=>r.account_ref===a.account_ref&&r.launch_ready))}))
     : (scoped?.accounts||[]).filter(r=>r.launch_ready&&r.capabilities.includes("launch.kaggle")).map(r=>({ref:r.account_ref,label:`${r.alias||r.username||r.account_ref}${r.username?` · ${r.username}`:""}`,granted:true}));
   const chosenLaunch=launchCandidates.find(candidate=>candidate.ref===launchAccountRef)||null;
+  // The accounts one proposal approval may spend: this workspace's own authorized rows that are
+  // identity-verified. Deliberately NOT filtered on a G1 launch-ready flag, because a proposal
+  // approved onto a custom Kaggle allowance is gated by that account's own allowance status, which
+  // is read per account below. Only the workspace-scoped read feeds this, so a member and the
+  // coordinator owner see exactly the accounts this workspace actually authorized.
+  const authorizedKaggleAccounts=(scoped?.accounts||[])
+    .filter(row=>row.provider==="kaggle"&&row.identity_verified)
+    .map(row=>({ref:row.account_ref,label:`${row.alias||row.username||row.account_ref}${row.alias&&row.username?` · ${row.username}`:""}`}));
+  const authorizedKaggleKey=authorizedKaggleAccounts.map(item=>item.ref).join(",");
+  const authorizedKaggleRefs=useRef<string[]>([]);authorizedKaggleRefs.current=authorizedKaggleAccounts.map(item=>item.ref);
   const grantCandidates=machineOwner?accounts.filter(a=>a.identity_verified&&!scoped?.accounts.some(row=>row.account_ref===a.account_ref)).map(a=>({account_ref:a.account_ref,label:`${a.alias}${a.username?` · ${a.username}`:""}`})):[];
   const refreshInFlight=useRef(new Set<string>());
   // One dedicated single flight for the global bootstrap read, separate from the mutation busy state:
@@ -419,6 +524,31 @@ export default function App() {
   },[workspaceId,loadScoped]);
   const refreshScoped=useCallback(()=>loadScoped(workspaceRef.current),[]);
   const clearScopedError=useCallback(()=>setScopedError(""),[]);
+  // One bounded read per workspace-authorized verified Kaggle account. The value is stored under
+  // the exact workspace, actor and account it was read for, so a response held across a workspace or
+  // actor change is stored under the old key and can never be read as the new scope's readiness. A
+  // refusal is remembered as a refusal: an unreadable allowance is never treated as ready.
+  useEffect(()=>{
+    if(!workspaceId||!actor||!canLaunchKaggle||!authorizedKaggleKey)return;
+    let alive=true;
+    const generation=++kaggleReadGeneration.current;
+    const controller=new AbortController();
+    const scope=workspaceId,who=actor,refs=[...authorizedKaggleRefs.current];
+    void (async()=>{
+      const entries=await Promise.all(refs.map(async ref=>{
+        const key=`${scope}\u0000${who}\u0000${ref}`;
+        try{
+          const status=await kaggleCustomStatus(ref,controller.signal);
+          return [key,{status,error:""}] as const;
+        }catch(reason){
+          return [key,{status:null,error:(reason as Error).message}] as const;
+        }
+      }));
+      if(!alive||generation!==kaggleReadGeneration.current)return;
+      setKaggleReadiness(old=>({...old,...Object.fromEntries(entries)}));
+    })();
+    return()=>{alive=false;controller.abort();};
+  },[workspaceId,actor,canLaunchKaggle,authorizedKaggleKey,kaggleReadNonce]);
   // A mutation pins its workspace and generation *before* the request: a completion that arrives
   // after the user switched away publishes nothing, so it can never paint another workspace's
   // notice, error or capability state, and it can never make that workspace look writable.
@@ -582,6 +712,57 @@ export default function App() {
     return {eligible:true,reason:""};
   }
 
+  // The recipe a proposal's approval would run, as this page can honestly know it: the pinned
+  // baseline experiment's own saved recipe, and only when that is absent the built-in recipe for the
+  // task kind. It is used to check whether an account's custom allowance admits this proposal at all.
+  function pinnedRecipeFor(req:RequestRecord){
+    const experiment=experiments.find(item=>item.id===req.baseline_id);
+    const saved=experiment&&typeof experiment.config?.recipe==="string"?experiment.config.recipe:"";
+    return saved||(req.task_kind==="TRAINING"?"training.linear_synthetic":"etc.processing_csv");
+  }
+  const proposalScope=(requestId:string)=>approvalId(workspaceId,requestId,actor);
+  // The exact key the readiness effect stores under. It names the workspace and the actor as well as
+  // the account, so a value read in one scope is unreachable from another.
+  const kaggleReadKey=(accountRef:string)=>`${workspaceId}\u0000${actor}\u0000${accountRef}`;
+  // Every account the server reports as an actual custom-Kaggle candidate for this proposal. An
+  // account whose allowance is not ready, or whose allowance does not admit the pinned recipe, is
+  // listed with its real reason and is never offered as a launch target.
+  function kaggleOptionsFor(req:RequestRecord){
+    const recipe=pinnedRecipeFor(req);
+    return authorizedKaggleAccounts.map(account=>{
+      const entry=kaggleReadiness[kaggleReadKey(account.ref)];
+      const status=entry?.status||null;
+      const allowed=status?.allowed_recipes||[];
+      const ready=Boolean(status&&status.ready===true&&(!allowed.length||allowed.includes(recipe)));
+      const reason=!entry?"This account's custom Kaggle allowance has not been read yet."
+        :!status?`This account's custom Kaggle allowance could not be read${entry.error?`: ${entry.error}`:""}.`
+        :status.ready!==true?(status.reason||"This account's custom Kaggle allowance is not ready for a launch.")
+        :allowed.length&&!allowed.includes(recipe)?`This allowance admits ${allowed.join(", ")}, not the pinned recipe ${recipe}.`
+        :"";
+      return {ref:account.ref,label:account.label,ready,reason,accelerators:acceleratorsOf(status),
+        declared:typeof status?.accelerator==="string"?status.accelerator:""};
+    });
+  }
+  // The exact target an approval click would spend, and the truthful reason when it cannot be spent.
+  // A stored approval is frozen: its own recorded target is what a retry replays, whatever the
+  // selectors say now, so an unknown result is never retried as a different launch.
+  function proposalTargetFor(req:RequestRecord):{target:ApprovalTarget|null;reason:string}{
+    const scopeId=proposalScope(req.id);
+    const stored=approvals[scopeId];
+    if(stored?.target)return {target:stored.target,reason:""};
+    const choice=targetChoices[scopeId];
+    const provider=choice?.provider||(canRunLocal?"local":canLaunchKaggle?"kaggle":"");
+    if(provider==="local")return canRunLocal?{target:{provider:"local"},reason:""}
+      :{target:null,reason:"Local execution is not enabled for this workspace."};
+    if(provider!=="kaggle")return {target:null,reason:"This workspace authorizes no launch provider for your role."};
+    if(!canLaunchKaggle)return {target:null,reason:"This workspace does not authorize a Kaggle launch for your role."};
+    const option=kaggleOptionsFor(req).find(item=>item.ref===choice?.accountRef);
+    if(!option)return {target:null,reason:"Choose the exact Kaggle account this proposal may spend; no account is selected for it yet."};
+    if(!option.ready)return {target:null,reason:option.reason||"This account's custom Kaggle allowance is not ready for a launch."};
+    const accelerator=choice?.accelerator&&option.accelerators.includes(choice.accelerator)?choice.accelerator:option.declared;
+    return {target:{provider:"kaggle",account_ref:option.ref,...(accelerator?{accelerator}:{})},reason:""};
+  }
+
   async function submitAsk(e:FormEvent){
     e.preventDefault();
     const workspace=workspaceRef.current,actor=actorRef.current,gen=scopeGenRef.current,draft=ask;
@@ -662,24 +843,28 @@ export default function App() {
     // A synchronous ref, set before any await: a double click or a same-frame concurrent call is
     // refused here, before React re-renders, so two launch intents can never be opened.
     if(approvalIntentRef.current.has(id))return;
+    // The approval spends one exact target: the one already frozen for this proposal when there is
+    // one, otherwise the provider, account and accelerator chosen beside this row. It is part of the
+    // intent fingerprint below, so switching the target cannot reuse an approval stored for another.
+    const resolution=proposalTargetFor(req);
+    if(!resolution.target){setError(resolution.reason);return;}
     approvalIntentRef.current.add(id);
     setApproving(old=>({...old,[id]:true}));
     const proposalIdentity=proposalIdentityOf(req);
-    // The approval spends one exact target, taken from the provider and account selectors on
-    // screen. It is part of the intent fingerprint below, so switching the target cannot reuse an
-    // approval that was stored for a different one.
-    const target:ApprovalTarget=launchProvider==="kaggle"?{provider:"kaggle",account_ref:launchAccountRef}:{provider:"local"};
-    const bodyHash=approvalBodyHash(target);
-    const {key,existing,conflict}=approvalIntentFor(workspace,req.id,actor,proposalIdentity,bodyHash);
-    if(conflict){
+    const {key,existing,conflict,bodyHash,frozen,reason:conflictReason}=approvalIntentFor(workspace,req.id,actor,proposalIdentity,resolution.target);
+    if(conflict||!frozen){
       // A stored approval key for this scope describes a different proposal or body. Launching
       // would open a second intent under a second key, so this stops and asks for a resolution.
       approvalIntentRef.current.delete(id);
       setApproving(old=>{const next={...old};delete next[id];return next;});
-      setError("This proposal does not match the approval already stored for it in this browser, so the launch was not sent and the stored key was kept. Inspect this workspace's run history and reload; do not clear site data, which would discard a key the server may already have accepted.");
+      setError(conflictReason);
       return;
     }
-    const draft:ApprovalRecord={workspaceId:workspace,requestId:req.id,actorId:actor,proposalIdentity,bodyHash,key,runId:existing?.runId};
+    const target=frozen;
+    // The exact body and the exact target are persisted together with the key BEFORE the POST, so a
+    // reload or an ambiguous transport result retries the same launch intent instead of opening a
+    // second one, and the target is never re-derived from a selector that has since moved.
+    const draft:ApprovalRecord={workspaceId:workspace,requestId:req.id,actorId:actor,proposalIdentity,bodyHash,key,target,runId:existing?.runId,acceptedAt:existing?.acceptedAt};
     if(!existing){
       const persisted=writeApprovalRecord(draft);
       setApprovalStoreWritable(persisted);
@@ -691,10 +876,16 @@ export default function App() {
         setError("This browser cannot store the approval key, so the launch was not sent. Allow site storage for this page, reload, and retry the same proposal.");
         return;
       }
+    } else if(!existing.target){
+      // A legacy record whose key is reused for its provable local intent: the same key is written
+      // back with the now-known target, so no second launch intent can appear. A failed write leaves
+      // the legacy record exactly as it was; the retry below still posts its frozen target.
+      writeApprovalRecord(draft);
     }
     setApprovals(old=>({...old,[id]:draft}));
     setSettlements(old=>{const next={...old};delete next[id];return next;});
     setError("");setNotice("");
+    const providerLabel=target.provider==="kaggle"?"Kaggle":"local";
     try{
       const run=await approveProposalRun(workspace,req.id,key,target);
       // The key and the accepted run id are kept after 202: this row now offers "View run"
@@ -702,10 +893,10 @@ export default function App() {
       const accepted:ApprovalRecord={...draft,runId:run.id,acceptedAt:new Date().toISOString()};
       const restorable=writeApprovalRecord(accepted);
       setApprovals(old=>({...old,[id]:accepted}));
-      setSettlements(old=>({...old,[id]:{kind:"ok",text:restorable?`One local run accepted · ${run.id.slice(0,12)} · ${run.status}`:`One local run accepted · ${run.id.slice(0,12)} · this page could not re-store the acceptance record, so it may not survive a reload`}}));
+      setSettlements(old=>({...old,[id]:{kind:"ok",text:restorable?`One ${providerLabel} run accepted · ${run.id.slice(0,12)} · ${run.status}`:`One ${providerLabel} run accepted · ${run.id.slice(0,12)} · this page could not re-store the acceptance record, so it may not survive a reload`}}));
       setApprovalStoreWritable(restorable);
       if(!scopeCurrent(workspace,actor,gen))return;
-      setNotice("Proposal approved; one local run was queued from the pinned baseline.");
+      setNotice(`Proposal approved; one ${providerLabel} run was queued from the pinned baseline.`);
       await refresh(workspace,gen);
       if(!scopeCurrent(workspace,actor,gen))return;
       setSelectedRun(run.id);setSection("Experiments");
@@ -774,8 +965,8 @@ export default function App() {
           <div className="list-head"><span>NAME / OBJECTIVE</span><span>RECIPE</span><span>UPDATED</span><span/></div>
           {experiments.map(exp=><div className="experiment-row" key={exp.id}><div><strong>{exp.name}</strong><small>{exp.change_summary||exp.objective}</small></div><code>{String(exp.config?.recipe||"—")}</code><span className="muted">{exp.status}</span><button className="button mini primary" disabled={busy||!launchProvider||(launchProvider==="kaggle"?(!chosenLaunch||!canLaunchKaggle):!canRunLocal)} onClick={()=>void launch(exp)}>Start run</button></div>)}
           {!experiments.length&&<div className="empty-state"><span>◫</span><strong>No experiments yet</strong><small>Create an experiment above, then start a run from its pinned local recipe.</small></div>}
-          <details className="requests-box"><summary>Requests <span className="count">{requests.length} saved</span></summary>
-          <form className="ask-form" onSubmit={submitAsk}><label className="sr-only" htmlFor="ask">Describe a task</label><textarea id="ask" value={ask} onChange={e=>setAsk(e.target.value)} placeholder="Describe a research or analysis task…" required/><div><select aria-label="Task type" value={askType} onChange={e=>{selectionChanged();setAskType(e.target.value);}}>{["TRAINING","EDA","Processing","Testing","Other"].map(x=><option key={x} value={x}>{x+(["EDA","Testing","Other"].includes(x)?" · proposal only":"")}</option>)}</select><label>Agent<select aria-label="Agent profile" value={askRuntimeChoice} onChange={e=>{selectionChanged();setAskRuntimeChoice(e.target.value==="member"?"member":e.target.value==="shared"?"shared":"save");}}><option value="save">Save request only</option>{(runtimeConfigured||askRuntimeChoice==="shared")&&<option value="shared" disabled={!runtimeUsable}>Use coordinator agent · {runtime?.profile||"no profile resolved"} · cap {runtimeCap??"—"} min / {runtime?.max_repairs??"—"} repairs{!(runtimeConfigured&&runtimeUsable)?" · unavailable right now":""}</option>}{(memberCliEnabled||askRuntimeChoice==="member")&&<option value="member" disabled={!memberCliEnabled}>Use my own machine · member-local{memberCliEnabled?" · runs on your connector":" · unavailable on this coordinator"}</option>}</select></label><label>Budget (minutes)<input aria-label="Agent time budget in minutes" type="number" min={1} max={runtimeCap??120} value={askMinutes} onChange={e=>{askMinutesTouched.current=true;selectionChanged();setAskMinutes(Number(e.target.value));}}/></label><span className="muted">{askHint}</span>{["EDA","Testing","Other"].includes(askType)&&<small className="muted">Proposal only · this kind cannot be approved or run from this screen. To execute it, create a New experiment with Notebook type ETC and subtype {askType}.</small>}{askCapExceeded&&<small className="warning-text" role="alert">Cap is {runtimeCap} minutes for this coordinator; lower the budget or ask the owner to raise it.</small>}<button className="button subtle" disabled={busy||!ask||!canWriteRequest||!askMinutesValid}>Submit request ↗</button></div>{!canWriteRequest&&<small className="muted">Your workspace role is read-only, so a request cannot be saved here.</small>}{askKeyRefusal&&<div className="alert warning">{askKeyRefusal}</div>}</form>
+          <details className="requests-box" open><summary>Request work <span className="count">{requests.length} saved</span></summary>
+          <form className="ask-form" onSubmit={submitAsk}><label className="sr-only" htmlFor="ask">Describe a task</label><textarea id="ask" value={ask} onChange={e=>setAsk(e.target.value)} placeholder="Describe a research or analysis task…" required/><div><select aria-label="Task type" value={askType} onChange={e=>{selectionChanged();setAskType(e.target.value);}}>{["TRAINING","EDA","Processing","Testing","Other"].map(x=><option key={x} value={x}>{x+(["EDA","Testing","Other"].includes(x)?" · proposal only":"")}</option>)}</select><label>Agent<select aria-label="Agent profile" value={askRuntimeChoice} onChange={e=>{selectionChanged();setAskRuntimeChoice(e.target.value==="member"?"member":e.target.value==="shared"?"shared":"save");}}><option value="save">Save request only</option>{(runtimeConfigured||askRuntimeChoice==="shared")&&<option value="shared" disabled={!runtimeUsable}>Use coordinator agent · {runtime?.profile||"no profile resolved"} · cap {runtimeCap??"—"} min / {runtime?.max_repairs??"—"} repairs{!(runtimeConfigured&&runtimeUsable)?" · unavailable right now":""}</option>}{(memberCliEnabled||askRuntimeChoice==="member")&&<option value="member" disabled={!memberCliEnabled}>Use my own machine · member-local{memberCliEnabled?" · runs on your connector":" · unavailable on this coordinator"}</option>}</select></label><label>Budget (minutes)<input aria-label="Agent time budget in minutes" type="number" min={1} max={runtimeCap??120} value={askMinutes} onChange={e=>{askMinutesTouched.current=true;selectionChanged();setAskMinutes(Number(e.target.value));}}/></label><span className="muted">{askHint}</span>{["EDA","Testing","Other"].includes(askType)&&<small className="muted">Proposal only · this kind cannot be approved or run from this screen. To execute it, create a New experiment with Notebook type ETC and subtype {askType}.</small>}{askCapExceeded&&<small className="warning-text" role="alert">Cap is {runtimeCap} minutes for this coordinator; lower the budget or ask the owner to raise it.</small>}<button className="button subtle" disabled={busy||!ask||Boolean(askBlockedReason)} title={askBlockedReason||undefined} aria-describedby={askBlockedReason?"ask-blocked":undefined}>Submit request ↗</button></div>{askBlockedReason&&<small className="warning-text" id="ask-blocked" role="status">{askBlockedReason}</small>}{askKeyRefusal&&<div className="alert warning">{askKeyRefusal}</div>}</form>
           {requests.map(req=>{
             const gate=proposalGate(req);
             const scopeId=approvalId(workspaceId,req.id,identity?.id||"");
@@ -798,6 +989,19 @@ export default function App() {
             const pinnedDiff=req.diff_sha256||req.report?.diff_sha256||"";
             const evidence=req.report?.evidence;
             const mode=req.task_kind==="TRAINING"?"Local CPU · synthetic training":"Local CPU · output only";
+            // The target controls beside THIS proposal. Once an approval is stored the target is
+            // frozen, so the row shows the stored target instead of controls that could imply it
+            // can still be moved: a retry always replays the exact stored body and key.
+            const frozenTarget=approval?.target;
+            const choice=targetChoices[scopeId];
+            const provider=choice?.provider||(canRunLocal?"local":canLaunchKaggle?"kaggle":"");
+            const options=kaggleOptionsFor(req);
+            const chosenOption=options.find(item=>item.ref===choice?.accountRef)||null;
+            const resolution=proposalTargetFor(req);
+            const accelerators=chosenOption?.accelerators||[];
+            const accelerator=choice?.accelerator&&accelerators.includes(choice.accelerator)?choice.accelerator:(chosenOption?.declared||"");
+            const setChoice=(next:{provider?:"local"|"kaggle";accountRef?:string;accelerator?:string})=>
+              setTargetChoices(old=>({...old,[scopeId]:{provider:next.provider||provider,accountRef:next.accountRef!==undefined?next.accountRef:(choice?.accountRef||""),accelerator:next.accelerator!==undefined?next.accelerator:(choice?.accelerator||"")}}));
             return <div className="request-row" key={req.id}><div>
               <strong>{req.text}</strong>
               <small>{req.task_kind} · {req.stages.map(s=>`${s.stage}: ${s.state}`).join(" / ")}</small>
@@ -805,13 +1009,28 @@ export default function App() {
               <small>{mode} · proposed by {req.created_by||"unknown"} · {req.agent_profile?`agent profile ${req.agent_profile}`:"no agent selected"} · proposal {req.id.slice(0,12)}</small>
               {req.baseline_id&&<small>Pinned baseline {req.baseline_id.slice(0,12)}{pinnedDiff?` · proposal diff SHA ${pinnedDiff.slice(0,12)}`:""}{req.files?.length?` · validated files ${req.files.join(", ")}`:""}</small>}
               {evidence&&<small>Static validation only: {String(evidence.source_validation||"unreported")}, executed {String(evidence.source_executed)}, runtime verified {String(evidence.runtime_verified)}, comparability {String(req.report?.comparability||"UNVERIFIED")}</small>}
+              {["EDA","Testing","Other"].includes(req.task_kind)&&<small className="muted">Proposal only · this kind is a saved plan and this screen makes no claim that it can be approved or executed.</small>}
               {req.status==="SUCCEEDED"&&<small className="muted">{accepted?"Proposal prepared, then approved once.":awaiting?"Proposal prepared; an approval is stored here but its execution is unconfirmed.":"Proposal prepared only; nothing has run from it yet."}</small>}
+              {(accepted||awaiting)&&<RequestExecutionFacts workspaceId={workspaceId} requestId={req.id} actor={actor} runId={accepted}/>}
+              {frozenTarget
+                ? <small className="muted">Stored approval target · {frozenTarget.provider==="kaggle"?`Kaggle · ${frozenTarget.account_ref||"account not recorded"}${frozenTarget.accelerator?` · ${frozenTarget.accelerator}`:""}`:"Local CPU"} · frozen when this approval was first sent, so a retry replays it unchanged.</small>
+                : <div className="run-target proposal-target">
+                    <label>Launch target<select aria-label={`Launch target for ${req.id.slice(0,12)}`} value={provider} disabled={!allowedProviders.length||pending} onChange={e=>setChoice({provider:e.target.value as "local"|"kaggle"})}><option value="" disabled>No provider authorized for this workspace</option><option value="local" disabled={!canRunLocal}>Local CPU{canRunLocal?"":" · not enabled here"}</option><option value="kaggle" disabled={!canLaunchKaggle||!options.length}>Kaggle · custom allowance</option></select></label>
+                    <label>Kaggle account<select aria-label={`Kaggle account for ${req.id.slice(0,12)}`} value={choice?.accountRef||""} disabled={provider!=="kaggle"||pending} onChange={e=>setChoice({accountRef:e.target.value})}><option value="">Select exact account</option>{options.map(item=><option key={item.ref} value={item.ref}>{item.label}{item.ready?"":" · not ready"}</option>)}</select></label>
+                    <label>Accelerator<select aria-label={`Accelerator for ${req.id.slice(0,12)}`} value={accelerator} disabled={provider!=="kaggle"||!accelerators.length||pending} onChange={e=>setChoice({accelerator:e.target.value})}>{accelerators.length?accelerators.map(item=><option key={item} value={item}>{item}</option>):<option value="">No device declared by this account's allowance</option>}</select></label>
+                    <span className="muted">{provider==="kaggle"
+                      ? options.length?(!chosenOption?"Choose the exact account this proposal may spend.":chosenOption.ready?`Ready on the account's own custom allowance${accelerator?` · device ${accelerator}`:""}; this workspace's grant and the account's allowance are the authority.`:chosenOption.reason)
+                        :"This workspace has no identity-verified Kaggle account to approve onto."
+                      :provider==="local"?"Runs the pinned local CPU recipe on this coordinator.":"This workspace authorizes no launch provider for your role."}</span>
+                    {provider==="kaggle"&&<button className="text-link" disabled={pending} onClick={()=>setKaggleReadNonce(value=>value+1)}>Recheck allowances</button>}
+                  </div>}
               <div className="proposal-action">
                 {accepted
                   ? <button className="button mini subtle" onClick={()=>{setSelectedRun(accepted);setSection("Experiments");}}>View run {accepted.slice(0,12)}</button>
-                  : <button className="button mini primary" disabled={!gateNow.eligible||pending} aria-busy={pending} title={gateNow.eligible?undefined:gateNow.reason} onClick={()=>void approveProposal(req)}>{pending?"Approving…":"Approve & run locally"}</button>}
+                  : <button className="button mini primary" disabled={!gateNow.eligible||pending||!resolution.target} aria-busy={pending} title={gateNow.eligible?(resolution.target?undefined:resolution.reason):gateNow.reason} onClick={()=>void approveProposal(req)}>{pending?"Approving…":awaiting?"Retry stored approval":"Approve & run"}</button>}
                 {!gateNow.eligible&&!accepted&&<small className="muted">{gateNow.reason}</small>}
-                {awaiting&&<small className="muted">An approval for this proposal is already stored in this browser, but no run for it is visible in this workspace yet, so its execution is unconfirmed. Retrying reuses that same approval key instead of starting a second intent.</small>}
+                {gateNow.eligible&&!accepted&&!resolution.target&&<small className="muted">{resolution.reason}</small>}
+                {awaiting&&<small className="muted">An approval for this proposal is already stored in this browser, but no run for it is visible in this workspace yet, so its execution is unconfirmed. Retrying reuses that same approval key and target instead of starting a second intent.</small>}
                 {!approvalStoreWritable&&<small className="warning-text">This browser could not store the approval key, so a launch from here is refused rather than risked as a duplicate.</small>}
               </div>
               {settlement&&<small className={settlement.kind==="ok"?"proposal-ok":"warning-text"}>{settlement.text}</small>}

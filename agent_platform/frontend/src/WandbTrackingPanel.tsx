@@ -84,7 +84,13 @@ export function WandbTrackingPanel({workspaceId,runId,workspaceRole,canAdminInte
       if(!snapshot)setLoading(true);
       try{
         const result=await request<TrackingSnapshot>(endpoint);
-        if(alive&&snapshotGeneration.current===generation){setSnapshot(result);setLoadError("");setAccessDenied(false);}
+        // A coordinator that answers without one of the three list projections is read as empty
+        // lists rather than as a crash: an absent field is missing data, and the panel states
+        // everything else it did read instead of blanking the whole workbench.
+        if(alive&&snapshotGeneration.current===generation){
+          setSnapshot({...result,summary:result.summary||[],history:result.history||[],artifacts:result.artifacts||[]});
+          setLoadError("");setAccessDenied(false);
+        }
       }catch(error){
         if(alive&&snapshotGeneration.current===generation){
           if(deniedStatus(error)){

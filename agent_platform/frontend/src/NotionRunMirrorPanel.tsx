@@ -77,7 +77,13 @@ export function NotionRunMirrorPanel({workspaceId,runId,workspaceRole,canAdminIn
         const [nextBinding,nextMirror]=await Promise.all([
           request<NotionWorkspaceStatus>(endpoint),request<NotionRunStatus>(runEndpoint),
         ]);
-        if(alive){setBinding(nextBinding);setMirror(nextMirror);setLoadError("");setAccessDenied(false);}
+        // A coordinator answer that omits the mirror state is kept explicitly unknown rather than
+        // left undefined, so one missing field cannot blank the whole workbench. Nothing is guessed:
+        // an absent state is reported as UNCERTAIN, which is the same wording this panel already uses
+        // for a mirror whose outcome the server could not confirm.
+        const held = nextMirror && typeof nextMirror.status === "string"
+          ? nextMirror : {...(nextMirror||{}), status: "UNCERTAIN" as const};
+        if(alive){setBinding(nextBinding);setMirror(held);setLoadError("");setAccessDenied(false);}
       }catch(error){
         if(alive){
           if(denied(error)){
