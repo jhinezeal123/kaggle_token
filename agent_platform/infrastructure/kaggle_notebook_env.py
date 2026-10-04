@@ -21,6 +21,23 @@ from agent_platform.infrastructure.kaggle_gate import KaggleLaunchGate
 from agent_platform.ports.notebook_env import CancellationReceipt, LaunchReceipt, LogDelta, OutputManifest, RunObservation, MonitorPolicy
 
 
+# The one explicit provider kernel-run vocabulary this adapter recognizes. The names
+# are what _status_name unwraps from the exact provider payload (a status object's
+# ``name`` field, upper-cased); the pinned SDK's KernelWorkerStatus enum supplies
+# them, so no numeric value is mapped or invented here. A state outside these sets is
+# never accepted as evidence about an attempt: an unrecognized status stays UNKNOWN.
+# A cancel acknowledgement is an ACTIVE state - it proves the request was seen, never
+# that the session reached a terminal outcome.
+_ACTIVE_STATUSES = frozenset({
+    "QUEUED", "STARTING", "RUNNING", "NEW_SCRIPT", "CANCEL_REQUESTED", "CANCEL_ACKNOWLEDGED"})
+_TERMINAL_STATUSES = frozenset({
+    "COMPLETE", "COMPLETED", "SUCCEEDED", "FAILED", "ERROR", "CANCELLED", "CANCELED", "TIMED_OUT"})
+_SUCCESS_STATUSES = frozenset({"COMPLETE", "COMPLETED", "SUCCEEDED"})
+_FAILURE_STATUSES = frozenset({"ERROR", "FAILED"})
+_CANCELLED_STATUSES = frozenset({"CANCELLED", "CANCELED"})
+_RECOGNIZED_STATUSES = _ACTIVE_STATUSES | _TERMINAL_STATUSES
+
+
 def _strict_json(value: str) -> Any:
     def pairs(items):
         result={}
@@ -437,8 +454,16 @@ class KaggleNotebookEnv:
         if not value.get("version"):
             try:
                 value=self._recover_save_receipt(value)
-            except Exception:
-                return RunObservation("UNKNOWN", datetime.now(timezone.utc), detail="The exact private Kaggle attempt could not yet be proven; no resubmission was made")
+            except Exception as exc:
+                # The exact attempt is still unproven, so nothing is relabelled and
+                # nothing is re-submitted. The bounded reconciliation cause travels
+                # outward instead of being swallowed, so an operator can tell a
+                # rejected provider state from a missing web session or a refused
+                # source proof without reading local logs.
+                cause=self._safe_detail(str(exc))
+                detail="The exact private Kaggle attempt could not yet be proven; no resubmission was made"
+                return RunObservation("UNKNOWN", datetime.now(timezone.utc),
+                                      detail=f"{detail} ({cause})" if cause else detail)
             if not value.get("version"):
                 return RunObservation("UNKNOWN", datetime.now(timezone.utc), detail="Submission response was not durably reconciled for this exact kernel version")
         try:
@@ -474,13 +499,13 @@ class KaggleNotebookEnv:
         status=str(snapshot.get("status") or "UNKNOWN").upper()
         observed=datetime.now(timezone.utc)
         detail=self._safe_detail(snapshot.get("failure_message"))
-        if status in {"QUEUED","RUNNING","NEW_SCRIPT","CANCEL_REQUESTED","CANCEL_ACKNOWLEDGED"}:
+        if status in _ACTIVE_STATUSES:
             return RunObservation("RUNNING",observed,detail=("Provider acknowledged cancel request; awaiting exact terminal status" if status=="CANCEL_ACKNOWLEDGED" else detail or "Kaggle kernel is active"),**identity)
-        if status in {"COMPLETE","COMPLETED","SUCCEEDED"}:
+        if status in _SUCCESS_STATUSES:
             return RunObservation("SUCCEEDED",observed,**identity)
-        if status in {"ERROR","FAILED"}:
+        if status in _FAILURE_STATUSES:
             return RunObservation("FAILED",observed,detail=detail or "Kaggle reported a failed kernel version",**identity)
-        if status in {"CANCELLED","CANCELED"}:
+        if status in _CANCELLED_STATUSES:
             return RunObservation("CANCELLED",observed,detail=detail,**identity)
         if status=="TIMED_OUT":
             return RunObservation("TIMED_OUT",observed,detail=detail or "Kaggle reported that the exact session timed out",**identity)
@@ -517,15 +542,25 @@ class KaggleNotebookEnv:
             raise RuntimeError("Exact Kaggle source is proven but no account web session is available for version recovery")
         exact=_bounded_remote_call("agent_platform.infrastructure.kaggle_notebook_env:_read_exact_remote_view",
             (cookie_file,value["username"],candidate_ref,version,remote.get("kernel_id")),timeout=7)
-        if not isinstance(exact,dict) or exact.get("status") not in {"RUNNING","COMPLETE","COMPLETED","SUCCEEDED","ERROR","FAILED","CANCELLED","CANCELED"}:
+        if not isinstance(exact,dict) or exact.get("status") not in _RECOGNIZED_STATUSES:
             raise RuntimeError("Exact Kaggle history does not identify a known version/session state")
+        # The receipt is durable evidence, so the exact ids it records are proven here at
+        # the boundary and never adopted from a read that does not agree with this attempt.
+        kernel_id=remote["kernel_id"]
+        script_version_id=exact.get("script_version_id")
+        session_id=exact.get("kernel_session_id")
+        if (type(exact.get("kernel_id")) is not int or exact["kernel_id"]!=kernel_id
+                or type(exact.get("version")) is not int or exact["version"]!=version
+                or type(script_version_id) is not int or script_version_id<=0
+                or type(session_id) is not int or session_id<=0):
+            raise RuntimeError("Exact Kaggle history does not prove this version's kernel, script version and session")
         source_digest=_normalized_notebook_sha256(source)
         attempt_root=Path(value["package_path"]).parent
         self._save_receipt(attempt_root/"intent.json",{"version":version,
-            "script_version_id":exact["script_version_id"],"kernel_id":remote.get("kernel_id"),
-            "session_id":exact["kernel_session_id"],"actual_ref":candidate_ref,"receipt_source_sha256":source_digest})
-        value.update(version=version,script_version_id=exact["script_version_id"],kernel_id=remote.get("kernel_id"),
-                     session_id=exact["kernel_session_id"],
+            "script_version_id":script_version_id,"kernel_id":kernel_id,
+            "session_id":session_id,"actual_ref":candidate_ref,"receipt_source_sha256":source_digest})
+        value.update(version=version,script_version_id=script_version_id,kernel_id=kernel_id,
+                     session_id=session_id,
                      actual_ref=candidate_ref,receipt_source_sha256=source_digest)
         return value
 
@@ -551,12 +586,12 @@ class KaggleNotebookEnv:
         finally:client.close()
         snapshot=_bounded_remote_call("agent_platform.infrastructure.kaggle_notebook_env:_read_exact_remote_view",
             (cookie_file,value["username"],actual_ref,value["version"],value.get("kernel_id")),timeout=7)
-        states={"QUEUED","STARTING","RUNNING","COMPLETE","COMPLETED","SUCCEEDED","ERROR","FAILED","CANCELLED","CANCELED","TIMED_OUT"}
+        states=_RECOGNIZED_STATUSES
         if (not isinstance(snapshot,dict) or snapshot.get("kernel_session_id")!=value["session_id"]
                 or snapshot.get("script_version_id")!=value.get("script_version_id")
                 or snapshot.get("status") not in states):
             raise RuntimeError("Kaggle log snapshot does not belong to the exact pinned version and session")
-        terminal=snapshot["status"] in {"COMPLETE","COMPLETED","SUCCEEDED","ERROR","FAILED","CANCELLED","CANCELED","TIMED_OUT"}
+        terminal=snapshot["status"] in _TERMINAL_STATUSES
         if final and not terminal:
             raise RuntimeError("Final Kaggle log drain requires an exact terminal session observation")
         log_item=next((item for item in snapshot.get("files",[])
@@ -933,7 +968,7 @@ def _read_exact_remote_view(cookie_file,username,exact_ref,version,expected_kern
         status=history_status
     if not isinstance(status,str):
         raise RuntimeError("Kaggle exact session status is unavailable")
-    terminal={"COMPLETE","COMPLETED","SUCCEEDED","FAILED","ERROR","CANCELLED","CANCELED","TIMED_OUT"}
+    terminal=_TERMINAL_STATUSES
     if ((status in terminal) != (history_status in terminal)
             or (status in terminal and status!=history_status)
             or ((view_status in terminal) != (history_status in terminal))
