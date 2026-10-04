@@ -129,6 +129,9 @@ def parser():
     notion_notes_history.add_argument("--limit",type=int,default=20,help="page size, 1-100")
     notion_notes_refresh=notion.add_parser("notes-refresh", help="scoped owner: queue one bounded team-notes import for this run")
     notion_notes_refresh.add_argument("run_id")
+    member=sub.add_parser("member").add_subparsers(dest="action",required=True)
+    member_work=member.add_parser("work",help="foreground: claim this project's member-local stage jobs on this machine and run each one once")
+    member_work.add_argument("--profile",default="",help="the local agent CLI profile this project is configured with")
     serve=sub.add_parser("serve"); serve.add_argument("--host", default="127.0.0.1"); serve.add_argument("--port", type=int, default=8780)
     return p
 
@@ -239,6 +242,10 @@ def main(argv=None):
     client = ApiClient(args.api or cfg.get("api_url"), session=os.environ.get("AGENT_PLATFORM_SESSION"), csrf=os.environ.get("AGENT_PLATFORM_CSRF"))
     workspace = args.workspace or cfg.get("workspace_id")
     try:
+        if args.group == "member":
+            from agent_platform.apps.cli.member_worker import member_work
+            return member_work(project=project, api_url=args.api or cfg.get("api_url"), workspace_id=workspace,
+                               profile=args.profile, as_json=args.json)
         if args.group == "status": result=client.call("GET", "/health")
         elif args.group == "accounts":
             from urllib.parse import quote
