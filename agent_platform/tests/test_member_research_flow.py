@@ -441,6 +441,37 @@ def test_an_owner_approval_is_refused_once_the_coordinator_is_no_longer_an_owner
         RunExecutionService._require_approval_access(SimpleNamespace(launch_access=None), run, spec)
 
 
+def test_only_the_machine_owner_reads_or_writes_the_custom_kaggle_allowance(tmp_path, monkeypatch):
+    """The custom allowance is an owner action through the adapter, with no ceiling restated here."""
+    settings = dict(auth_mode="tailscale", tailscale_allowed_logins=(TS_OWNER, TS_MEMBER),
+                    tailscale_owner_login=TS_OWNER, public_url=TAILNET)
+    platform = _platform(tmp_path, monkeypatch, **settings)
+    try:
+        with _client(platform, base_url=TAILNET) as client:
+            owner, member = {"tailscale-user-login": TS_OWNER}, {"tailscale-user-login": TS_MEMBER}
+            body = {"account_ref": "fixture-account", "username": "fixture-user",
+                    "allowed_recipes": ["project.fixture"], "enable": False, "launch_authorized": False}
+            assert client.get("/v1/kaggle/custom", headers=member).status_code == 403
+            assert client.post("/v1/kaggle/custom", headers=member, json=body).status_code == 403
+
+            status = client.get("/v1/kaggle/custom", headers=owner)
+            assert status.status_code == 200, status.text
+            assert {"configured", "enabled", "ready", "reason"} <= set(status.json())
+
+            # The adapter owns every refusal, so a bad recipe and an unproved runtime both come back
+            # as the adapter's own message: the route restates no bound and passes no extra keyword.
+            bad_recipe = client.post("/v1/kaggle/custom", headers=owner,
+                                     json={**body, "allowed_recipes": ["definitely-not-a-recipe"]})
+            assert bad_recipe.status_code == 422 and "recipe" in bad_recipe.json()["detail"]
+            unproved = client.post("/v1/kaggle/custom", headers=owner, json=body)
+            assert unproved.status_code == 422
+            assert "diagnostic" in unproved.json()["detail"] or "disabled" in unproved.json()["detail"]
+            # Nothing was written by a refused owner action.
+            assert client.get("/v1/kaggle/custom", headers=owner).json()["configured"] is False
+    finally:
+        platform.close()
+
+
 def test_a_member_reads_only_its_own_member_status_and_gains_nothing_else(tmp_path, monkeypatch):
     """Workspace health is owner-only, so the caller's own connector state has its own pure read."""
     settings = dict(member_cli_enabled=True, auth_mode="tailscale",

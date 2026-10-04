@@ -159,7 +159,7 @@ def _same_launch_intent(prior, *, actor_id, experiment_id, body):
         return False
     return not ("seed" in provided and body.seed is not None and config.get("seed") != body.seed)
 from .auth import Actor, GitHubIdentity, actor, router as auth_router
-from .schemas import AskCreate, AccountRefreshCreate, CommentCreate, ExperimentCreate, MemberGrant, NotionConfigure, NotionInitialize, NotionSync, ResearchProposalRunCreate, ResumeCreate, RunCreate, TrackingBindCreate, WorkspaceConfigUpdate, WorkspaceCreate
+from .schemas import AskCreate, AccountRefreshCreate, CommentCreate, ExperimentCreate, KaggleCustomConfigure, MemberGrant, NotionConfigure, NotionInitialize, NotionSync, ResearchProposalRunCreate, ResumeCreate, RunCreate, TrackingBindCreate, WorkspaceConfigUpdate, WorkspaceCreate
 
 logger = logging.getLogger(__name__)
 
@@ -426,6 +426,40 @@ def create_app(*, platform=None, settings=None, github_identity=None):
             raise NotFoundError("Account refresh job not found")
         return jsonable_encoder(job)
 
+    @app.get("/v1/kaggle/custom")
+    def kaggle_custom_status(request: Request, account_ref: str | None = Query(default=None, max_length=128),
+                             who: Actor = Depends(actor)):
+        """The saved owner-declared custom allowance, exactly as the adapter reports it.
+
+        Machine-owner-only, like every other account path, and a pure read: no client, credential or
+        vendor call, and the status is never a permission by itself -- `ready` is what the approval
+        route requires.
+        """
+        current = request.app.state.platform
+        require_machine_owner(current, who)
+        return jsonable_encoder(current.kaggle_gate.custom_status(account_ref))
+
+    @app.post("/v1/kaggle/custom")
+    def kaggle_custom_configure(body: KaggleCustomConfigure, request: Request, who: Actor = Depends(actor)):
+        """One explicit owner action that saves the disabled-or-authorized custom allowance.
+
+        The body maps one-to-one onto the adapter's validated inputs and is passed through untouched;
+        the adapter owns every bound and refusal, so no ceiling is restated here. The adapter's own
+        refusal message is returned verbatim, and nothing about the account is probed or called.
+        """
+        current = request.app.state.platform
+        require_machine_owner(current, who)
+        try:
+            result = current.kaggle_gate.configure_custom(
+                body.account_ref, body.username, allowed_recipes=list(body.allowed_recipes),
+                target_python=body.target_python, enable=body.enable,
+                launch_authorized=body.launch_authorized, max_runs=body.max_runs,
+                max_runtime_seconds=body.max_runtime_seconds, max_package_bytes=body.max_package_bytes,
+                max_input_bytes=body.max_input_bytes, max_output_bytes=body.max_output_bytes)
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return jsonable_encoder(result)
+
     @app.get("/v1/me")
     def me(request: Request, who: Actor = Depends(actor)):
         platform = request.app.state.platform
@@ -605,9 +639,31 @@ def create_app(*, platform=None, settings=None, github_identity=None):
         # The two lines above are the approval authority: this caller is a workspace owner and is
         # the shared machine owner, so it may approve another member's frozen proposal. The request's
         # recorded author is never rewritten; the pin records who actually approved.
+        remote_target = None
+        if body.provider == "kaggle":
+            # The saved allowance decides everything: its readiness, its device and its bounds. The
+            # body only selects an account, and a selector the allowance does not declare is refused
+            # rather than substituted.
+            if not body.account_ref:
+                raise HTTPException(status_code=422,
+                                    detail="A custom Kaggle approval needs the exact account reference it spends")
+            status = request.app.state.platform.kaggle_gate.custom_status(body.account_ref)
+            if status.get("ready") is not True:
+                raise HTTPException(status_code=409, detail="This account's custom Kaggle allowance is not "
+                                                           f"ready for a launch: {status.get('reason')}")
+            declared = status.get("accelerator")
+            if body.accelerator is not None and body.accelerator != declared:
+                raise HTTPException(status_code=422, detail=f"This allowance declares the {declared} device; "
+                                                           f"it cannot be approved for {body.accelerator}")
+            remote_target = {"provider": "kaggle", "python": status["target_python"],
+                             "device": str(declared).lower(), "timeout_seconds": status["max_runtime_seconds"],
+                             "max_output_bytes": status["max_output_bytes"],
+                             "account_ref": status["account_ref"], "account_username": status["username"]}
         execution_spec = rt.research.build_proposal_execution_spec(request_id, who.id, experiment,
                                                                   authorized_owner=True)
-        run = rt.runs.launch(experiment.id, provider="local", actor_id=who.id,
+        execution_spec = rt.research.apply_remote_target(execution_spec, remote_target)
+        run = rt.runs.launch(experiment.id, provider=body.provider, actor_id=who.id,
+                             account_ref=(None if remote_target is None else remote_target["account_ref"]),
                              request_key=idempotency_key, execution_spec=execution_spec)
         return jsonable_encoder(run)
 

@@ -68,6 +68,23 @@ def parser():
     gate.add_argument("--target-python",help="pin an observed Kaggle Python version after an authorized runtime probe")
     gate.add_argument("--enable",action="store_true",help="enable the local policy only after separate owner approval")
     gate.add_argument("--authorize-launch",action="store_true",help="authorize bounded launches only after separate owner approval")
+    custom=kgate.add_parser("custom",help="owner-declared project recipe allowance on a private CPU kernel")
+    custom_sub=custom.add_subparsers(dest="custom_action",required=True)
+    custom_status=custom_sub.add_parser("status",help="read the saved custom allowance; never a permission by itself")
+    custom_status.add_argument("--account-ref")
+    custom_configure=custom_sub.add_parser("configure",help="save the exact custom allowance, disabled unless both flags are given")
+    custom_configure.add_argument("account_ref")
+    custom_configure.add_argument("--username",required=True)
+    custom_configure.add_argument("--recipe",dest="allowed_recipes",action="append",required=True,
+                                  help="one exact project.<identifier> recipe; repeat for up to the declared maximum")
+    custom_configure.add_argument("--target-python",help="repeat only the Python the verified runtime profile already proved")
+    custom_configure.add_argument("--max-runs",type=int,default=1)
+    custom_configure.add_argument("--max-runtime-seconds",type=int,default=900)
+    custom_configure.add_argument("--max-package-bytes",type=int,default=1_000_000)
+    custom_configure.add_argument("--max-input-bytes",type=int,default=1_000_000)
+    custom_configure.add_argument("--max-output-bytes",type=int,default=1_000_000)
+    custom_configure.add_argument("--enable",action="store_true",help="requires --authorize-launch as well")
+    custom_configure.add_argument("--authorize-launch",action="store_true",help="requires --enable as well")
     ws = sub.add_parser("workspace").add_subparsers(dest="action", required=True)
     ws.add_parser("list")
     create = ws.add_parser("create"); create.add_argument("name"); create.add_argument("slug"); create.add_argument("--description", default="")
@@ -184,6 +201,19 @@ def main(argv=None):
                 result=kaggle_gate_status(project,settings.catalog_path,settings.kaggle_account_root)
             elif args.action=="verify":
                 result=verify_kaggle_account(project,settings.catalog_path,args.account_ref,settings.kaggle_account_root)
+            elif args.action=="custom":
+                # The owner-declared custom allowance, through the same adapter the approval path reads:
+                # status is a pure read, configure saves exactly what the adapter validated.
+                from agent_platform.apps.bootstrap import build_kaggle_gate
+                gate=build_kaggle_gate(project,settings.catalog_path,settings.kaggle_account_root)
+                if args.custom_action=="status":
+                    result=gate.custom_status(args.account_ref)
+                else:
+                    result=gate.configure_custom(args.account_ref,args.username,
+                        allowed_recipes=list(args.allowed_recipes),target_python=args.target_python,
+                        enable=args.enable,launch_authorized=args.authorize_launch,max_runs=args.max_runs,
+                        max_runtime_seconds=args.max_runtime_seconds,max_package_bytes=args.max_package_bytes,
+                        max_input_bytes=args.max_input_bytes,max_output_bytes=args.max_output_bytes)
             else:
                 result=configure_kaggle_gate(project,settings.catalog_path,args.account_ref,
                     account_root=settings.kaggle_account_root,

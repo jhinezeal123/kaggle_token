@@ -61,6 +61,31 @@ class ResumeCreate(Payload):
 
 class ResearchProposalRunCreate(Payload):
     confirm: Literal[True]
+    # Where the approved proposal may be executed. "local" is today's behaviour; "kaggle" needs an
+    # exact account whose saved custom allowance is ready, and these two fields are only selectors:
+    # the runtime, device and output bounds come from that allowance, never from this body.
+    provider: Literal["local", "kaggle"] = "local"
+    account_ref: str | None = Field(default=None, min_length=1, max_length=128,
+                                    pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+    accelerator: str | None = Field(default=None, min_length=1, max_length=32)
+
+
+class KaggleCustomConfigure(Payload):
+    """One explicit owner action; the adapter validates and bounds every field."""
+
+    account_ref: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+    username: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+    allowed_recipes: list[str] = Field(min_length=1, max_length=16)
+    target_python: str | None = Field(default=None, min_length=1, max_length=32)
+    enable: bool = False
+    launch_authorized: bool = False
+    # Lower bounds only: the exact ceilings are the adapter's own declared ones, so nothing here can
+    # silently become an obsolete hardcoded limit that refuses a wider owner policy.
+    max_runs: int = Field(default=1, ge=1)
+    max_runtime_seconds: int = Field(default=900, ge=60)
+    max_package_bytes: int = Field(default=1_000_000, ge=1024)
+    max_input_bytes: int = Field(default=1_000_000, ge=1)
+    max_output_bytes: int = Field(default=1_000_000, ge=4096)
 
 class WorkspaceConfigUpdate(Payload):
     baseline: dict[str, Any] = Field(default_factory=dict)

@@ -37,6 +37,29 @@ def _approval_scope(request, actor_id, *, authorized_owner):
         return "owner"
     raise PermissionDeniedError(
         "Only the request's author or an authorized workspace and machine owner may approve its saved proposal")
+
+
+_REMOTE_TARGET_KEYS = ("account_ref", "account_username", "device", "max_output_bytes", "provider",
+                       "python", "timeout_seconds")
+
+
+def _remote_target(value):
+    """One approved remote activation, validated exactly, or a refusal.
+
+    The policy decides these values; nothing here widens them. An unknown key, an empty value, a
+    provider other than the adapter's own, or a non-positive bound is refused instead of guessed.
+    """
+    if not isinstance(value, dict) or tuple(sorted(value)) != _REMOTE_TARGET_KEYS:
+        raise ValueError("An approved remote activation must carry exactly its declared fields")
+    text = {key: value[key] for key in ("account_ref", "account_username", "device", "provider", "python")}
+    if any(not isinstance(item, str) or not item.strip() or len(item) > 128 for item in text.values()):
+        raise ValueError("An approved remote activation carries an invalid identity or runtime field")
+    if text["provider"] != "kaggle":
+        raise ValueError("Only the declared private Kaggle runtime can be an approved remote activation")
+    bounds = {key: value[key] for key in ("max_output_bytes", "timeout_seconds")}
+    if any(type(item) is not int or item <= 0 for item in bounds.values()):
+        raise ValueError("An approved remote activation must declare positive runtime and output bounds")
+    return {**value}
 # An approved Training proposal reuses the existing built-in synthetic CPU recipe
 # and the existing pinned evaluation contract; it declares no new recipe,
 # provider, dependency or dataset.
@@ -116,6 +139,7 @@ class ResearchService:
             proposal["request_id"], actor_id, experiment_id, workspace_id,
             experiment_snapshot.get("config"), authorized_owner=(scope == "owner"),
         )
+        rebuilt = self.apply_remote_target(rebuilt, proposal.get("remote_target"))
         if rebuilt != spec:
             raise ValueError("Queued proposal or pinned scope changed after owner approval")
 
@@ -147,6 +171,7 @@ class ResearchService:
                 proposal["request_id"], actor_id, experiment_id, workspace_id,
                 experiment_snapshot.get("config"), authorized_owner=(scope == "owner"),
             )
+            rebuilt = self.apply_remote_target(rebuilt, proposal.get("remote_target"))
             if rebuilt != spec:
                 raise ValueError("Queued proposal or pinned scope changed after owner approval")
             return
@@ -299,6 +324,28 @@ class ResearchService:
         if request.get("module_contract") is not None:
             pin["module_contract"] = request["module_contract"]
         return hashlib.sha256(json.dumps(pin, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+    @staticmethod
+    def apply_remote_target(spec: dict[str, Any], remote_target: Any) -> dict[str, Any]:
+        """Pin one approved remote activation onto a built spec, or return it unchanged.
+
+        The frozen source, data, evaluation and module-contract pins are never touched: only the
+        runtime the attempt may use, the device it declared, and the bounds that come from the ready
+        allowance. Every value is re-validated here, and the approval pins the result, so a queued
+        attempt rebuilds exactly the same spec or is refused as changed.
+        """
+        if remote_target is None:
+            return spec
+        target = _remote_target(remote_target)
+        timeout = int(spec.get("timeout_seconds") or 0) or target["timeout_seconds"]
+        output = int(spec.get("max_output_bytes") or 0) or target["max_output_bytes"]
+        return {**spec,
+                "target_runtime": {"provider": target["provider"], "python": target["python"]},
+                "device": target["device"],
+                "timeout_seconds": min(timeout, target["timeout_seconds"]),
+                "max_output_bytes": min(output, target["max_output_bytes"]),
+                "account_ref": target["account_ref"], "account_username": target["account_username"],
+                "research_proposal": {**spec["research_proposal"], "remote_target": target}}
 
     def _training_execution_spec(self, request_id: str, actor_id: str, experiment_id: str,
                                  workspace_id: str, experiment_config: Any, *,
