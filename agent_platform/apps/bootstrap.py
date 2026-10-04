@@ -340,6 +340,9 @@ class Platform:
         self.coordinator_lock = CoordinatorLock(self.catalog.data_dir / "coordinator.lock")
         self.workspaces = WorkspaceService(self.catalog, _WorkspaceEvents(self))
         self._initialized = False
+        # Process-local member-CLI last-seen marks, keyed by (workspace_id, server-derived actor_id).
+        # A liveness hint for the served coordinator only: no table, no worker registry, no lease.
+        self.member_presence: dict[tuple[str, str], str] = {}
         # One runtime decision for this coordinator, resolved at most once: whichever comes first
         # -- the served startup freeze or a workspace composed before it -- decides, and every later
         # workspace and /v1/me reuse that exact immutable object instead of re-resolving.
