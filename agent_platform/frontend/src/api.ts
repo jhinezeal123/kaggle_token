@@ -219,6 +219,45 @@ export type WorkspaceAccountGrant = {
 export function workspaceAccounts(id:string) { return request<WorkspaceAccountsPayload>(`${workspacePath(id)}/accounts`); }
 
 /**
+ * The custom-Kaggle allowance for one exact account, verbatim from the adapter's own status.
+ * `bounds` is the owner-settable ceiling the adapter actually enforces; it is read from the
+ * response and never hardcoded here, so a future accelerator cannot be offered before its real
+ * bounds exist. A missing configuration is reported as configured:false rather than guessed.
+ */
+export type CustomKaggleBounds = {
+  max_runs:number; max_runtime_seconds:number; max_package_bytes:number;
+  max_input_bytes:number; max_output_bytes:number; max_artifact_bytes?:number;
+};
+export type CustomKaggleStatus = {
+  configured:boolean; enabled:boolean; ready:boolean; reason:string|null;
+  account_ref?:string|null; username?:string|null; identity_verified?:boolean; runtime_pinned?:boolean;
+  policy_sha256?:string|null; target_python?:string|null; allowed_recipes?:string[];
+  max_runs?:number; used_runs?:number; remaining_runs?:number;
+  max_runtime_seconds?:number; max_package_bytes?:number; max_input_bytes?:number; max_output_bytes?:number;
+  accelerator?:string|null; private?:boolean; data_scope?:string|null; bounds?:CustomKaggleBounds|null;
+};
+
+/** Owner-only. The GET returns the adapter's status verbatim; it never raises a raw policy document. */
+export function kaggleCustomStatus(accountRef:string) {
+  return request<CustomKaggleStatus>(`/v1/kaggle/custom?account_ref=${encodeURIComponent(accountRef)}`);
+}
+
+/**
+ * Owner-only configuration. Both explicit confirmations travel together, so a half-authorized
+ * allowance cannot be stored; the verified target Python is sent only as the adapter reported it.
+ */
+export type CustomKaggleConfigure = {
+  account_ref:string; username:string; allowed_recipes:string[];
+  enable:boolean; launch_authorized:boolean;
+  max_runs:number; max_runtime_seconds:number; max_package_bytes:number;
+  max_input_bytes:number; max_output_bytes:number;
+  target_python?:string; accelerator?:string;
+};
+export function configureKaggleCustom(body:CustomKaggleConfigure) {
+  return request<CustomKaggleStatus>("/v1/kaggle/custom", {method:"POST", body:JSON.stringify(body)});
+}
+
+/**
  * This caller's OWN member connector state, through the narrow membership-guarded endpoint rather
  * than the owner-facing health snapshot. Every writer may read their own readiness here, so a
  * member never needs owner-only diagnostics to find out whether their connector is seen.

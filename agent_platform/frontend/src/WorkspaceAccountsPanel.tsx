@@ -1,5 +1,5 @@
 import {useState} from "react";
-import {SafeQuota, WorkspaceAccountsPayload, WorkspaceAccountRow} from "./api";
+import {configureKaggleCustom, CustomKaggleStatus, kaggleCustomStatus, SafeQuota, WorkspaceAccountsPayload, WorkspaceAccountRow} from "./api";
 
 /** Canonical hours only. Unknown units are labelled instead of guessed, and never formatted blindly. */
 function quotaText(quota:SafeQuota|undefined):string|null {
@@ -98,5 +98,111 @@ export function WorkspaceAccountsPanel({workspaceId,workspaceName,canAdmin,paylo
         {canAdmin&&<button className="button mini" aria-busy={pending} disabled={pending} onClick={()=>void mutate(row.account_ref,()=>onRevoke(row.account_ref),`Grant revoked for ${row.account_ref}. New launches are blocked; running jobs are untouched.`)}>{pending?"Working…":"Revoke"}</button>}
       </article>;
     })}</div>
+    {canAdmin&&<CustomKaggleAllowance accounts={accounts}/>}
+  </section>;
+}
+
+/**
+ * The custom-Kaggle allowance for one exact account. Owner-admin only. Every field is read from
+ * the adapter's own status: bounds are never hardcoded, so an accelerator is offered only when the
+ * response actually carries its bounds, and a missing configuration shows a reason instead of
+ * zeroes or an unlimited allowance.
+ */
+export function CustomKaggleAllowance({accounts}:{accounts:WorkspaceAccountRow[]}) {
+  const candidates=accounts.filter(row=>row.provider==="kaggle");
+  const [accountRef,setAccountRef]=useState("");
+  const [status,setStatus]=useState<CustomKaggleStatus|null>(null);
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState("");
+  const [notice,setNotice]=useState("");
+  const [recipes,setRecipes]=useState("");
+  const [maxRuns,setMaxRuns]=useState("");
+  const [maxRuntime,setMaxRuntime]=useState("");
+  const [enable,setEnable]=useState(false);
+  const [authorize,setAuthorize]=useState(false);
+
+  const load=async(ref:string)=>{
+    setAccountRef(ref);setStatus(null);setError("");setNotice("");
+    if(!ref)return;
+    setBusy(true);
+    try{
+      const result=await kaggleCustomStatus(ref);
+      setStatus(result);
+      setRecipes((result.allowed_recipes||[]).join(", "));
+      setMaxRuns(result.max_runs!==undefined?String(result.max_runs):"");
+      setMaxRuntime(result.max_runtime_seconds!==undefined?String(result.max_runtime_seconds):"");
+      setEnable(Boolean(result.enabled));setAuthorize(Boolean(result.enabled&&result.ready));
+    }catch(reason){setError((reason as Error).message);}
+    finally{setBusy(false);}
+  };
+
+  const bounds=status?.bounds||null;
+  const parsedRecipes=recipes.split(",").map(item=>item.trim()).filter(Boolean);
+  const numeric=(value:string,limit:number|undefined)=>
+    Number.isInteger(Number(value))&&Number(value)>0&&(limit===undefined||Number(value)<=limit);
+  const recipesOk=parsedRecipes.length>0&&parsedRecipes.every(item=>item.startsWith("project."));
+  const runsOk=numeric(maxRuns,bounds?.max_runs);
+  const runtimeOk=numeric(maxRuntime,bounds?.max_runtime_seconds);
+  const canConfigure=Boolean(accountRef&&status?.configured===false||accountRef&&status)
+    &&recipesOk&&runsOk&&runtimeOk&&enable&&authorize&&!busy;
+
+  const configure=async()=>{
+    if(!status||!canConfigure)return;
+    setBusy(true);setError("");setNotice("");
+    try{
+      const result=await configureKaggleCustom({
+        account_ref:accountRef,username:status.username||"",
+        allowed_recipes:parsedRecipes,enable,launch_authorized:authorize,
+        max_runs:Number(maxRuns),max_runtime_seconds:Number(maxRuntime),
+        max_package_bytes:status.max_package_bytes??0,
+        max_input_bytes:status.max_input_bytes??0,
+        max_output_bytes:status.max_output_bytes??0,
+        ...(status.target_python?{target_python:status.target_python}:{}),
+      });
+      setStatus(result);
+      setNotice(result.ready?"Custom Kaggle is configured and ready for this account.":"Configuration stored, but this account is not ready yet.");
+    }catch(reason){setError((reason as Error).message);}
+    finally{setBusy(false);}
+  };
+
+  return <section className="panel custom-kaggle-panel">
+    <div className="panel-head"><div><div className="eyebrow">KAGGLE</div><h3>Custom CPU allowance</h3></div>
+      {status&&<span className={`pill ${status.ready?"local":status.enabled?"waiting":"unavailable"}`} role="status">{status.ready?"Ready":status.enabled?"Configured, not ready":"Not configured"}</span>}
+    </div>
+    <p className="health-note">Lets this workspace run the pinned project recipes on one exact Kaggle account, inside the limits below. Coordinator owner only.</p>
+    {error&&<div className="alert error" role="alert"><strong>Request failed</strong><span>{error}</span><button className="button mini subtle" onClick={()=>void load(accountRef)}>Retry</button></div>}
+    {notice&&<p className="health-note" role="status">{notice}</p>}
+    <label className="field-row"><span>Account</span>
+      <select aria-label="Custom Kaggle account" value={accountRef} disabled={busy} onChange={e=>void load(e.target.value)}>
+        <option value="">Choose a verified Kaggle account</option>
+        {candidates.map(row=><option key={row.account_ref} value={row.account_ref}>{(row.alias||row.username||row.account_ref)+(row.identity_verified?"":" · identity not verified")}</option>)}
+      </select>
+    </label>
+    {busy&&!status&&<p className="health-note" role="status">Reading the current allowance…</p>}
+    {status&&<>
+      {status.configured===false&&<p className="health-note" role="status">{status.reason||"No custom allowance is configured for this account yet."}</p>}
+      {status.configured&&<>
+        <div className="setting-line"><span>Verified identity</span><strong>{status.username||"unknown"}{status.identity_verified?" · verified":" · not verified"}</strong></div>
+        <div className="setting-line"><span>Runtime</span><strong>{status.target_python||"not pinned"}{status.runtime_pinned?" · pinned":""}</strong></div>
+        <div className="setting-line"><span>Runs used</span><strong>{status.used_runs??0} of {status.max_runs??"unset"}{status.remaining_runs!==undefined?` · ${status.remaining_runs} remaining`:""}</strong></div>
+        {status.policy_sha256&&<div className="setting-line"><span>Policy</span><strong>{status.policy_sha256.slice(0,16)}</strong></div>}
+        {status.reason&&<p className="health-note" role="status">{status.reason}</p>}
+      </>}
+      {bounds
+        ? <p className="health-note">Ceilings enforced by the coordinator: up to {bounds.max_runs} runs, {bounds.max_runtime_seconds}s each, {Math.round(bounds.max_package_bytes/1048576)} MB package, {Math.round(bounds.max_input_bytes/1048576)} MB input, {Math.round(bounds.max_output_bytes/1048576)} MB output.</p>
+        : <p className="health-note" role="status">This account reports no settable ceilings, so limits cannot be configured from here. Configure the allowance with the documented CLI instead; nothing is assumed unlimited.</p>}
+      <div className="inline-form">
+        <label className="field-row"><span>Recipes</span><input aria-label="Allowed project recipes" value={recipes} placeholder="project.training, project.baseline" onChange={e=>setRecipes(e.target.value)}/></label>
+        <label className="field-row"><span>Max runs</span><input aria-label="Maximum runs" type="number" min={1} max={bounds?.max_runs} value={maxRuns} onChange={e=>setMaxRuns(e.target.value)}/></label>
+        <label className="field-row"><span>Max runtime (s)</span><input aria-label="Maximum runtime seconds" type="number" min={1} max={bounds?.max_runtime_seconds} value={maxRuntime} onChange={e=>setMaxRuntime(e.target.value)}/></label>
+      </div>
+      <label className="checkbox-row"><input type="checkbox" checked={enable} onChange={e=>setEnable(e.target.checked)}/><span>Enable the custom allowance for this account</span></label>
+      <label className="checkbox-row"><input type="checkbox" checked={authorize} onChange={e=>setAuthorize(e.target.checked)}/><span>I authorize launches under these limits</span></label>
+      {!recipesOk&&recipes.length>0&&<p className="health-note warning-text">Every recipe must be an exact project recipe beginning with “project.”.</p>}
+      {!runsOk&&maxRuns.length>0&&<p className="health-note warning-text">Max runs must be a whole number within the enforced ceiling.</p>}
+      {!runtimeOk&&maxRuntime.length>0&&<p className="health-note warning-text">Max runtime must be a whole number of seconds within the enforced ceiling.</p>}
+      {!enable||!authorize?<p className="health-note">Both confirmations are required before the allowance can be stored.</p>:null}
+      <button className="button mini primary" disabled={!canConfigure} aria-busy={busy} title={canConfigure?undefined:"Complete the fields and both confirmations first."} onClick={()=>void configure()}>{busy?"Saving…":"Save allowance"}</button>
+    </>}
   </section>;
 }
