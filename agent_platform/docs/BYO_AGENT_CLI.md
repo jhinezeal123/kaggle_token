@@ -47,10 +47,31 @@ limits are unaffected.
 `agent_profile` selects the authorized profile on both `POST /requests` and `POST /commands`; when
 it selects the coordinator's runtime the call is coordinator-owner only, and `runtime_kind` is
 inferred for that check, so a plain request cannot bypass the credential-owner guard. The CLI
-exposes it as `ask "..." --agent-profile <id>`; the GUI still hardcodes `codex-local`, so profile
-selection there stays open.
+exposes it as `ask "..." --agent-profile <id>`.
+
+## GUI request runtime choice
+
+`GET /v1/me` adds a plain `runtime` descriptor — `profile`, `kind`, `configured`, `owner_allowed`,
+`max_minutes`, `max_repairs`, `unavailable_reason` — projected from the one runtime decision the
+coordinator froze at startup; it never carries a path, argv, model, environment value, token,
+cookie or session, and reading it does no executable, subprocess or research work. `configured`
+means a local executable resolved, not that the profile logged in or answered.
+
+The request form offers exactly two choices beside the task type and budget: *Save request only*
+(available to every workspace writer, sends `agent_profile`/`runtime_kind` empty) and *Use
+coordinator agent · \<profile\>* (only when the descriptor resolved a profile and this actor is the
+coordinator owner). The budget field's maximum is the descriptor's real `max_minutes`, an over-cap
+entry is refused inline instead of being rewritten, and a non-owner never posts the shared profile,
+so the coordinator-owner guard answers `403` only for hand-made calls. Switching that choice and
+the task type never touches the typed draft or budget.
+
+Operator note: a browser keeps one idempotency key per unsent intent for the page lifetime only —
+up to 12 unsent intents per actor and workspace, 24 per page. Unknown intents are never evicted; at
+the bound a new distinct intent is refused with a retry hint while a known one can still be
+retried. Reloading the page forgets those keys, so a request retried after a reload is a new
+intent: that is an honest limit, not reload continuity.
 
 See also [RUNTIME_AND_INTEGRATIONS.md](RUNTIME_AND_INTEGRATIONS.md) and
 [TAILSCALE_ACCESS.md](TAILSCALE_ACCESS.md). No live vendor CLI was executed here: the exercised
-path is a local Python fixture child; no API-framework or ACP composition, member connector or GUI
-selection is claimed.
+path is a local Python fixture child; no API-framework or ACP composition and no member connector is
+claimed.

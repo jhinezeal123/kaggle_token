@@ -1,5 +1,5 @@
 import {FormEvent, useCallback, useEffect, useMemo, useRef, useState} from "react";
-import {API, AccountRefreshJob, approveProposalRun, Experiment, grantWorkspaceAccount, KaggleAccount, MeCapabilities, ProposalReport, request, revokeWorkspaceAccount, Run, setCSRF, Workspace, WorkspaceAccountsPayload, workspacePath} from "./api";
+import {API, AccountRefreshJob, approveProposalRun, Experiment, grantWorkspaceAccount, KaggleAccount, MeCapabilities, ProposalReport, request, revokeWorkspaceAccount, Run, RuntimeDescriptor, setCSRF, Workspace, WorkspaceAccountsPayload, workspacePath} from "./api";
 import {WorkspaceHealthPanel} from "./WorkspaceHealthPanel";
 import {WandbTrackingPanel} from "./WandbTrackingPanel";
 import {NotionRunMirrorPanel} from "./NotionRunMirrorPanel";
@@ -7,7 +7,7 @@ import {NotionNotesPanel} from "./NotionNotesPanel";
 import {WorkspaceAccountsPanel} from "./WorkspaceAccountsPanel";
 
 type Section = "Experiments" | "Resources" | "Settings";
-type Identity = {id:string; csrf_token:string|null; mode:string; capabilities?:MeCapabilities};
+type Identity = {id:string; csrf_token:string|null; mode:string; runtime?:RuntimeDescriptor|null; capabilities?:MeCapabilities};
 const NO_GLOBAL_CAPS:MeCapabilities = {can_admin_accounts:false, can_create_workspace:false};
 type Config = {baseline:Record<string, unknown>; data:Record<string, unknown>; evaluation:Record<string, unknown>};
 type LogPage = {items:Array<{sequence:number;created_at:string;level:string;text:string}>;next_cursor:number;gap?:boolean;retained_from?:number};
@@ -16,7 +16,7 @@ type Artifact = {id:string;kind:string;relative_path:string;sha256:string;size_b
 // approval endpoint checks, baseline_id pins the proposal to one workspace experiment, and
 // report carries the validated proposal pins. The reviewed diff bytes are not addressable
 // through any endpoint, so the UI shows pins and hashes and never claims the code was read.
-type RequestRecord = {id:string;text:string;task_kind:string;status:string;waiting_reason?:string;required_action?:string;stages:Array<{stage:string;state:string;detail:string}>;created_by?:string;autonomy?:string;baseline_id?:string;metrics_allowed?:boolean;evaluation?:Record<string,unknown>|null;data_spec?:Record<string,unknown>;diff_sha256?:string;files?:string[];report?:ProposalReport};
+type RequestRecord = {id:string;text:string;task_kind:string;status:string;agent_profile?:string;waiting_reason?:string;required_action?:string;stages:Array<{stage:string;state:string;detail:string}>;created_by?:string;autonomy?:string;baseline_id?:string;metrics_allowed?:boolean;evaluation?:Record<string,unknown>|null;data_spec?:Record<string,unknown>;diff_sha256?:string;files?:string[];report?:ProposalReport};
 
 // Owner approval intents. The key is minted once per exact launch scope (workspace, request,
 // actor and the pinned proposal identity) and persisted BEFORE the first POST, so an ambiguous
@@ -117,6 +117,23 @@ function authoritativeRunFor(req:RequestRecord,runs:Run[],actor:string,workspace
 }
 type EventRecord = {sequence:number;aggregate_id:string;event_type:string;created_at:string;payload:Record<string,unknown>};
 const ACTIVE = new Set(["QUEUED","STARTING","RUNNING","CANCEL_REQUESTED","SUBMISSION_UNCERTAIN"]);
+// Unknown ask intents. One key is minted per exact canonical body + actor + workspace and dropped
+// only after that intent's own observed success; a transport failure, a workspace change or a
+// profile switch keeps it. Unknown keys are never evicted: at the bound a *new* distinct intent is
+// refused with a retry hint while a known intent still retries. The map lives for the page
+// lifetime only, which is not reload continuity.
+const ASK_KEYS_PER_TARGET=12, ASK_KEYS_PAGE=24;
+const askKeyTarget=(scope:string)=>scope.split("\u0000").slice(0,2).join("\u0000");
+// Descriptor fingerprint: any change to the resolved profile, kind, authority or caps advances the
+// epoch, so a response dispatched under the previous runtime can never relabel the notice or clear
+// a draft the user kept.
+function runtimeFingerprint(identity:{mode?:string;runtime?:RuntimeDescriptor|null}|null){
+  const runtime=identity?.runtime;
+  if(!runtime)return `${identity?.mode||""}|none`;
+  return [identity?.mode||"",runtime.profile||"",runtime.kind||"",String(runtime.configured),
+    String(runtime.owner_allowed),String(runtime.max_minutes??""),String(runtime.max_repairs??""),
+    runtime.unavailable_reason||""].join("|");
+}
 const EMPTY_CONFIG: Config = {baseline:{},data:{},evaluation:{}};
 const objectText = (value:Record<string,unknown>) => JSON.stringify(value,null,2);
 const time = (value?:string|null) => value ? new Date(value).toLocaleString([], {dateStyle:"medium",timeStyle:"short"}) : "—";
@@ -165,9 +182,23 @@ export default function App() {
   const [wsName,setWsName]=useState(""),[wsSlug,setWsSlug]=useState(""),[expName,setExpName]=useState(""),[expObjective,setExpObjective]=useState(""),[recipe,setRecipe]=useState("training.linear_synthetic"),[notebookType,setNotebookType]=useState<"TRAINING"|"ETC">("TRAINING"),[taskSubtype,setTaskSubtype]=useState("Training"),[steps,setSteps]=useState(40),[preflight,setPreflight]=useState(true);
   const [ask,setAsk]=useState(""),[askType,setAskType]=useState("TRAINING"),[askMinutes,setAskMinutes]=useState(5),[note,setNote]=useState("");
   const launchKeys=useRef(new Map<string,string>());
-  // The ask key is scoped to the whole submitted body, not just the text: retrying an unchanged
-  // body reuses its key, while a changed body or workspace gets a new one.
-  const askKey=useRef<{scope:string;key:string}|null>(null);
+  // Unknown ask intents, keyed by the whole submitted body plus the actor and workspace that would
+  // spend it (the scope string in submitAsk). Never evicted; bounded per target and per page.
+  const askKeys=useRef(new Map<string,string>());
+  const [askKeyRefusal,setAskKeyRefusal]=useState("");
+  // The next save's runtime choice. The neutral save stays available to every writer; the
+  // coordinator agent can only be chosen when the descriptor resolved one and this actor is the
+  // machine owner, so a member never posts the shared profile and never earns a 403 for it.
+  const [askRuntimeChoice,setAskRuntimeChoice]=useState<"save"|"shared">("save");
+  // True once the user typed a budget themselves: the descriptor may clamp an untouched default
+  // down to the real cap, but it never rewrites a number someone entered.
+  const askMinutesTouched=useRef(false);
+  // Descriptor fence: fingerprint of the runtime decision the page last published, plus a monotonic
+  // epoch that advances whenever it changes. A submit captures the epoch; a response from before a
+  // profile switch cannot relabel the notice, publish into another scope or clear an unchanged
+  // draft, and a late /v1/me cannot overwrite a newer identity or scope.
+  const runtimeFingerprintRef=useRef("");
+  const runtimeEpochRef=useRef(0);
   // Synchronous per-intent guards. A guard is set before the awaited call, so a double click or
   // a same-frame concurrent caller is refused before React re-renders and cannot open two intents.
   const askIntentRef=useRef(false);
@@ -232,7 +263,24 @@ export default function App() {
   // Every workspace write is gated on the scoped read for the *selected* workspace. There is no
   // global-owner fallback: while the scoped read is missing or failing, writes stay disabled.
   const canLaunchKaggle=Boolean(scopedCaps?.can_launch_kaggle);
-  const canUseLocalAgent=Boolean(scopedCaps?.can_use_local_agent);
+  // The coordinator's one resolved runtime, exactly as /v1/me reports it. Presence of this object is
+  // what makes an "agent" control offerable; a missing descriptor stays a clear retry hint.
+  const runtime=identity?.runtime??null;
+  const runtimeConfigured=Boolean(runtime?.configured&&runtime?.profile);
+  const runtimeUsable=runtimeConfigured&&Boolean(runtime?.owner_allowed);
+  const sharedAgent=runtimeUsable&&askRuntimeChoice==="shared";
+  const runtimeCap=runtime?.max_minutes??null;
+  // Saving a request is a workspace write: the server admits owners and members and refuses viewers.
+  // The role comes from the server's own workspace projection, never from a client-side guess.
+  const canWriteRequest=chosenWorkspace?.role==="owner"||chosenWorkspace?.role==="member";
+  const askCapExceeded=runtimeCap!==null&&Number.isFinite(askMinutes)&&askMinutes>runtimeCap;
+  const askMinutesValid=Number.isFinite(askMinutes)&&askMinutes>=1&&!askCapExceeded;
+  // Static, descriptor-derived wording. Never a live probe, a path or an environment name.
+  const askHint=!runtime?"Saves only · the coordinator runtime descriptor could not be read; refresh to retry."
+    :sharedAgent?`Uses ${runtime.profile} · propose only · 0 repairs`    :runtimeConfigured?(runtime!.owner_allowed?"Saves only · the coordinator agent stays available for the owner."
+      :"Saves only · using the coordinator agent is coordinator-owner only here.")
+    :runtime.unavailable_reason==="not_resolved"?"Saves only · a profile is enabled but no executable resolved on the coordinator."
+    :"Saves only · no local agent profile is enabled by the coordinator.";
   const anyScopedReady=Boolean(scoped?.accounts.some(row=>row.launch_ready));
   const allowedProviders=[...(canRunLocal?["local" as const]:[]),...(canLaunchKaggle?["kaggle" as const]:[])];
   // One normalized launch list: the coordinator may use any verified, locally ready account;
@@ -386,7 +434,13 @@ export default function App() {
     setGlobalRefreshing(true);setError("");
     const run=(async()=>{
       try{
-        const who=await request<Identity>("/v1/me");setScopeActor(who.id||"");setCSRF(who.csrf_token);setIdentity(who);setGlobalCaps(who.capabilities??NO_GLOBAL_CAPS);
+        const who=await request<Identity>("/v1/me");setScopeActor(who.id||"");
+        // The runtime decision is fenced before it is published: when its fingerprint changed the
+        // epoch advances first, so every response still in flight for the previous runtime is
+        // already stale. The single global refresh keeps a late /v1/me from overwriting a newer one.
+        const fingerprint=runtimeFingerprint(who);
+        if(fingerprint!==runtimeFingerprintRef.current){runtimeFingerprintRef.current=fingerprint;runtimeEpochRef.current+=1;}
+        setCSRF(who.csrf_token);setIdentity(who);setGlobalCaps(who.capabilities??NO_GLOBAL_CAPS);
         const list=await request<Workspace[]>("/v1/workspaces");setWorkspaces(list);
         // Identity and the workspace list both answered, so this coordinator is reachable even when it
         // has no workspace yet: an empty list is healthy, never "Offline" or "API unavailable".
@@ -414,6 +468,10 @@ export default function App() {
     scopeGenRef.current+=1;
     workspaceRef.current=id;scopedGeneration.current++;setScoped(null);resourceDirtyRef.current=false;setResourceDirty(false);setWorkspaceId(id);setExperiments([]);setRuns([]);setRequests([]);setConfig(EMPTY_CONFIG);setDraftConfig(EMPTY_CONFIG);setResourceText({baseline:"{}",data:"{}",evaluation:"{}"});setSelectedRun("");setLogs([]);setLogGap(null);setArtifacts([]);setComments([]);setTimeline([]);setLogCursor(0);logCursorRef.current=0;timelineCursorRef.current=0;}
   useEffect(()=>{resourceDirtyRef.current=false;setResourceDirty(false);setSelectedRun("");setLaunchAccountRef("");setLogs([]);setLogGap(null);setArtifacts([]);setComments([]);setLogCursor(0);logCursorRef.current=0;timelineCursorRef.current=0;},[workspaceId]);
+  // The coordinator's real cap is the input's maximum. Only an untouched default is clamped down
+  // when the descriptor arrives; a number the user typed stays exactly as typed with an inline
+  // over-cap message instead of being silently rewritten.
+  useEffect(()=>{if(runtimeCap!==null&&!askMinutesTouched.current)setAskMinutes(old=>Math.max(1,Math.min(old,runtimeCap)));},[runtimeCap]);
   useEffect(()=>{
     if(!workspaceId)return;let alive=true;
     const poll=()=>{if(document.visibilityState==="visible")void refresh(workspaceId).catch(e=>{if(alive){setConnected(false);setError((e as Error).message);}});};
@@ -471,28 +529,52 @@ export default function App() {
   async function submitAsk(e:FormEvent){
     e.preventDefault();
     const workspace=workspaceRef.current,actor=actorRef.current,gen=scopeGenRef.current,draft=ask;
-    const body={text:draft,task_kind:askType,agent_profile:"codex-local",runtime_kind:"cli",budget:{max_minutes:askMinutes,max_repair_attempts:0},autonomy:"propose_only"};
+    if(!canWriteRequest){setError("Your workspace role is read-only, so a request cannot be saved here.");return;}
+    if(!askMinutesValid){setError(`Choose a whole number of minutes from 1 to ${runtimeCap ?? 120}.`);return;}
+    // A neutral save sends empty selection fields, which the schema accepts and the server persists
+    // as a durable WAITING_USER request. The coordinator agent is only ever selected when the
+    // descriptor resolved it and this actor is the machine owner.
+    const submittedProfile=sharedAgent?(runtime?.profile||""):"";
+    const body={text:draft,task_kind:askType,agent_profile:submittedProfile,runtime_kind:sharedAgent?"cli":"",budget:{max_minutes:askMinutes,max_repair_attempts:0},autonomy:"propose_only"};
     // The key covers the whole submitted body -- text, task kind, the exact budget numbers, the
     // profile, the runtime kind and the autonomy -- so retrying an unchanged body replays one intent
     // while any change to it (including the constant repair budget) mints a new one.
     const scope=[workspace,actor,body.text,body.task_kind,String(body.budget.max_minutes),String(body.budget.max_repair_attempts),body.agent_profile,body.runtime_kind,body.autonomy].join("\u0000");
+    const target=askKeyTarget(scope);
+    let key=askKeys.current.get(scope);
+    if(!key){
+      // Unknown keys are never evicted: when this target or the page is full, a *new* distinct
+      // intent is refused here with a retry hint while every known intent keeps working.
+      const owned=[...askKeys.current.keys()].filter(item=>askKeyTarget(item)===target).length;
+      if(owned>=ASK_KEYS_PER_TARGET||askKeys.current.size>=ASK_KEYS_PAGE){
+        setAskKeyRefusal("This browser is holding too many unsaved request intents for this workspace. Retry one of them from the saved list, or reload the page before saving a new one.");
+        return;
+      }
+      key=crypto.randomUUID();
+      askKeys.current.set(scope,key);
+    }
     // A second caller never touches the state the first one owns.
     if(askIntentRef.current)return;
     askIntentRef.current=true;
     const busyToken=++busyOwnerRef.current;
-    if(!askKey.current||askKey.current.scope!==scope)askKey.current={scope,key:crypto.randomUUID()};
-    const key=askKey.current.key;
+    // The runtime the user saw when they pressed the button, captured before the await.
+    const epoch=runtimeEpochRef.current;
     setBusy(true);setError("");setNotice("");
     try{
       const created=await request<RequestRecord>(`${workspacePath(workspace)}/requests`,{method:"POST",headers:{"Idempotency-Key":key},body:JSON.stringify(body)});
       // Only the intent this call minted may be cleared, and only while that exact dispatch is still
       // the one on screen. A response that can no longer render keeps its key: that key is what makes
-      // the next retry the same intent instead of a second launch.
-      if(scopeCurrent(workspace,actor,gen)&&askKey.current?.scope===scope&&askKey.current.key===key)askKey.current=null;
+      // the next retry the same intent instead of a second save.
+      if(scopeCurrent(workspace,actor,gen)&&askKeys.current.get(scope)===key)askKeys.current.delete(scope);
+      if(scopeCurrent(workspace,actor,gen))setAskKeyRefusal("");
       if(!scopeCurrent(workspace,actor,gen))return;
       setRequests(old=>[created,...old.filter(item=>item.id!==created.id)]);
-      setAsk(current=>current===draft?"":current);
-      setNotice("Request saved; status reflects the configured Codex profile and pinned workspace inputs");
+      // A response that landed after the runtime decision changed may still add its own row (the
+      // server persisted it), but it never relabels the notice or clears a draft the user kept.
+      if(epoch===runtimeEpochRef.current){
+        setAsk(current=>current===draft?"":current);
+        setNotice(submittedProfile?`Request saved for the coordinator agent profile ${submittedProfile}; its status reflects the server's own response.`:"Request saved with no agent selected, so it waits for the coordinator owner's runtime decision.");
+      }
     }catch(err){
       if(scopeCurrent(workspace,actor,gen))setError((err as Error).message);
     }finally{
@@ -619,7 +701,7 @@ export default function App() {
           {experiments.map(exp=><div className="experiment-row" key={exp.id}><div><strong>{exp.name}</strong><small>{exp.change_summary||exp.objective}</small></div><code>{String(exp.config?.recipe||"—")}</code><span className="muted">{exp.status}</span><button className="button mini primary" disabled={busy||!launchProvider||(launchProvider==="kaggle"?(!chosenLaunch||!canLaunchKaggle):!canRunLocal)} onClick={()=>void launch(exp)}>Start run</button></div>)}
           {!experiments.length&&<div className="empty-state"><span>◫</span><strong>No experiments yet</strong><small>Create an experiment above, then start a run from its pinned local recipe.</small></div>}
           <details className="requests-box"><summary>Requests <span className="count">{requests.length} saved</span></summary>
-          <form className="ask-form" onSubmit={submitAsk}><label className="sr-only" htmlFor="ask">Describe a task</label><textarea id="ask" value={ask} onChange={e=>setAsk(e.target.value)} placeholder="Describe a research or analysis task…" required/><div><select aria-label="Task type" value={askType} onChange={e=>setAskType(e.target.value)}>{["TRAINING","EDA","Processing","Testing","Other"].map(x=><option key={x}>{x}</option>)}</select><label>Budget (minutes)<input aria-label="Agent time budget in minutes" type="number" min={1} max={120} value={askMinutes} onChange={e=>setAskMinutes(Number(e.target.value))}/></label><span className="muted">Codex CLI · propose only · 0 repairs{canUseLocalAgent?"":" · the local agent profile is coordinator-only here"}</span><button className="button subtle" disabled={busy||!ask}>Submit request ↗</button></div></form>
+          <form className="ask-form" onSubmit={submitAsk}><label className="sr-only" htmlFor="ask">Describe a task</label><textarea id="ask" value={ask} onChange={e=>setAsk(e.target.value)} placeholder="Describe a research or analysis task…" required/><div><select aria-label="Task type" value={askType} onChange={e=>setAskType(e.target.value)}>{["TRAINING","EDA","Processing","Testing","Other"].map(x=><option key={x}>{x}</option>)}</select><label>Agent<select aria-label="Agent profile" value={sharedAgent?"shared":"save"} onChange={e=>setAskRuntimeChoice(e.target.value==="shared"?"shared":"save")}><option value="save">Save request only</option>{runtimeConfigured&&<option value="shared" disabled={!runtimeUsable}>Use coordinator agent · {runtime?.profile} · cap {runtimeCap} min / {runtime?.max_repairs} repairs</option>}</select></label><label>Budget (minutes)<input aria-label="Agent time budget in minutes" type="number" min={1} max={runtimeCap??120} value={askMinutes} onChange={e=>{askMinutesTouched.current=true;setAskMinutes(Number(e.target.value));}}/></label><span className="muted">{askHint}</span>{askCapExceeded&&<small className="warning-text" role="alert">Cap is {runtimeCap} minutes for this coordinator; lower the budget or ask the owner to raise it.</small>}<button className="button subtle" disabled={busy||!ask||!canWriteRequest||!askMinutesValid}>Submit request ↗</button></div>{!canWriteRequest&&<small className="muted">Your workspace role is read-only, so a request cannot be saved here.</small>}{askKeyRefusal&&<div className="alert warning">{askKeyRefusal}</div>}</form>
           {requests.map(req=>{
             const gate=proposalGate(req);
             const scopeId=approvalId(workspaceId,req.id,identity?.id||"");
@@ -646,7 +728,7 @@ export default function App() {
               <strong>{req.text}</strong>
               <small>{req.task_kind} · {req.stages.map(s=>`${s.stage}: ${s.state}`).join(" / ")}</small>
               <small className="warning-text">{req.waiting_reason} {req.required_action}</small>
-              <small>{mode} · actor {req.created_by||"unknown"} · proposal {req.id.slice(0,12)}</small>
+              <small>{mode} · actor {req.created_by||"unknown"} · {req.agent_profile?`agent profile ${req.agent_profile}`:"no agent selected"} · proposal {req.id.slice(0,12)}</small>
               {req.baseline_id&&<small>Pinned baseline {req.baseline_id.slice(0,12)}{pinnedDiff?` · proposal diff SHA ${pinnedDiff.slice(0,12)}`:""}{req.files?.length?` · validated files ${req.files.join(", ")}`:""}</small>}
               {evidence&&<small>Static validation only: {String(evidence.source_validation||"unreported")}, executed {String(evidence.source_executed)}, runtime verified {String(evidence.runtime_verified)}, comparability {String(req.report?.comparability||"UNVERIFIED")}</small>}
               {req.status==="SUCCEEDED"&&<small className="muted">{accepted?"Proposal prepared, then approved once.":awaiting?"Proposal prepared; an approval is stored here but its execution is unconfirmed.":"Proposal prepared only; nothing has run from it yet."}</small>}
@@ -677,7 +759,7 @@ export default function App() {
       {section==="Resources"&&<WorkspaceAccountsPanel key={workspaceId} workspaceId={workspaceId} workspaceName={label} canAdmin={Boolean(scopedCaps?.can_admin_accounts)} payload={scoped} lastGood={scopedLastGood.current} loading={scopedLoading} error={scopedError} onRefresh={refreshScoped} onClearError={clearScopedError} onGrant={grantScopedAccount} onRevoke={revokeScopedAccount} grantCandidates={grantCandidates}/>}
       {section==="Resources"&&!machineOwner&&<p className="muted">Global account inventory, discovery and refresh are coordinator-only. Only this workspace's granted accounts are shown above.</p>}
       {section==="Resources"&&machineOwner&&<section className="panel resource-panel"><div className="panel-head"><div><div className="eyebrow">ACCOUNTS & PROVIDERS</div><h2>Connections</h2></div><button className="button subtle" onClick={()=>void refreshCachedAccounts()}>Refresh cached view</button></div><p className="intro">Account and session rows are cached locally. Refresh quota and active sessions makes one explicit, bounded Kaggle read; an active-session snapshot never proves a run stopped.</p>{(accountError||discoveryError)&&<div className="alert error" role="alert">{accountError||discoveryError}</div>}<div className="account-grid">{accounts.length?accounts.map(account=>{const job=refreshJobs[account.account_ref],refreshing=Boolean(accountBusy[account.account_ref]||job?.state==="pending"||job?.state==="running");return <article className="account-card" key={account.account_ref}><div className="provider-mark" aria-hidden="true">K</div><div><strong>{account.alias}{account.username?` · ${account.username}`:""}</strong><small>{account.account_ref} · {account.credential_present?"registered token file present":"registered token file missing"}</small><small>{account.required_action||account.refresh_detail||(account.identity_verified?"Identity verified":"Identity has not been verified.")}</small>{account.quota&&Object.entries(account.quota).map(([kind,q])=><small key={kind}>{kind.toUpperCase()} quota · {q.remaining_h.toFixed(1)}h remaining of {q.total_h.toFixed(1)}h · {q.used_h.toFixed(1)}h used</small>)}{account.quota_stale&&<small role="status">Last quota snapshot is stale; refresh to check again.</small>}{account.stale&&<small role="status">Cached snapshot is stale · {account.discovery_error||"local registry could not be checked"}</small>}{account.sessions_stale&&<small role="status">Active-session snapshot is stale; refresh to check again.</small>}{account.sessions_error&&<small role="status">{account.sessions_error}</small>}{account.sessions_observed_at&&<small>Sessions observed {time(account.sessions_observed_at)} · {account.session_count??account.sessions?.length??0} listed active</small>}{account.sessions?.map(session=><small key={session.session_id}>Listed active · session {session.session_id} · kernel {session.kernel_id} v{session.version} · {session.type} · {session.accelerator}</small>)}{account.observed_at&&<small>Account refreshed {time(account.observed_at)}</small>}{job&&<small role="status">Account refresh {job.state}{job.error?` · ${job.error}`:""}</small>}</div><span className={`pill ${account.stale?"unavailable":account.identity_verified?"local":"waiting"}`}>{accountStateLabel(account.state,Boolean(account.stale))}</span><button className="button mini" disabled={refreshing} onClick={()=>void requestAccountRefresh(account.account_ref)}>{refreshing?"Refreshing…":"Refresh quota + sessions"}</button></article>}):<div className="empty-state"><strong>No registered Kaggle accounts</strong><span>Use the existing legacy account setup flow to register credentials. This interface does not create or display tokens.</span></div>}</div><div className="callout"><strong>External execution is disabled</strong><span>Local jobs use the single SQLite coordinator. Kaggle launch is available only when the local owner policy is ready; this screen never submits or cancels a notebook.</span></div></section>}
-      {section==="Settings"&&<section className="settings-grid"><WorkspaceHealthPanel workspaceId={workspaceId} onOpenConnections={()=>setSection("Resources")} onOpenRuns={()=>setSection("Experiments")}/><div className="panel"><div className="eyebrow">COORDINATOR</div><h2>Local runtime</h2><div className="setting-line"><span>Mode</span><strong>{identity?.mode||"Unknown"}</strong></div><div className="setting-line"><span>Identity</span><strong>{identity?.id||"—"}</strong></div><div className="setting-line"><span>Workspace</span><strong>{label}</strong></div><div className="setting-line"><span>Storage</span><strong>SQLite · workspace file</strong></div><div className="setting-line"><span>Polling</span><strong>3s active · 10s idle</strong></div></div><div className="panel"><div className="eyebrow">CONNECTIONS</div><h2>Server-reported readiness</h2><p className="intro">Local CPU recipes stay available locally. Kaggle readiness below is what the server reports for this workspace's granted accounts and the configured coordinator policy; quota refresh is explicit and bounded.</p><div className="setting-line"><span>Local notebook environment</span><span className="pill local">Available</span></div><div className="setting-line"><span>Kaggle / GPU</span>{anyScopedReady?<span className="pill available">Granted account ready</span>:<span className="pill waiting">{scopedCaps?.can_launch_kaggle?"No granted account is launch-ready right now":"No granted account in this workspace"}</span>}</div><div className="setting-line"><span>Agent profile</span><span className="pill waiting">Not configured</span></div></div><div className="panel"><div className="eyebrow">WORKSPACE</div><h2>Switch or create</h2><div className="workspace-list">{workspaces.map(ws=><button className={workspaceId===ws.id?"selected":""} key={ws.id} onClick={()=>selectWorkspace(ws.id)}><span><strong>{ws.name}</strong><small>{ws.slug}</small></span><span>{workspaceId===ws.id?"Selected":"Open →"}</span></button>)}</div><form className="inline-form create-workspace" onSubmit={createWorkspace}><input aria-label="Workspace name" required placeholder="Name" value={wsName} onChange={e=>setWsName(e.target.value)}/><input aria-label="Workspace slug" required pattern="[a-z0-9]+(-[a-z0-9]+)*" placeholder="slug" value={wsSlug} onChange={e=>setWsSlug(e.target.value)}/><button className="button primary">Create</button></form></div></section>}
+      {section==="Settings"&&<section className="settings-grid"><WorkspaceHealthPanel workspaceId={workspaceId} onOpenConnections={()=>setSection("Resources")} onOpenRuns={()=>setSection("Experiments")}/><div className="panel"><div className="eyebrow">COORDINATOR</div><h2>Local runtime</h2><div className="setting-line"><span>Mode</span><strong>{identity?.mode||"Unknown"}</strong></div><div className="setting-line"><span>Identity</span><strong>{identity?.id||"—"}</strong></div><div className="setting-line"><span>Workspace</span><strong>{label}</strong></div><div className="setting-line"><span>Storage</span><strong>SQLite · workspace file</strong></div><div className="setting-line"><span>Polling</span><strong>3s active · 10s idle</strong></div></div><div className="panel"><div className="eyebrow">CONNECTIONS</div><h2>Server-reported readiness</h2><p className="intro">Local CPU recipes stay available locally. Kaggle readiness below is what the server reports for this workspace's granted accounts and the configured coordinator policy; quota refresh is explicit and bounded.</p><div className="setting-line"><span>Local notebook environment</span><span className="pill local">Available</span></div><div className="setting-line"><span>Kaggle / GPU</span>{anyScopedReady?<span className="pill available">Granted account ready</span>:<span className="pill waiting">{scopedCaps?.can_launch_kaggle?"No granted account is launch-ready right now":"No granted account in this workspace"}</span>}</div><div className="setting-line"><span>Agent profile</span>{!runtime?<span className="pill waiting">Descriptor unavailable · refresh</span>:runtimeConfigured?<span className="pill available">{runtime.profile} · cap {runtime.max_minutes} min / {runtime.max_repairs} repairs{runtime.owner_allowed?"":" · coordinator owner only"}</span>:<span className="pill waiting">{runtime.unavailable_reason==="not_resolved"?"Enabled · no executable resolved":"Not enabled"}</span>}</div></div><div className="panel"><div className="eyebrow">WORKSPACE</div><h2>Switch or create</h2><div className="workspace-list">{workspaces.map(ws=><button className={workspaceId===ws.id?"selected":""} key={ws.id} onClick={()=>selectWorkspace(ws.id)}><span><strong>{ws.name}</strong><small>{ws.slug}</small></span><span>{workspaceId===ws.id?"Selected":"Open →"}</span></button>)}</div><form className="inline-form create-workspace" onSubmit={createWorkspace}><input aria-label="Workspace name" required placeholder="Name" value={wsName} onChange={e=>setWsName(e.target.value)}/><input aria-label="Workspace slug" required pattern="[a-z0-9]+(-[a-z0-9]+)*" placeholder="slug" value={wsSlug} onChange={e=>setWsSlug(e.target.value)}/><button className="button primary">Create</button></form></div></section>}
       </>}
       <footer className="footer">Local workbench <span aria-hidden="true">·</span> Cached reads are local; quota refresh contacts Kaggle <span aria-hidden="true">·</span> <a href={`${API}/docs`} target="_blank" rel="noreferrer">API docs</a></footer>
     </main>

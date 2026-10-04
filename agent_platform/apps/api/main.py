@@ -194,6 +194,9 @@ def create_app(*, platform=None, settings=None, github_identity=None):
         owns_platform = platform is None
         current = platform or Platform(settings or Settings.from_env())
         try:
+            # Coordinator startup freezes the one local-runtime decision; the served process then
+            # only reads it (/v1/me) and reuses it for every workspace. A GET never resolves.
+            current.freeze_agent_runtime()
             current.initialize()
             app.state.platform = current
             app.state.github_identity = github_identity or GitHubIdentity(current.settings)
@@ -380,6 +383,12 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     def me(request: Request, who: Actor = Depends(actor)):
         platform = request.app.state.platform
         return {"id": who.id, "csrf_token": who.csrf_token, "mode": platform.settings.auth_mode,
+                # The one coordinator runtime decision, resolved at startup and reused by every
+                # workspace. owner_allowed is the existing machine-owner rule for this actor; the
+                # projection carries no path, argv, model, env, token or session and performs no
+                # probe, write or research call.
+                "runtime": {**platform.agent_runtime_descriptor(),
+                            "owner_allowed": _is_machine_owner(platform.settings, who.id)},
                 "capabilities": {"can_admin_accounts": _is_machine_owner(platform.settings, who.id),
                                  "can_create_workspace": _can_create_workspace(platform.settings, who.id)}}
 

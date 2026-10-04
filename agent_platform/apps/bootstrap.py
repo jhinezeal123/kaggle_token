@@ -191,6 +191,44 @@ def _headless_profile(settings, *, windows=os.name == "nt"):
     return runtime, settings.agent_cli_profile
 
 
+@dataclass(frozen=True)
+class AgentRuntimeDecision:
+    """The coordinator's one local-runtime choice, reused by every workspace and by `/v1/me`.
+
+    Only the facts the GUI may show: an identifier, its kind, whether an executable resolved, the
+    caps the composed research service actually enforces and, when nothing resolved, why. Never a
+    path, argv, model name, environment value, token or session.
+    """
+    runtime: object | None
+    profile: str | None
+    kind: str | None
+    max_minutes: int
+    max_repairs: int
+    unavailable_reason: str | None
+
+
+def resolve_agent_runtime(settings) -> AgentRuntimeDecision:
+    """Resolve the configured local agent runtime exactly once for one coordinator.
+
+    Codex is consulted first and decides for itself whether it is enabled; the BYO CLI profile is
+    composed only when Codex resolved nothing, and its caps are adopted only when it actually
+    resolved an executable. With no authorized runtime at all the configured Codex caps stay in
+    force, so the descriptor and every composed research service enforce the same numbers.
+    """
+    runtime, authorized_profile = _codex_profile(settings)
+    max_minutes, max_repairs = settings.codex_max_minutes, settings.codex_max_repairs
+    if runtime is None:
+        headless_runtime, headless_profile = _headless_profile(settings)
+        if headless_runtime is not None:
+            runtime, authorized_profile = headless_runtime, headless_profile
+            max_minutes, max_repairs = settings.agent_cli_max_minutes, settings.agent_cli_max_repairs
+    if runtime is None:
+        enabled = bool(settings.codex_cli_enabled or settings.agent_cli_enabled)
+        return AgentRuntimeDecision(None, None, None, int(max_minutes), int(max_repairs),
+                                    "not_resolved" if enabled else "disabled")
+    return AgentRuntimeDecision(runtime, authorized_profile, "cli", int(max_minutes), int(max_repairs), None)
+
+
 def build_kaggle_gate(project_root: Path, catalog_path: Path | None = None,
                       account_root: Path | None = None) -> KaggleLaunchGate:
     """Compose the local G1 policy/credential boundary without starting the app.
@@ -288,6 +326,10 @@ class Platform:
         self.coordinator_lock = CoordinatorLock(self.catalog.data_dir / "coordinator.lock")
         self.workspaces = WorkspaceService(self.catalog, _WorkspaceEvents(self))
         self._initialized = False
+        # One runtime decision for this coordinator, memoized on first use and forced at served
+        # startup: every workspace and /v1/me reuse exactly this choice instead of re-resolving.
+        self._agent_runtime_decision: AgentRuntimeDecision | None = None
+        self._agent_runtime_lock = Lock()
         project_root = Path(__file__).resolve().parents[2]
         self.project_root = project_root
         # Owner-configured registry/credential root; the gate and the inventory
@@ -397,6 +439,38 @@ class Platform:
                 self.coordinator_lock.release()
                 raise startup_error
 
+    def freeze_agent_runtime(self) -> AgentRuntimeDecision:
+        """Coordinator startup: take the one runtime decision every later call reuses.
+
+        Only a workspace composed before startup (possible outside the served app, e.g. a unit
+        fixture creating a workspace first) can have used a provisional resolution; startup
+        replaces it, and from then on the process never consults a resolver again.
+        """
+        decision = resolve_agent_runtime(self.settings)
+        with self._agent_runtime_lock:
+            self._agent_runtime_decision = decision
+        return decision
+
+    @property
+    def agent_runtime(self) -> AgentRuntimeDecision:
+        """The frozen decision, resolved on first use when startup has not run yet."""
+        decision = self._agent_runtime_decision
+        if decision is None:
+            with self._agent_runtime_lock:
+                decision = self._agent_runtime_decision
+                if decision is None:
+                    decision = resolve_agent_runtime(self.settings)
+                    self._agent_runtime_decision = decision
+        return decision
+
+    def agent_runtime_descriptor(self) -> dict:
+        """Plain allowlisted projection for `/v1/me`; owner_allowed is added by the API layer."""
+        decision = self.agent_runtime
+        return {"profile": decision.profile, "kind": decision.kind,
+                "configured": decision.runtime is not None,
+                "max_minutes": decision.max_minutes, "max_repairs": decision.max_repairs,
+                "unavailable_reason": decision.unavailable_reason}
+
     def workspace(self, workspace_id):
         path = self.catalog.workspace_path(workspace_id)
         session = SQLiteSession(path, workspace_id, busy_timeout_ms=self.settings.busy_timeout_ms)
@@ -408,21 +482,13 @@ class Platform:
         workbench = WorkbenchStore(session)
         proposal_inputs=LocalResearchProposalInputs(self.catalog.data_dir/"research",
                                                    self.catalog.data_dir/"datasets")
-        # The resolver is always consulted, exactly as before: it decides for itself whether the
-        # Codex profile is enabled and returns (None, None) when it is not. The BYO CLI profile is
-        # only composed when that first resolver produced no authorized runtime, and its caps are
-        # only adopted when it actually resolved one: with no authorized runtime at all the
-        # configured Codex caps stay in force.
-        runtime,authorized_profile=_codex_profile(self.settings)
-        max_minutes_cap,max_repair_cap=self.settings.codex_max_minutes,self.settings.codex_max_repairs
-        if runtime is None:
-            headless_runtime,headless_profile=_headless_profile(self.settings)
-            if headless_runtime is not None:
-                runtime,authorized_profile=headless_runtime,headless_profile
-                max_minutes_cap,max_repair_cap=self.settings.agent_cli_max_minutes,self.settings.agent_cli_max_repairs
-        research = ResearchService(workspace_id, workbench, self.catalog.data_dir / "research",runtime,
-                                   authorized_profile=authorized_profile,max_minutes_cap=max_minutes_cap,
-                                   max_repair_cap=max_repair_cap,proposal_inputs=proposal_inputs)
+        # One decision for the whole coordinator, frozen at startup: the resolvers are not
+        # consulted again per workspace, so every research service shares one runtime instance and
+        # one pair of owner-configured caps.
+        decision=self.agent_runtime
+        research = ResearchService(workspace_id, workbench, self.catalog.data_dir / "research",decision.runtime,
+                                   authorized_profile=decision.profile,max_minutes_cap=decision.max_minutes,
+                                   max_repair_cap=decision.max_repairs,proposal_inputs=proposal_inputs)
         bundles = LocalBundleStore(self.project_root, self.catalog.data_dir / "artifacts",proposal_inputs)
         execution = RunExecutionService(run_repo, jobs, events, session, workbench, bundles, self.notebook_env,
                                         proposal_validator=research, launch_access=self.launch_access)

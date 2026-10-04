@@ -160,6 +160,18 @@ export class ApiError extends Error {
 
 export type MeCapabilities = {can_admin_accounts:boolean; can_create_workspace:boolean};
 
+/**
+ * The one local agent runtime the coordinator resolved at startup, exactly as `/v1/me` reports it.
+ * Plain data only: an identifier, its kind, whether an executable resolved, whether this actor may
+ * spend it, and the caps the composed research service actually enforces. No path, argv, model,
+ * environment value, token, cookie or session is addressable through this type.
+ */
+export type RuntimeDescriptor = {
+  profile:string|null; kind:"cli"|null; configured:boolean; owner_allowed:boolean;
+  max_minutes:number|null; max_repairs:number|null;
+  unavailable_reason:"disabled"|"not_resolved"|null;
+};
+
 /** Server authorization for the selected workspace. Authorization only: never readiness. */
 export type WorkspaceCapabilities = {
   can_admin_accounts:boolean; can_admin_integrations:boolean; can_run_local:boolean;
