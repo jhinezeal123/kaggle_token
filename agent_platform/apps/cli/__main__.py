@@ -24,6 +24,21 @@ def save_config(project,value):
     tmp.write_text(json.dumps(value, indent=2, sort_keys=True), encoding="utf-8")
     os.replace(tmp, config)
 
+def read_json_file(path, label):
+    """Read exactly one JSON object from disk, before any HTTP call is attempted.
+
+    The server validates every declared field, path and provenance value; the CLI
+    only refuses a missing, unreadable, malformed or non-object file locally so an
+    invalid scope or spec can never reach the API or write scoped user data.
+    """
+    try: text=path.read_text(encoding="utf-8")
+    except FileNotFoundError: raise RuntimeError(f"{label} file not found: {path}")
+    except OSError as exc: raise RuntimeError(f"{label} file cannot be read: {path}: {exc}")
+    try: value=json.loads(text)
+    except ValueError as exc: raise RuntimeError(f"{label} file is not valid JSON: {path}: {exc}")
+    if not isinstance(value,dict): raise RuntimeError(f"{label} file must contain one JSON object")
+    return value
+
 def parser():
     p = CLIParser(prog="ailab", description="Project-scoped AI Lab API client")
     p.add_argument("--json", action="store_true", help="emit JSON")
@@ -58,6 +73,15 @@ def parser():
     add_owner = ws.add_parser("add-owner", help="offline: associate the configured coordinator owner with an existing workspace")
     add_owner.add_argument("--login", required=True, help="must equal AGENT_TAILSCALE_OWNER_LOGIN")
     add_owner.add_argument("--confirm", action="store_true")
+    experiment=sub.add_parser("experiment").add_subparsers(dest="action",required=True)
+    experiment_create=experiment.add_parser("create",help="scoped: create one experiment from a single caller JSON object file")
+    experiment_create.add_argument("--file",required=True,type=Path,help="path to one JSON object with the experiment fields the API accepts")
+    resource=sub.add_parser("resource").add_subparsers(dest="action",required=True)
+    resource_show=resource.add_parser("show",help="scoped: read one workspace resource section (baseline, data, evaluation)")
+    resource_show.add_argument("name",choices=["baseline","data","evaluation"])
+    resource_set=resource.add_parser("set",help="scoped: replace one workspace resource section from a JSON object file")
+    resource_set.add_argument("name",choices=["baseline","data","evaluation"])
+    resource_set.add_argument("--file",required=True,type=Path,help="path to one JSON object that replaces this resource section")
     config = sub.add_parser("config"); config.add_argument("--set-api")
     ask = sub.add_parser("ask"); ask.add_argument("text"); ask.add_argument("--type", default="TRAINING", choices=["TRAINING","EDA","Processing","Testing","Other"]); ask.add_argument("--agent-profile", default="")
     ask.add_argument("--max-minutes",type=int,default=5);ask.add_argument("--autonomy",choices=["propose_only","bounded_repairs"],default="propose_only");ask.add_argument("--max-repair-attempts",type=int,default=0)
@@ -253,6 +277,24 @@ def main(argv=None):
             elif args.action == "create": result=client.call("POST", "/v1/workspaces", {"name":args.name,"slug":args.slug,"description":args.description})
             else:
                 cfg["workspace_id"] = args.workspace_id; save_config(project,cfg); result={"workspace_id":args.workspace_id,"saved_to":str(config_path)}
+        elif args.group == "experiment":
+            if not workspace: raise RuntimeError("Select a workspace with 'workspace use <id>' or --workspace")
+            # One faithful POST of the caller's own JSON object: the CLI declares no recipe,
+            # workload module, metric or result schema of its own.
+            body=read_json_file(args.file,"Experiment spec")
+            result=client.call("POST",client.scope(workspace)+"/experiments",body)
+        elif args.group == "resource":
+            if not workspace: raise RuntimeError("Select a workspace with 'workspace use <id>' or --workspace")
+            payload=read_json_file(args.file,f"{args.name} resource") if args.action=="set" else None
+            current=client.call("GET",client.scope(workspace)+"/config")
+            stored=current if isinstance(current,dict) else {}
+            if args.action == "show":
+                section=stored.get(args.name)
+                result=section if isinstance(section,dict) else {}
+            else:
+                merged={key:(stored.get(key) if isinstance(stored.get(key),dict) else {}) for key in ("baseline","data","evaluation")}
+                merged[args.name]=payload
+                result=client.call("PUT",client.scope(workspace)+"/config",merged)
         elif args.group == "ask":
             if not workspace: raise RuntimeError("Select a workspace with 'workspace use <id>' or --workspace")
             if not 1<=args.max_minutes<=120 or not 0<=args.max_repair_attempts<=3:raise RuntimeError("Agent budget must be 1–120 minutes and 0–3 repairs")
