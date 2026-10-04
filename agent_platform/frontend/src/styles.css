@@ -78,3 +78,4 @@
 .member-command>code{flex:1 1 320px;min-width:240px;padding:6px 8px;border:1px solid var(--line);border-radius:4px;
   background:var(--surface-sunken,rgba(127,127,127,.06));overflow-wrap:anywhere;user-select:all;line-height:1.5}
 .member-command>button{flex:0 0 auto}
+.member-copy-failed{font-weight:600}

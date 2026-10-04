@@ -23,7 +23,7 @@ export function WorkspaceHealthPanel({workspaceId,onOpenConnections,onOpenRuns}:
   const [error,setError]=useState("");
   const [loading,setLoading]=useState(false);
   const [reload,setReload]=useState(0);
-  const [copied,setCopied]=useState(false);
+  const [copyState,setCopyState]=useState<"idle"|"copied"|"failed">("idle");
   const generation=useRef(0);
   const visible=snapshot?.workspace_id===workspaceId?snapshot:null;
 
@@ -55,11 +55,22 @@ export function WorkspaceHealthPanel({workspaceId,onOpenConnections,onOpenRuns}:
   const accounts=visible?.accounts;
   const member=visible?.member_cli;
   const memberState=!member?"unknown":!member.enabled?"disabled":member.connected?"connected":"waiting";
-  const memberLabel={connected:"Connected",waiting:"Waiting for your connector",disabled:"Disabled on this coordinator",unknown:"Unknown"}[memberState];
-  const copyHint=async()=>{
-    if(!member?.hint)return;
-    try{await navigator.clipboard.writeText(member.hint);setCopied(true);window.setTimeout(()=>setCopied(false),4000);}
-    catch{setCopied(false);}
+  const memberLabel={connected:"Connected",waiting:"Waiting for your connector",disabled:"Off on this coordinator",unknown:"Not reported"}[memberState];
+  // The documented CLI template. Only two values are filled from context the page already knows
+  // (this coordinator's own origin and the selected workspace); the rest stay explicit
+  // placeholders because the frontend must not invent an executable or a profile name.
+  const memberCommand=[
+    "python -m agent_platform.apps.cli",
+    "--project <checkout>",
+    `--api ${window.location.origin}`,
+    `--workspace ${workspaceId}`,
+    "member work",
+    "--profile <local-profile>",
+  ].join(" ");
+  const copyCommand=async()=>{
+    try{await navigator.clipboard.writeText(memberCommand);setCopyState("copied");}
+    catch{setCopyState("failed");}
+    window.setTimeout(()=>setCopyState("idle"),6000);
   };
   const refreshJobs=accounts?.refresh_jobs;
   const observedRange=accounts?.observed_snapshot_count
@@ -118,20 +129,20 @@ export function WorkspaceHealthPanel({workspaceId,onOpenConnections,onOpenRuns}:
             <h3>Your member connector</h3>
             <span className={`pill ${memberState==="connected"?"local":memberState==="waiting"?"waiting":"unavailable"}`} role="status">{memberLabel}</span>
           </div>
-          <p className="health-note">This is your own machine's connector for the <code>{member?.profile||"member-local"}</code> profile. Presence is read only for you, and a coordinator restart honestly reports not connected.</p>
+          <p className="health-note">Runs your own stage jobs on your own machine instead of the coordinator's.</p>
           {!member&&<p className="health-note">This coordinator does not report member connector state.</p>}
           {member&&<>
             <div className="setting-line"><span>Profile</span><strong>{member.profile}</strong></div>
             <div className="setting-line"><span>Last seen from your machine</span><strong>{member.last_seen?`${when(member.last_seen)} (${age(member.last_seen)})`:"No connection from your machine yet"}</strong></div>
             <div className="setting-line"><span>Limits this coordinator enforces</span><strong>{member.max_minutes} min · {member.max_repairs} repairs</strong></div>
             {memberState==="disabled"&&<p className="health-note" role="status">This coordinator was started without the member connector enabled, so a member-local request cannot be served here yet.</p>}
-            {memberState==="waiting"&&<p className="health-note" role="status">A member-local request will wait for you. Run the command below on your own machine, keep it in the foreground, then resubmit.</p>}
-            {member.hint&&<>
-              <div className="member-command"><code>{member.hint}</code>
-                <button className="button subtle" onClick={()=>void copyHint()} aria-label="Copy the member connector command">{copied?"Copied":"Copy command"}</button>
-              </div>
-              <p className="health-note">Run this in the project directory on your own machine. It uses this project's configured runtime profile. Never paste tokens or credentials into it.</p>
-            </>}
+            {memberState==="waiting"&&<p className="health-note" role="status">A member-local request will wait for you. Start the connector below on your own machine, keep it running, then submit again. Nothing runs on the coordinator in the meantime.</p>}
+            {member.hint&&<p className="health-note" role="status">{member.hint}</p>}
+            <div className="member-command"><code>{memberCommand}</code>
+              <button className="button subtle" onClick={()=>void copyCommand()} aria-label="Copy the member connector command">{copyState==="copied"?"Copied":copyState==="failed"?"Copy failed":"Copy command"}</button>
+            </div>
+            {copyState==="failed"&&<p className="health-note member-copy-failed" role="alert">Copy failed — select command</p>}
+            <p className="health-note">Replace <code>&lt;checkout&gt;</code> with the folder you cloned this project into, and <code>&lt;local-profile&gt;</code> with the local agent CLI profile configured on your machine. Run it there, in the foreground.</p>
           </>}
         </div>
       </div>
