@@ -159,6 +159,11 @@ export function CustomKaggleAllowance({accounts}:{accounts:WorkspaceAccountRow[]
 
   const bounds=status?.bounds||null;
   const devices=deviceOptions(status);
+  // The username comes from the account itself. An unconfigured status carries no username at all,
+  // so the exact selected account's own identity-verified username is used instead; a row that is
+  // not identity-verified for this account_ref contributes nothing and the submit stays disabled.
+  const verifiedRow=accounts.find(row=>row.account_ref===accountRef&&row.identity_verified)||null;
+  const configureUsername=status?.username||verifiedRow?.username||"";
   const parsedRecipes=recipes.split(",").map(item=>item.trim()).filter(Boolean);
   const numeric=(value:string,limit:number|undefined)=>
     Number.isInteger(Number(value))&&Number(value)>0&&(limit===undefined||Number(value)<=limit);
@@ -166,7 +171,7 @@ export function CustomKaggleAllowance({accounts}:{accounts:WorkspaceAccountRow[]
   const runsOk=numeric(maxRuns,bounds?.max_runs);
   const runtimeOk=numeric(maxRuntime,bounds?.max_runtime_seconds)&&Number(maxRuntime)>=MIN_RUNTIME_SECONDS;
   const canConfigure=Boolean(accountRef&&status?.configured===false||accountRef&&status)
-    &&recipesOk&&runsOk&&runtimeOk&&enable&&authorize&&!busy;
+    &&recipesOk&&runsOk&&runtimeOk&&Boolean(configureUsername)&&enable&&authorize&&!busy;
 
   const configure=async()=>{
     if(!status||!canConfigure)return;
@@ -176,7 +181,7 @@ export function CustomKaggleAllowance({accounts}:{accounts:WorkspaceAccountRow[]
       // apply; sending 0 would be a value this page invented and the adapter refuses it. A configured
       // policy's exact values are preserved by passing them through unchanged.
       const result=await configureKaggleCustom({
-        account_ref:accountRef,username:status.username||"",
+        account_ref:accountRef,username:configureUsername,
         allowed_recipes:parsedRecipes,enable,launch_authorized:authorize,
         max_runs:Number(maxRuns),max_runtime_seconds:Number(maxRuntime),
         ...(typeof status.max_package_bytes==="number"&&status.max_package_bytes>0?{max_package_bytes:status.max_package_bytes}:{}),
@@ -234,6 +239,7 @@ export function CustomKaggleAllowance({accounts}:{accounts:WorkspaceAccountRow[]
       {!recipesOk&&recipes.length>0&&<p className="health-note warning-text">Every recipe must be an exact project recipe beginning with “project.”.</p>}
       {!runsOk&&maxRuns.length>0&&<p className="health-note warning-text">Max runs must be a whole number within the enforced ceiling.</p>}
       {!runtimeOk&&maxRuntime.length>0&&<p className="health-note warning-text">Max runtime must be a whole number of seconds within the enforced ceiling.</p>}
+      {!configureUsername&&<p className="health-note warning-text" role="status">No identity-verified username is known for this exact account, so no allowance is submitted. Verify this account's identity first.</p>}
       {!enable||!authorize?<p className="health-note">Both confirmations are required before the allowance can be stored.</p>:null}
       <button className="button mini primary" disabled={!canConfigure} aria-busy={busy} title={canConfigure?undefined:"Complete the fields and both confirmations first."} onClick={()=>void configure()}>{busy?"Saving…":"Save allowance"}</button>
     </>}
