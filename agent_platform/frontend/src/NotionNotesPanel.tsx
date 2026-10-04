@@ -81,8 +81,8 @@ function summaryLine(status:NotionNotesStatus|null, loading:boolean, accessDenie
   return parts.join(" · ");
 }
 
-export function NotionNotesPanel({workspaceId,runId,workspaceRole,canAdminIntegrations}:{
-  workspaceId:string;runId:string;workspaceRole?:Workspace["role"];canAdminIntegrations?:boolean;
+export function NotionNotesPanel({workspaceId,runId,workspaceRole,canAdminIntegrations,actorId}:{
+  workspaceId:string;runId:string;workspaceRole?:Workspace["role"];canAdminIntegrations?:boolean;actorId?:string;
 }) {
   const [status,setStatus]=useState<NotionNotesStatus|null>(null);
   const [loading,setLoading]=useState(true);
@@ -98,33 +98,45 @@ export function NotionNotesPanel({workspaceId,runId,workspaceRole,canAdminIntegr
   const [history,setHistory]=useState<NotionNotesHistory|null>(null);
   const [historyBusy,setHistoryBusy]=useState(false);
   const [historyError,setHistoryError]=useState("");
+  const [historyHasMore,setHistoryHasMore]=useState(false);
   const [refreshRun,setRefreshRun]=useState(0);
   const scopeRef=useRef("");            // the mounted workspace:run this component may still write for
   const epochRef=useRef(0);             // generation within that scope; only ever grows
   const abortRef=useRef<AbortController|null>(null);
   const busyRef=useRef(false);          // read synchronously, so a same-frame second click cannot post
   const historyPagesRef=useRef(0);
+  const historyHoldRef=useRef("");      // the scope#generation whose history request is in flight
   const pollTimerRef=useRef(0);
   // Both the workspace role and the server capability are required: a cached role alone never
   // authorises an import that spends the shared private Notion credential. The API re-checks the
   // same rule server-side, so this only decides whether the control is offered.
   const owner=workspaceRole==="owner"&&canAdminIntegrations===true;
-  const actorKey=`${workspaceRole||""}:${canAdminIntegrations===true}`;
+  // The actor identity is part of the scope, not just the role: two distinct people can hold the
+  // same role and the same capability in this workspace, and neither may inherit the other's
+  // cached text, history, error or busy state.
+  const actorKey=`${actorId||""}|${workspaceRole||""}:${canAdminIntegrations===true}`;
 
   /* The scope+generation fence. It is the only thing allowed to publish: every continuation of a
      read, a write or a poll checks it, so a response held across a workspace, run or actor change
      cannot paint text, history, an error or a busy state into the current panel. */
   const current = (scope:string,epoch:number) => scopeRef.current===scope&&epochRef.current===epoch;
 
-  async function read(scope:string,epoch:number,controller:AbortController) {
+  async function read(scope:string,epoch:number,controller:AbortController,budgetMs?:number) {
     setLoading(true);
+    // An automatic poll read may not outlive the polling budget: it is clamped to the time that is
+    // actually left, and the clamp aborts only this one cached GET -- never the scope or the job.
+    const budget=budgetMs==null?null:AbortSignal.timeout(Math.max(1,budgetMs));
+    const signal=budget?AbortSignal.any([controller.signal,budget]):controller.signal;
     try{
-      const next=await notionNotesStatus(workspaceId,runId,controller.signal);
+      const next=await notionNotesStatus(workspaceId,runId,signal);
       if(!current(scope,epoch))return null;
       setStatus(next);setReadError("");setAccessDenied(false);
       return next;
     }catch(error){
       if(controller.signal.aborted||!current(scope,epoch))return null;
+      // The poll budget ran out mid-read: that is a local stop, not a server failure, so it never
+      // becomes an error banner and never replaces the last complete text.
+      if(budget?.aborted)return null;
       if(denied(error)){
         setStatus(null);setAccessDenied(true);
         setReadError(error instanceof ApiError&&error.status===401
@@ -145,7 +157,7 @@ export function NotionNotesPanel({workspaceId,runId,workspaceRole,canAdminIntegr
   // selection. Nothing from the previous scope can survive or be painted.
   useEffect(()=>{
     if(!workspaceId||!runId)return;
-    const scope=`${workspaceId}:${runId}`;
+    const scope=`${workspaceId}:${runId}:${actorKey}`;
     scopeRef.current=scope;
     epochRef.current+=1;
     abortRef.current?.abort();
@@ -156,7 +168,7 @@ export function NotionNotesPanel({workspaceId,runId,workspaceRole,canAdminIntegr
     setBusy(false);busyRef.current=false;setPolling(false);setBudgetExpired(false);
     setActionError("");setNotice("");
     setHistoryOpen(false);setHistory(null);setHistoryBusy(false);setHistoryError("");
-    historyPagesRef.current=0;
+    setHistoryHasMore(false);historyPagesRef.current=0;historyHoldRef.current="";
     void read(scope,epoch,controller);
     return ()=>{
       if(scopeRef.current===scope)scopeRef.current="";
@@ -170,7 +182,7 @@ export function NotionNotesPanel({workspaceId,runId,workspaceRole,canAdminIntegr
      retried automatically, and one write is held at a time through the ref. */
   async function queueRefresh(){
     const scope=scopeRef.current,controller=abortRef.current;
-    if(!owner||busyRef.current||!scope||!controller||scope!==`${workspaceId}:${runId}`)return;
+    if(!owner||busyRef.current||!scope||!controller||scope!==`${workspaceId}:${runId}:${actorKey}`)return;
     const epoch=epochRef.current;
     busyRef.current=true;setBusy(true);setActionError("");setNotice("");setBudgetExpired(false);
     setNotice("Queueing a bounded team-notes import for this run…");
@@ -208,10 +220,15 @@ export function NotionNotesPanel({workspaceId,runId,workspaceRole,canAdminIntegr
     setPolling(true);
     const wait=(ms:number)=>new Promise<void>(resolve=>{pollTimerRef.current=window.setTimeout(resolve,ms);});
     void (async()=>{
-      while(alive&&current(scope,epoch)&&Date.now()<deadline){
-        await wait(Math.min(POLL_MS,Math.max(0,deadline-Date.now())));
+      while(alive&&current(scope,epoch)){
+        const left=deadline-Date.now();
+        if(left<=0){timedOut=true;break;}
+        await wait(Math.min(POLL_MS,left));
         if(!alive||!current(scope,epoch))return;
-        const next=await read(scope,epoch,controller);
+        // The wake-up that lands on or after the deadline ends the budget instead of spending one
+        // more cached GET, so no request ever starts at or after the 60 s edge.
+        if(Date.now()>=deadline){timedOut=true;break;}
+        const next=await read(scope,epoch,controller,deadline-Date.now());
         if(!alive||!current(scope,epoch))return;
         if(next&&next.state!=="PENDING"&&next.state!=="RUNNING"){
           settled=true;
@@ -224,7 +241,8 @@ export function NotionNotesPanel({workspaceId,runId,workspaceRole,canAdminIntegr
       }
       if(!alive||!current(scope,epoch))return;
       setPolling(false);
-      // Truth at the budget edge: the job is not cancelled and was not declared failed.
+      // Truth at the budget edge: the job is not cancelled and was not declared failed. Only the
+      // scope fence above cancels; the deadline is this page's own local stop.
       if(timedOut||(!settled&&Date.now()>=deadline))setBudgetExpired(true);
     })();
     return ()=>{alive=false;window.clearTimeout(pollTimerRef.current);};
@@ -245,29 +263,40 @@ export function NotionNotesPanel({workspaceId,runId,workspaceRole,canAdminIntegr
      `after_revision`, appended in observed order. Nothing is fetched until the user opens it. */
   async function loadHistory(more:boolean){
     const scope=scopeRef.current,controller=abortRef.current;
-    if(!scope||!controller||historyBusy||!current(scope,epochRef.current))return;
+    if(!scope||!controller)return;
+    // The generation is captured *before* the request is issued and compared with that captured
+    // value afterwards, so a page that returns after a read-generation reset (a retry or an actor
+    // change) is discarded instead of resetting a newer request's busy flag.
+    const epoch=epochRef.current;
+    if(!current(scope,epoch))return;
+    const token=`${scope}#${epoch}`;
+    if(historyHoldRef.current===token)return;   // same-frame double click: one request per generation
+    historyHoldRef.current=token;
     const after=more&&history&&history.revisions.length
       ? history.revisions[history.revisions.length-1].revision : 0;
     setHistoryBusy(true);setHistoryError("");
     try{
       const page=await notionNotesHistory(workspaceId,runId,after,HISTORY_PAGE,controller.signal);
-      if(!current(scope,epochRef.current))return;
+      if(!current(scope,epoch))return;
       setHistory(old=>more&&old
         ?{...page,revisions:[...old.revisions,...page.revisions]}
         :page);
       historyPagesRef.current+=1;
+      // "More exists" is the length of the page just read, never the cumulative count: a full page
+      // means later revisions may follow, a short page is the end of the recorded history.
+      setHistoryHasMore(page.revisions.length===HISTORY_PAGE);
     }catch(error){
-      if(controller.signal.aborted||!current(scope,epochRef.current))return;
+      if(controller.signal.aborted||!current(scope,epoch))return;
       setHistoryError(readErrorText(error));
     }finally{
-      if(current(scope,epochRef.current))setHistoryBusy(false);
+      if(historyHoldRef.current===token)historyHoldRef.current="";
+      if(current(scope,epoch))setHistoryBusy(false);
     }
   }
 
   const retryRead=()=>{setAccessDenied(false);setReadError("");setLoading(true);setReload(value=>value+1);};
   const hasHistory=Boolean(history&&history.revisions.length);
-  const moreHistory=Boolean(history&&history.revisions.length===HISTORY_PAGE
-    &&historyPagesRef.current<HISTORY_MAX_PAGES);
+  const moreHistory=Boolean(history&&historyHasMore&&historyPagesRef.current<HISTORY_MAX_PAGES);
 
   return <details className="notion-notes" aria-busy={loading||busy||polling}>
     <summary>Notion team notes<small>{summaryLine(status,loading,accessDenied,readError)}</small></summary>
@@ -369,7 +398,7 @@ export function NotionNotesPanel({workspaceId,runId,workspaceRole,canAdminIntegr
             setHistoryOpen(open);
             if(open&&!history)void loadHistory(false);
           }}>
-          <summary>Observed revision history<small>cached, oldest first · first 20</small></summary>
+          <summary>Observed revision history<small>cached, oldest first{history?.revisions.length?` · ${history.revisions.length} shown`:" · first 20"}</small></summary>
           <div className="notion-notes-body">
             {historyBusy&&!hasHistory&&<p className="notion-message" role="status">Loading cached revisions…</p>}
             {historyError&&<div className="alert error" role="alert">
@@ -395,10 +424,13 @@ export function NotionNotesPanel({workspaceId,runId,workspaceRole,canAdminIntegr
             </ol>}
             {hasHistory&&moreHistory&&<div className="notion-actions">
               <button className="button mini subtle" disabled={historyBusy} onClick={()=>void loadHistory(true)}>
-                {historyBusy?"Loading…":`Load older revisions (${HISTORY_PAGE} at a time)`}</button>
+                {historyBusy?"Loading…":`Load next revisions (${HISTORY_PAGE} later ones)`}</button>
             </div>}
-            {hasHistory&&!moreHistory&&historyPagesRef.current>=HISTORY_MAX_PAGES&&
-              <p className="notion-note">Load-more stops after {HISTORY_MAX_PAGES*HISTORY_PAGE} cached revisions in this panel; older ones stay in the workspace file.</p>}
+            {hasHistory&&!moreHistory&&historyHasMore&&historyPagesRef.current>=HISTORY_MAX_PAGES&&
+              <p className="notion-note">This history view is limited to the oldest
+                {" "}{HISTORY_MAX_PAGES*HISTORY_PAGE} cached revisions ({HISTORY_MAX_PAGES} pages of
+                {" "}{HISTORY_PAGE}). More revisions may exist; anything beyond this limit stays in the
+                {" "}workspace file.</p>}
           </div>
         </details>
       </>}

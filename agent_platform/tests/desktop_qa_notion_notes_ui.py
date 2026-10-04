@@ -46,6 +46,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit
 
 from agent_platform.tests.desktop_qa_workspace_accounts import (
     ACCESS_LOG_CONFIG,
@@ -77,6 +78,7 @@ DEFAULT_SHOTS = Path(os.environ.get("NOTION_NOTES_SHOTS", Path(tempfile.gettempd
 PUBLIC_URL = "https://qa-coordinator.example.ts.net"    # the configured shared-mode origin
 COORDINATOR = "qa-coordinator@example.com"              # fixture identities, never real users
 MEMBER = "qa-member@example.com"
+MEMBER_TWO = "qa-member-two@example.com"   # same workspace role and the same capabilities as MEMBER
 VIEWER = "qa-viewer@example.com"
 WS_OWNER = "qa-wsowner@example.com"
 
@@ -97,12 +99,20 @@ PAGES = {"text": "11d281b5-5ea0-8196-b28e-f480fc93c926",
          "pending": "18d281b5-5ea0-8196-b28e-f480fc93c926",
          "other": "19d281b5-5ea0-8196-b28e-f480fc93c926",
          "off": "1ad281b5-5ea0-8196-b28e-f480fc93c926",
-         "wsowner": "1bd281b5-5ea0-8196-b28e-f480fc93c926"}
+         "wsowner": "1bd281b5-5ea0-8196-b28e-f480fc93c926",
+         "actor": "1cd281b5-5ea0-8196-b28e-f480fc93c926",
+         "paging61": "1dd281b5-5ea0-8196-b28e-f480fc93c926",
+         "paging100": "21d281b5-5ea0-8196-b28e-f480fc93c926",
+         "paging101": "1ed281b5-5ea0-8196-b28e-f480fc93c926",
+         "budget": "1fd281b5-5ea0-8196-b28e-f480fc93c926"}
 NOW = "2026-10-05T00:00:00.000000+00:00"
 NOTES_KIND = "notion.notes.sync"
 PAGE_EDITOR = "qa-page-editor-9f2c"
 TOKEN = "fixture-notion-token-not-real-000000"
 MAX_NOTES_CHARS = 8000
+# Explicit milliseconds for waiting on a state the panel only reaches at its own 60 s budget edge.
+# Nine of the ten seconds between the held read (issued ~55 s) and the deadline are slack.
+NOTICE_WAIT_MS = 15_000
 XSS_PREFIX = "<img src=x onerror=alert('qa')><script>alert(2)</script> & <b>not bold</b> "
 LONG_TEXT = XSS_PREFIX + "\n" + ("L" * (MAX_NOTES_CHARS - len(XSS_PREFIX) - 1))
 REVERT_TEXT = "first human note"
@@ -122,6 +132,73 @@ REAL_TRANSPORT_ATTEMPTS: list[str] = []
 # The receipt of the scenario currently running, so a hard error still reports every check that
 # already ran instead of only the failure that aborted the run.
 ACTIVE_RECEIPTS: list[Receipt] = []
+# Provenance overrides set by the CLI: which built bundle is served, and where the real SQLite
+# backups of the fixtures are written before the owned temp directory is removed.
+BUNDLE: Path | None = None
+BACKUPS: Path | None = None
+
+
+def served_bundle() -> Path:
+    """The bundle under test: the frozen repo build, or an explicit directory for a probe run."""
+    return BUNDLE or DIST
+
+
+VERBOSE = False
+
+
+def step(message: str) -> None:
+    """Progress marker: a long run must be diagnosable from its own log, not only from its end."""
+    if VERBOSE:
+        print(f"[step] {message}", flush=True)
+
+
+def notes_page(browser, width: int, height: int):
+    """A page whose every action is bounded, so a busy renderer cannot hang the whole run."""
+    page = browser.page(width=width, height=height)
+    page.set_default_timeout(15000)
+    page.set_default_navigation_timeout(30000)
+    return page
+
+
+# `page.evaluate` has no timeout of its own: a renderer kept busy by a page under load can leave an
+# acceptance run waiting forever. Every JS helper used by the new scenarios therefore runs inside a
+# predicate that Playwright itself time-limits, so a blocked renderer is a *named failure* with the
+# partial receipt kept -- never an unbounded gate, and never silently treated as a pass.
+HELPER_TIMEOUT_S = 15.0
+_BOUNDED_RUN = [0]
+
+DISPATCH_JS = """([token, source, argument]) => {
+  if (window[token] && window[token].done) return true;
+  const slot = window[token] = {done: false, value: null, error: null};
+  try { slot.value = (0, eval)('(' + source + ')')(argument); }
+  catch (error) { slot.error = String((error && error.message) || error); }
+  slot.done = true;
+  return true;
+}"""
+
+READ_BACK_JS = "([token]) => JSON.stringify(window[token] || {done: true, value: null, error: null})"
+
+
+def bounded_js(page, expression: str, arg=None, timeout: float = HELPER_TIMEOUT_S,
+               label: str = "js"):
+    """Run page JavaScript under a driver-enforced bound and return its value."""
+    _BOUNDED_RUN[0] += 1
+    token = f"__qa_bounded_{_BOUNDED_RUN[0]}"
+    try:
+        page.wait_for_function(DISPATCH_JS, arg=[token, expression, arg],
+                               timeout=timeout * 1000)
+        handle = page.wait_for_function(READ_BACK_JS, arg=[token], timeout=timeout * 1000)
+        payload = json.loads(handle.json_value() or "null")
+    except Exception as exc:                                     # noqa: BLE001 - reported, not hidden
+        detail = {"label": label, "timeout_s": timeout,
+                  "error": f"{type(exc).__name__}: {exc}"[:200]}
+        if ACTIVE_RECEIPTS:
+            ACTIVE_RECEIPTS[-1].check(f"{label}.js_helper_answered_within_{int(timeout)}s", False,
+                                      detail)
+        raise QAError("js_helper_timeout", detail) from exc
+    if payload.get("error"):
+        raise QAError("js_helper_error", {"label": label, "error": payload["error"]})
+    return payload.get("value")
 
 
 def start_receipt(name: str) -> Receipt:
@@ -133,11 +210,52 @@ def start_receipt(name: str) -> Receipt:
 def source_hashes() -> dict:
     rows = {relative: (sha256_file(ROOT / relative) if (ROOT / relative).is_file() else "MISSING")
             for relative in HASHED_SOURCES}
-    assets = sorted((DIST / "assets").glob("*")) if (DIST / "assets").is_dir() else []
-    rows.update({f"dist/assets/{asset.name}": sha256_file(asset) for asset in assets})
-    index = DIST / "index.html"
-    rows["dist/index.html"] = sha256_file(index) if index.is_file() else "MISSING"
+    bundle = served_bundle()
+    prefix = "dist" if bundle == DIST else f"bundle:{bundle}"
+    assets = sorted((bundle / "assets").glob("*")) if (bundle / "assets").is_dir() else []
+    rows.update({f"{prefix}/assets/{asset.name}": sha256_file(asset) for asset in assets})
+    index = bundle / "index.html"
+    rows[f"{prefix}/index.html"] = sha256_file(index) if index.is_file() else "MISSING"
     return rows
+
+
+class _StaticBundle:
+    """Serve one explicit built bundle for the static shell, everything else to the real app.
+
+    Probe-only: the app under test still serves its own routes, authorization and payloads; this
+    wrapper only decides which *built assets* the browser loads, so a pre-fix bundle can be driven
+    by the very same checks without touching the checkout.
+    """
+
+    def __init__(self, app, directory: Path):
+        self.app = app
+        self.directory = directory
+
+    def __getattr__(self, name):
+        # The fixture keeps talking to the real app object (holds, access_log, shim handler); this
+        # wrapper only intercepts the ASGI call itself.
+        if name == "app":
+            raise AttributeError(name)
+        return getattr(self.app, name)
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "")
+        if scope["type"] != "http" or not (path in ("/", "/index.html")
+                                           or path.startswith("/assets/")
+                                           or path.startswith("/fonts/")):
+            await self.app(scope, receive, send)
+            return
+        from starlette.responses import Response
+        relative = "index.html" if path in ("/", "/index.html") else path.lstrip("/")
+        target = self.directory / relative
+        if not target.is_file():
+            await self.app(scope, receive, send)
+            return
+        types = {".html": "text/html", ".js": "text/javascript", ".css": "text/css",
+                 ".woff2": "font/woff2", ".woff": "font/woff", ".svg": "image/svg+xml"}
+        await Response(target.read_bytes(),
+                       media_type=types.get(target.suffix, "application/octet-stream"),
+                       headers={"Cache-Control": "no-cache"})(scope, receive, send)
 
 
 # --------------------------------------------------------------------------------------- fixture
@@ -161,6 +279,7 @@ class NotesFixture:
         self.server = None
         self.thread: threading.Thread | None = None
         self.shim = None
+        self.shim_handler = None
         self.app: _QaAsgi | None = None
 
     # -- construction
@@ -191,7 +310,8 @@ class NotesFixture:
         self._original_request = original
         settings = Settings(catalog_path=self.tmp / "catalog.sqlite3", notion_api_token=TOKEN,
                             auth_mode="tailscale",
-                            tailscale_allowed_logins=(COORDINATOR, MEMBER, VIEWER, WS_OWNER),
+                            tailscale_allowed_logins=(COORDINATOR, MEMBER, MEMBER_TWO, VIEWER,
+                                                      WS_OWNER),
                             tailscale_owner_login=COORDINATOR, public_url=PUBLIC_URL)
         self.platform = Platform(settings)
         try:
@@ -212,6 +332,9 @@ class NotesFixture:
 
         from agent_platform.apps.api.main import create_app
         self.app = _QaAsgi(create_app(platform=self.platform))
+        bundle = served_bundle()
+        if bundle != DIST:
+            self.app = _StaticBundle(self.app, bundle)
         self._serve()
         return self
 
@@ -417,14 +540,69 @@ class NotesFixture:
         # exactly as Serve does in production, so a real mutation passes the app's origin guard.
         from urllib.parse import urlsplit
         from agent_platform.tests.desktop_qa_notion_logs_integration import _ServeShim
-        handler = type("Shim", (_ServeShim,), {"actor": self.actor_login,
+
+        class _QuietShim(_ServeShim):
+            """Counts client aborts instead of printing a traceback for each.
+
+            When a bounded cached read is abandoned at the polling deadline the browser closes its
+            socket before the held response is written; that is the behaviour under test, so it is
+            counted as evidence rather than left as unexplained stderr noise.
+            """
+            aborted_writes = 0
+
+            def handle_error(self, request, client_address):
+                type(self).aborted_writes += 1
+
+        handler = type("Shim", (_QuietShim,), {"actor": self.actor_login,
                                                "authority": urlsplit(PUBLIC_URL).netloc,
                                                "upstream": self.api_port, "forwarded": []})
+        self.shim_handler = handler
         from http.server import ThreadingHTTPServer
         self.shim = ThreadingHTTPServer(("127.0.0.1", self.shim_port), handler)
         threading.Thread(target=self.shim.serve_forever, daemon=True).start()
 
     # -- teardown with proof
+
+    def backup(self, target: Path, receipt: Receipt) -> dict:
+        """Retain the real fixtures: a SQLite *backup* of every workspace file plus the catalog.
+
+        The backup API is used instead of copying the files, so a WAL that has not been checkpointed
+        cannot leave a torn copy behind. The owned temp directory is removed afterwards, so these
+        retained copies are the only remaining evidence of what the checks actually wrote.
+        """
+        import sqlite3
+        target.mkdir(parents=True, exist_ok=True)
+        sources = {key: self.platform.workspace(workspace_id).session.path
+                   for key, workspace_id in sorted(self.workspaces.items())}
+        sources["catalog"] = self.tmp / "catalog.sqlite3"
+        retained: dict[str, dict] = {}
+        for key, source in sources.items():
+            dest = target / f"{self.label}-{key}.sqlite3"
+            with sqlite3.connect(f"file:{source}?mode=ro", uri=True) as src:
+                with sqlite3.connect(dest) as out:
+                    src.backup(out)
+            with sqlite3.connect(dest) as check:
+                integrity = str(check.execute("PRAGMA integrity_check").fetchone()[0])
+                tables = {name: check.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
+                          for (name,) in check.execute(
+                              "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")}
+            retained[key] = {"source": str(source), "backup": str(dest), "integrity_check": integrity,
+                             "sha256": sha256_file(dest), "tables": tables}
+            receipt.check(f"{self.label}.backup_{key}_integrity_ok", integrity == "ok",
+                          {"integrity": integrity, "backup": str(dest), "sha256": retained[key]["sha256"]})
+        notes_rows = {key: {name: count for name, count in value["tables"].items()
+                            if name.startswith("notion")} for key, value in retained.items()}
+        receipt.check(f"{self.label}.backup_retains_real_notes_rows",
+                      any(sum(counts.values()) > 0 for counts in notes_rows.values()),
+                      {"notion_rows": notes_rows})
+        receipt.check(f"{self.label}.backup_retains_run_history",
+                      any(value["tables"].get("runs", 0) > 0 for value in retained.values()),
+                      {"runs": {key: value["tables"].get("runs", 0) for key, value in retained.items()}})
+        (target / f"{self.label}-fixtures.json").write_text(
+            json.dumps({"label": self.label, "retained_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                        "databases": retained, "notion_rows": notes_rows,
+                        "temp_dir": str(self.tmp)}, indent=2), encoding="utf-8")
+        return retained
 
     def close(self, receipt: Receipt) -> None:
         try:
@@ -477,6 +655,8 @@ class NotesFixture:
                 "shim_port": self.shim_port, "origin": self.origin, "owner_process_pid": os.getpid(),
                 "api_thread": getattr(self.thread, "name", None), "access_log": str(self.access_log),
                 "workspaces": dict(self.workspaces), "runs": dict(self.runs),
+                "bundle": str(served_bundle()),
+                "aborted_client_writes": getattr(self.shim_handler, "aborted_writes", None),
                 "transport": "fixture adapter (FakeNotesTransport); real transport method replaced"}
 
 
@@ -492,6 +672,9 @@ def fixture(label: str, *, actor_login: str, receipt: Receipt | None = None,
         yield built
     finally:
         if built is not None and receipt is not None:
+            if BACKUPS is not None:
+                # Retain the real fixtures *before* the platform closes and the temp dir goes away.
+                built.backup(BACKUPS, receipt)
             built.close(receipt)
         import gc
         gc.collect()          # release unreferenced SQLite handles before the removal
@@ -580,6 +763,22 @@ def panel_open(page) -> bool:
     return bool(page.locator(PANEL).evaluate("node => node.open"))
 
 
+def history_open(page) -> bool:
+    return bool(page.locator(HISTORY).evaluate("node => node.open"))
+
+
+def open_notes_panel(page) -> bool:
+    """The user's own way back in: a real click on the panel's summary when it is closed.
+
+    A programmatic DOM read (or a JS ``open = true`` on a nested disclosure) passes on a collapsed
+    panel whose content is never rendered, so anything that has to be *seen* - above all a
+    screenshot - opens the panel the way a person would instead of relying on that."""
+    if not panel_open(page):
+        page.locator(f"{PANEL} > summary").first.click()
+        page.locator(f"{PANEL} > summary").first.wait_for(state="visible", timeout=5000)
+    return panel_open(page)
+
+
 def summary_text(page) -> str:
     return page.locator(f"{PANEL} > summary").inner_text()
 
@@ -666,7 +865,7 @@ def alert_layouts(page) -> list[dict]:
     """Every alert's own geometry: the shared ``.alert`` style gives its single text span
     ``flex:1``, so a second span (or a bare text node) in the row collapses the message into a
     one-word-wide column. Measure it instead of trusting the markup."""
-    return page.evaluate("""(selector) => Array.from(
+    return bounded_js(page, """(selector) => Array.from(
         document.querySelectorAll(selector + ' .alert')).map(alert => {
         const box = alert.getBoundingClientRect();
         const spans = Array.from(alert.children).filter(node => node.tagName === 'SPAN');
@@ -674,7 +873,7 @@ def alert_layouts(page) -> list[dict]:
                 height: Math.round(box.height), spans: spans.length,
                 span_widths: spans.map(span => Math.round(span.getBoundingClientRect().width)),
                 text: (alert.textContent || '').slice(0, 400)};
-    })""", PANEL)
+    })""", PANEL, label="layout.alert")
 
 
 def alerts_are_readable(layouts: list[dict]) -> bool:
@@ -687,7 +886,7 @@ def alerts_are_readable(layouts: list[dict]) -> bool:
 
 def notes_layout(page) -> dict:
     """Where the notes panel actually sits, and whether the collapse contract holds."""
-    return page.evaluate("""(selector) => {
+    return bounded_js(page, """(selector) => {
         const inspector = document.querySelector(selector);
         const panel = inspector ? inspector.querySelector('details.notion-notes') : null;
         const mirror = inspector ? inspector.querySelector('section.notion-panel') : null;
@@ -702,12 +901,12 @@ def notes_layout(page) -> dict:
                 history_open: history ? history.open : null,
                 history_count: panel ? panel.querySelectorAll('details.notion-notes-history').length : 0,
                 log_panels: inspector ? inspector.querySelectorAll('details.notion-logs').length : 0};
-    }""", INSPECTOR)
+    }""", INSPECTOR, label="layout.notes")
 
 
 def text_layout(page) -> dict:
     """Rendered geometry of the accepted text: it must wrap, never widen the layout."""
-    return page.evaluate("""(selector) => {
+    return bounded_js(page, """(selector) => {
         const nodes = document.querySelectorAll(selector);
         const node = nodes[0];
         return {count: nodes.length,
@@ -718,7 +917,7 @@ def text_layout(page) -> dict:
                     .length,
                 document_scroll: document.documentElement.scrollWidth,
                 document_client: document.documentElement.clientWidth};
-    }""", ACCEPTED)
+    }""", ACCEPTED, label="layout.text")
 
 
 def notes_gets(entries: list[dict], run_id: str, suffix: str = "") -> list[dict]:
@@ -792,6 +991,174 @@ def open_notes_page(browser: Browser, fx: NotesFixture, workspace_name: str, run
     wait_notes(page, ready)
     notes_body(page)
     return page
+
+
+# -- focused evidence helpers for the four reviewed findings
+
+def browser_notes_gets(browser: Browser, run_id: str, suffix: str = "") -> list[dict]:
+    """Browser-side rows for this feature; the URL keeps the query string the panel really sent."""
+    tail = f"/runs/{run_id}/notion/notes{suffix}"
+    return [row for row in browser.request_log if row["method"] == "GET"
+            and urlsplit(row["url"]).path.endswith(tail)]
+
+
+def browser_refresh_posts(browser: Browser, run_id: str) -> list[dict]:
+    tail = f"/runs/{run_id}/notion/notes/refresh"
+    return [row for row in browser.request_log if row["method"] == "POST"
+            and urlsplit(row["url"]).path.endswith(tail)]
+
+
+def query_of(row: dict) -> dict:
+    return dict(parse_qsl(urlsplit(row["url"]).query))
+
+
+def server_gets(fx: NotesFixture, run_id: str, suffix: str = "") -> list[dict]:
+    """Server-side rows: the authoritative answer to "did this request reach the app"."""
+    return notes_gets(access_entries(fx.access_log), run_id, suffix)
+
+
+def parse_query(row: dict) -> dict:
+    """The query the *server* logged, so a cursor assertion never depends on the browser only."""
+    _, _, query = row["path"].partition("?")
+    return dict(parse_qsl(query))
+
+
+def revision_rows(page) -> list[str]:
+    return bounded_js(page, """(selector) => Array.from(document.querySelectorAll(selector))
+        .map(node => { const strong = node.querySelector('strong');
+                       return strong ? strong.textContent.trim() : '?'; })""", REVISIONS,
+                      label="history.revision_rows")
+
+
+def wait_history_rows(page, count: int, timeout: float = 20000) -> list[str]:
+    end = time.monotonic() + timeout / 1000          # milliseconds, like every other wait here
+    rows = revision_rows(page)
+    while time.monotonic() < end and len(rows) < count:
+        page.wait_for_timeout(120)
+        rows = revision_rows(page)
+    return rows
+
+
+def history_ui(page) -> dict:
+    """Everything the history disclosure currently shows, read from the live DOM."""
+    return bounded_js(page, """() => {
+        const scope = document.querySelector('details.notion-notes-history');
+        // A panel that was just remounted for a new actor legitimately has no history disclosure
+        // yet, so the absent case returns the same shape with empty defaults instead of a partial
+        // dict: callers then fail a named check on the real state rather than raising KeyError.
+        if (!scope) return {present: false, open: false, rows: 0, button: null,
+                            button_disabled: null, busy: false, summary: null, notes: []};
+        const button = scope.querySelector('.notion-actions button');
+        const label = button ? button.textContent.trim() : null;
+        return {present: true, open: scope.open,
+                rows: scope.querySelectorAll('.notion-notes-revisions > li').length,
+                button: label, button_disabled: button ? button.disabled : null,
+                busy: Boolean(label && /Loading/.test(label)),
+                summary: scope.querySelector('summary') ? scope.querySelector('summary').textContent.trim() : null,
+                notes: Array.from(scope.querySelectorAll(':scope > .notion-notes-body > p.notion-note'))
+                    .map(node => node.textContent.trim())};
+    }""", label="history.ui")
+
+
+def load_more_same_frame(page, times: int = 2) -> int:
+    """Dispatch N clicks on the load-more control inside one frame, exactly as a fast user would."""
+    return bounded_js(page, """(count) => {
+        const button = document.querySelector('details.notion-notes-history .notion-actions button');
+        if (!button) return 0;
+        for (let index = 0; index < count; index += 1) button.click();
+        return count;
+    }""", times, label="history.load_more_same_frame")
+
+
+def click_load_more(page, timeout: float = 5000) -> bool:
+    """Click the load-next control if it is really there; report whether it could be clicked.
+
+    Returning a boolean instead of throwing keeps a missing control a recorded failure of the check
+    that asked for it rather than an aborted run.
+    """
+    end = time.time() + timeout / 1000
+    while time.time() < end:
+        clicked = bounded_js(page, """() => {
+            const button = document.querySelector('details.notion-notes-history .notion-actions button');
+            if (!button || button.disabled) return false;
+            button.click();
+            return true;
+        }""", label="history.click_load_more")
+        if clicked:
+            return True
+        page.wait_for_timeout(120)
+    return False
+
+
+def click_topbar_refresh(page) -> None:
+    """The real App control that re-reads `/v1/me`, i.e. re-reads *who is signed in*."""
+    page.locator(".topbar .top-actions button").first.click()
+
+
+def rail_actor(page) -> str:
+    return page.locator(".rail-footer span").first.inner_text().strip()
+
+
+def wait_rail_actor(page, login: str, timeout: float = 25000) -> dict:
+    expected = f"tailscale:{login}"
+    end = time.monotonic() + timeout / 1000          # was seconds: a 25 s bound lasted ~7 hours
+    seen = rail_actor(page)
+    while time.monotonic() < end and seen != expected:
+        page.wait_for_timeout(150)
+        seen = rail_actor(page)
+    return {"expected": expected, "seen": seen, "match": seen == expected}
+
+
+def scoped_view(fx: NotesFixture, workspace_id: str, login: str) -> dict:
+    """The real server's view of one actor: their workspace role plus their scoped capabilities."""
+    status, body = http_json(fx.origin, f"/v1/workspaces/{workspace_id}/accounts",
+                             headers={"X-QA-Actor": login})
+    _, workspaces = http_json(fx.origin, "/v1/workspaces", headers={"X-QA-Actor": login})
+    role = next((row.get("role") for row in workspaces or [] if row.get("id") == workspace_id), None)
+    return {"status": status, "role": role, "capabilities": (body or {}).get("capabilities")}
+
+
+def retain_screenshots(receipt: Receipt, shots: list[dict]) -> None:
+    receipt.evidence["screenshots"] = [shot for shot in shots if shot]
+
+
+def start_state_sampling(page) -> None:
+    """Record, every animation frame, what the notes panel really shows and which DOM node shows it.
+
+    The node identity is what distinguishes "the panel was remounted for the new actor" from "the
+    panel kept its state and was re-rendered", and the row count is what a flash of the previous
+    actor's list would show up as.
+    """
+    bounded_js(page, """() => {
+        window.__qaSamples = [];
+        window.__qaNodeSeq = 0;
+        const started = performance.now();
+        const tick = () => {
+            const panel = document.querySelector('details.notion-notes');
+            const history = document.querySelector('details.notion-notes-history');
+            const rail = document.querySelector('.rail-footer span');
+            if (panel && !panel.__qaId) panel.__qaId = ++window.__qaNodeSeq;
+            window.__qaSamples.push({
+                t: Math.round(performance.now()),
+                rail: rail ? rail.textContent.trim() : null,
+                rows: history ? history.querySelectorAll('.notion-notes-revisions > li').length : -1,
+                open: history ? history.open : null,
+                node: panel ? panel.__qaId : null,
+                present: Boolean(panel)});
+            if (window.__qaSamples.length > 900)
+                window.__qaSamples.splice(0, window.__qaSamples.length - 900);
+            // A scenario that aborts before stopping the sampler must not leave a frame loop running
+            // for the life of the page: it self-cancels, and the array above stays bounded.
+            window.__qaRaf = performance.now() - started < 60000
+                ? requestAnimationFrame(tick) : null;
+        };
+        tick();
+    }""", label="actor.start_state_sampling")
+
+
+def stop_state_sampling(page) -> list[dict]:
+    return bounded_js(page, """() => { if (window.__qaRaf) cancelAnimationFrame(window.__qaRaf);
+        return window.__qaSamples || []; }""", label="actor.stop_state_sampling")
 
 
 # ---------------------------------------------------------------------------------- scenarios
@@ -1006,8 +1373,10 @@ def scenario_complete(shots: Path) -> Receipt:
             receipt.check("complete.history_first_page_is_bounded_to_20", first_page == 20,
                           {"rows": first_page})
             receipt.check("complete.load_more_is_offered_while_a_full_page_returned",
-                          page.locator(f"{HISTORY} .notion-actions button", has_text="Load older revisions")
-                          .count() == 1, {})
+                          page.locator(f"{HISTORY} .notion-actions button", has_text="Load next revisions")
+                          .count() == 1
+                          and not page.locator(f"{HISTORY} .notion-actions button").is_disabled(),
+                          {"label": history_ui(page)["button"]})
             page.locator(f"{HISTORY} .notion-actions button").click()
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline and page.locator(REVISIONS).count() < 21:
@@ -1510,25 +1879,599 @@ def scenario_fences(shots: Path) -> Receipt:
     return receipt
 
 
+def scenario_actor(shots: Path) -> Receipt:
+    """Two different people with the *same* workspace role and capabilities.
+
+    A cached page held under the first actor's identity must not paint into the second actor's
+    panel, must not stop the second actor's own in-flight read, and must not skip the reset and
+    fresh read that a real identity change owes the panel.
+    """
+    receipt = start_receipt("actor")
+    with fixture("actor", actor_login=MEMBER, receipt=receipt, workspaces=("shared",)) as fx:
+        receipt.evidence.update(fx.evidence())
+        shared = fx.workspaces["shared"]
+        run = fx.add_run("actor")
+        for index in range(1, 46):                    # 45 real revisions: three cached pages
+            fx.import_once("actor", text=f"actor isolation revision {index}")
+        fx.platform.catalog.grant(shared, fx.actor(COORDINATOR), fx.actor(MEMBER_TWO), "member")
+        view_a, view_b = scoped_view(fx, shared, MEMBER), scoped_view(fx, shared, MEMBER_TWO)
+        receipt.check("actor.same_role_and_same_server_capabilities",
+                      view_a == view_b and view_a["role"] == "member"
+                      and view_a["capabilities"].get("can_admin_integrations") is False,
+                      {"first": view_a, "second": view_b})
+        receipt.check("actor.actor_ids_really_differ",
+                      fx.actor(MEMBER) != fx.actor(MEMBER_TWO),
+                      {"first": fx.actor(MEMBER), "second": fx.actor(MEMBER_TWO)})
+        history = f"/v1/workspaces/{shared}/runs/{run}/notion/notes/history"
+        jobs_before = len(fx.notes_jobs())            # the 45 fixture imports already ran
+
+        with InstalledBrowser(shots) as browser:
+            receipt.evidence["browser"] = browser.receipt
+            page = notes_page(browser, 1440, 1000)
+            page.set_extra_http_headers({"X-QA-Actor": MEMBER})
+            step("actor: opening the app and the run as the first member")
+            open_app(page, fx, SHARED[0])
+            open_run(page, run)
+            wait_notes(page, "accepted rev #45")
+            expand(page)
+            expand_history(page)
+            receipt.check("actor.first_actor_loads_the_first_page", len(wait_history_rows(page, 20)) == 20,
+                          revision_rows(page)[:2])
+            reads_before = len(server_gets(fx, run))
+            history_before = len(server_gets(fx, run, "/history"))
+            posts_before = len(refresh_posts(access_entries(fx.access_log), run))
+
+            # The first actor's second page is issued and held: provably in flight under that identity.
+            step("actor: holding the first actor's second page")
+            held_first = fx.hold(history, times=1, max_seconds=120)
+            first_dispatched = click_load_more(page)
+            in_flight = held_first["started"].wait(15)
+            receipt.check("actor.first_actors_page_is_really_held_in_flight",
+                          first_dispatched and in_flight and held_first["hits"] == 1,
+                          {"dispatched": first_dispatched, "started": in_flight, "hits": held_first["hits"]})
+
+            # The signed-in person changes. Same workspace, same run, same role, same capabilities.
+            step("actor: switching the signed-in person to the second member")
+            start_state_sampling(page)
+            page.set_extra_http_headers({"X-QA-Actor": MEMBER_TWO})
+            click_topbar_refresh(page)
+            switched = wait_rail_actor(page, MEMBER_TWO)
+            receipt.check("actor.the_signed_in_actor_really_changed",
+                          switched["match"], switched)
+            switched_ui = history_ui(page)
+            receipt.check("actor.new_actor_starts_from_a_reset_panel_and_discards_the_old_list",
+                          switched_ui["rows"] == 0 and not switched_ui["open"], switched_ui)
+            frames = stop_state_sampling(page)
+            identity = f"tailscale:{MEMBER_TWO}"
+            for_new_actor = [frame for frame in frames if frame["rail"] == identity]
+            before_switch = [frame for frame in frames if frame["rail"] != identity]
+            nodes_before = {frame["node"] for frame in before_switch}
+            nodes_after = {frame["node"] for frame in for_new_actor}
+            receipt.check("actor.no_frame_shows_the_previous_actors_history_to_the_new_actor",
+                          bool(for_new_actor) and all(frame["rows"] <= 0 for frame in for_new_actor),
+                          {"frames_after_switch": len(for_new_actor),
+                           "rows_seen": sorted({frame["rows"] for frame in for_new_actor}),
+                           "frames_before_switch": len(before_switch),
+                           "note": "-1 means the remounted panel has no history disclosure yet; "
+                                   "any positive count would be the previous actor's list"})
+            receipt.check("actor.panel_was_remounted_for_the_new_actor_not_reused",
+                          bool(nodes_after) and not (nodes_after & nodes_before),
+                          {"nodes_before": sorted(nodes_before)[:3], "nodes_after": sorted(nodes_after)[:3]})
+            # wait_rail_actor proves the identity repaint and the remount, but the new scope's cached
+            # GET and its access-log append still need to land. Pump through the page (so Playwright
+            # keeps draining events) for a bounded window and record what was really seen. A count
+            # above the target is a real extra read: it fails here instead of being hidden or having
+            # the baseline reset.
+            target = reads_before + 1
+            samples: list[dict] = []
+            settle_end = time.monotonic() + 5
+            while time.monotonic() < settle_end and len(server_gets(fx, run)) < target:
+                page.wait_for_timeout(100)
+                samples.append({"elapsed_s": round(5 - max(0.0, settle_end - time.monotonic()), 2),
+                                "gets": len(server_gets(fx, run))})
+            at_target = len(server_gets(fx, run))
+            receipt.check("actor.the_fresh_read_landed_without_any_extra_read",
+                          at_target == target,
+                          {"before": reads_before, "target": target, "seen": at_target,
+                           "samples": samples[-5:]})
+            page.wait_for_timeout(1000)                 # any further read would show up in this window
+            after_switch = len(server_gets(fx, run))
+            receipt.check("actor.new_actor_issues_exactly_one_fresh_cached_read",
+                          after_switch == target,
+                          {"before": reads_before, "target": target, "after": after_switch})
+            history_at_switch = len(server_gets(fx, run, "/history"))
+            page.wait_for_timeout(1200)
+            receipt.check("actor.reset_does_not_eagerly_fetch_history",
+                          len(server_gets(fx, run, "/history")) == history_at_switch,
+                          {"at_switch": history_at_switch,
+                           "after": len(server_gets(fx, run, "/history"))})
+
+            # The remounted panel starts closed, and everything above was measured on it that way.
+            # From here the second user acts: opening the outer Notes disclosure is a real click, not
+            # an override of hidden CSS, and only then is the nested History opened by the normal flow.
+            was_closed = not panel_open(page)
+            opened = open_notes_panel(page)
+            receipt.check("actor.second_user_opens_the_notes_panel_and_it_is_really_open",
+                          opened, {"was_closed": was_closed, "panel_open": opened})
+
+            # The second actor loads its own page one, then holds its own page two.
+            step("actor: the second actor reads its own pages")
+            expand_history(page)
+            receipt.check("actor.second_user_reaches_the_history_disclosure",
+                          history_open(page), {"history_open": history_open(page)})
+            receipt.check("actor.second_actor_reads_its_own_first_page",
+                          len(wait_history_rows(page, 20)) == 20, revision_rows(page)[:2])
+            held_second = fx.hold(history, times=1, max_seconds=60)
+            second_dispatched = click_load_more(page)
+            second_in_flight = held_second["started"].wait(15)
+            while_held = history_ui(page)
+            receipt.check("actor.second_actors_own_read_is_busy",
+                          second_dispatched and second_in_flight and while_held["busy"] is True,
+                          {"dispatched": second_dispatched, "ui": while_held})
+
+            # The first actor's stale page lands now.
+            fx.release(held_first)
+            page.wait_for_timeout(2500)
+            during = history_ui(page)
+            receipt.check("actor.stale_page_from_the_other_actor_is_discarded",
+                          during["rows"] == 20, during)
+            receipt.check("actor.stale_response_cannot_clear_the_newer_busy_read",
+                          during["busy"] is True, during)
+            fx.release(held_second)
+            landed = wait_history_rows(page, 40)
+            receipt.check("actor.new_actors_own_page_still_lands_after_the_stale_one",
+                          len(landed) == 40 and landed[-1] == "#40", landed[-3:])
+            # The shot must prove what it claims: both disclosures really open, the first revision row
+            # really visible in this viewport, and the row text recorded as it was rendered.
+            first_row = page.locator(f"{REVISIONS}:first-child").first
+            first_row.wait_for(state="visible", timeout=5000)
+            open_state = {"panel_open": panel_open(page), "history_open": history_open(page),
+                          "first_row": revision_rows(page)[:1],
+                          "viewport": page.viewport_size}
+            receipt.check("actor.isolation_shot_has_both_disclosures_open_and_the_first_row_visible",
+                          open_state["panel_open"] and open_state["history_open"]
+                          and bool(open_state["first_row"]), open_state)
+            shots_index = [shot_panel(browser, page, "notes-actor-isolation-1440x1000.png",
+                                      width=1440, height=1000,
+                                      target=f"{REVISIONS}:first-child")]
+            receipt.check("actor.isolation_shot_really_shows_its_subject",
+                          shots_index[0]["labels_visible"] is True,
+                          {"labels_visible": shots_index[0]["labels_visible"],
+                           "focus": shots_index[0]["focus"], "first_row": revision_rows(page)[:1]})
+            page.close()
+
+            receipt.check("actor.members_never_queued_an_import",
+                          len(refresh_posts(access_entries(fx.access_log), run)) == posts_before == 0
+                          and len(fx.notes_jobs()) == jobs_before,
+                          {"posts": posts_before, "jobs_before": jobs_before,
+                           "jobs_after": len(fx.notes_jobs())})
+            receipt.check("actor.every_history_page_carried_a_cursor",
+                          all("after_revision" in parse_query(row)
+                              for row in server_gets(fx, run, "/history")),
+                          [parse_query(row) for row in server_gets(fx, run, "/history")][:4])
+            receipt.check("actor.no_unexpected_http_status",
+                          not bad_statuses(access_entries(fx.access_log)),
+                          bad_statuses(access_entries(fx.access_log))[:5])
+            receipt.check("actor.browser_talked_only_to_the_owned_loopback_origin",
+                          external_hosts(browser) == [], external_hosts(browser))
+            receipt.check("actor.no_browser_or_page_errors",
+                          not browser.page_errors and not browser.console_errors,
+                          {"page": browser.page_errors[:3], "console": browser.console_errors[:3]})
+            receipt.evidence.update({"read_counts": {"before_switch": reads_before,
+                                                     "after_switch": after_switch,
+                                                     "history_before": history_before,
+                                                     "history_at_switch": history_at_switch},
+                                     "held_first_released": held_first["released"],
+                                     "held_second_released": held_second["released"]})
+            retain_screenshots(receipt, shots_index)
+    return receipt
+
+
+def scenario_history(shots: Path) -> Receipt:
+    """Real cached paging: 61 revisions load to the end, 101 stop at the truthful panel cap."""
+    receipt = start_receipt("history")
+    with fixture("history", actor_login=MEMBER, receipt=receipt, workspaces=("shared",)) as fx:
+        receipt.evidence.update(fx.evidence())
+        run61, run100, run101 = fx.add_run("paging61"), fx.add_run("paging100"), fx.add_run("paging101")
+        step("history: importing 61 real revisions")
+        for index in range(1, 62):
+            fx.import_once("paging61", text=f"paged revision {index}")
+        step("history: importing 100 real revisions")
+        for index in range(1, 101):
+            fx.import_once("paging100", text=f"capped-at-one-hundred revision {index}")
+        step("history: importing 101 real revisions")
+        for index in range(1, 102):
+            fx.import_once("paging101", text=f"capped revision {index}")
+        step("history: all fixture revisions are in the workspace databases")
+        receipt.equal("history.real_revision_count_61", len(fx.revisions("paging61")), 61)
+        receipt.equal("history.real_revision_count_100", len(fx.revisions("paging100")), 100)
+        receipt.equal("history.real_revision_count_101", len(fx.revisions("paging101")), 101)
+        jobs_before = len(fx.notes_jobs())            # the fixture imports already ran
+        digest_before = {"paging61": fx.logs_digest("paging61"),
+                         "paging101": fx.logs_digest("paging101"),
+                         "notes": fx.notes_digest("paging61")}
+
+        with InstalledBrowser(shots) as browser:
+            receipt.evidence["browser"] = browser.receipt
+            page = notes_page(browser, 1440, 1000)
+            page.set_extra_http_headers({"X-QA-Actor": MEMBER})
+            step("history: opening the app on the 61-revision run")
+            open_app(page, fx, SHARED[0])
+            open_run(page, run61)
+            wait_notes(page, "accepted rev #61")
+            expand(page)
+
+            # Nothing is fetched until the user opens the disclosure.
+            receipt.check("history.nothing_is_fetched_while_collapsed",
+                          server_gets(fx, run61, "/history") == [], {})
+            collapsed_ui = history_ui(page)
+            receipt.check("history.collapsed_default_shows_no_revisions",
+                          collapsed_ui["present"] is True and collapsed_ui["open"] is False
+                          and collapsed_ui["rows"] == 0, collapsed_ui)
+            expand_history(page)
+            receipt.check("history.first_page_is_twenty_revisions",
+                          len(wait_history_rows(page, 20)) == 20, revision_rows(page)[:2])
+            step("history: first page landed, checking next/later wording")
+            first_page = history_ui(page)
+            receipt.check("history.load_more_says_next_not_older",
+                          bool(first_page["button"]) and "next" in first_page["button"].lower()
+                          and "older" not in first_page["button"].lower(), first_page["button"])
+
+            # Two clicks in one frame are one request: the guard is synchronous, not a state read.
+            step("history: dispatching two load-more clicks in one frame")
+            dispatched = load_more_same_frame(page, 2)
+            receipt.check("history.same_frame_double_click_was_dispatched", dispatched == 2, dispatched)
+            rows_40 = wait_history_rows(page, 40)
+            # The single extra GET is counted only once it has really landed, and it must then stay
+            # at exactly one: a second GET would be the duplicate this check forbids. Waiting through
+            # the page keeps Playwright's own events draining while the count settles.
+            settle_end = time.monotonic() + 5
+            while time.monotonic() < settle_end and len(server_gets(fx, run61, "/history")) < 2:
+                page.wait_for_timeout(150)
+            page.wait_for_timeout(1500)
+            double_gets = len(server_gets(fx, run61, "/history"))
+            receipt.check("history.same_frame_double_load_more_issues_one_request",
+                          double_gets == 2, {"requests": double_gets})
+            receipt.check("history.same_frame_double_click_did_not_duplicate_revisions",
+                          len(rows_40) == 40 and len(set(rows_40)) == 40 and rows_40[-1] == "#40",
+                          {"rows": len(rows_40), "unique": len(set(rows_40)), "last": rows_40[-3:]})
+
+            third = click_load_more(page)
+            rows_60 = wait_history_rows(page, 60)
+            receipt.check("history.third_page_appends",
+                          third and len(rows_60) == 60 and rows_60[-1] == "#60", rows_60[-3:])
+            fourth = click_load_more(page)
+            rows_61 = wait_history_rows(page, 61)
+            receipt.check("history.load_more_was_really_available_for_each_page",
+                          third and fourth, {"third": third, "fourth": fourth})
+            receipt.check("history.paging_reaches_all_61_revisions",
+                          len(rows_61) == 61 and rows_61[0] == "#1" and rows_61[-1] == "#61",
+                          {"rows": len(rows_61), "first": rows_61[:1], "last": rows_61[-1:]})
+            end_ui = history_ui(page)
+            receipt.check("history.short_final_page_hides_load_more",
+                          end_ui["button"] is None, end_ui["button"])
+            receipt.check("history.no_cap_message_below_the_cap",
+                          not any("later revisions exist" in note.lower() for note in end_ui["notes"]),
+                          end_ui["notes"])
+            cursors = [parse_query(row).get("after_revision") for row in server_gets(fx, run61, "/history")]
+            receipt.check("history.cursor_walk_is_ascending_and_complete",
+                          cursors == ["0", "20", "40", "60"], cursors)
+            shots_index = [shot_panel(browser, page, "notes-history-paged-61-1440x1000.png",
+                                      width=1440, height=1000, target=f"{REVISIONS}:first-child")]
+
+            # --- the panel cap, at exactly 100 known revisions and at 101
+            capped: dict[str, dict] = {}
+            for name, run_capped, total in (("exactly_100", run100, 100), ("more_than_100", run101, 101)):
+                step(f"history: paging the {name} run")
+                open_run(page, run_capped)
+                wait_notes(page, f"accepted rev #{total}")
+                expand(page)
+                expand_history(page)
+                receipt.check(f"history.{name}.first_page", len(wait_history_rows(page, 20)) == 20, [])
+                dispatches = []
+                for expected in (40, 60, 80, 100):
+                    dispatches.append(click_load_more(page))
+                    wait_history_rows(page, expected)
+                rows_capped = revision_rows(page)
+                ui_capped = history_ui(page)
+                requests = server_gets(fx, run_capped, "/history")
+                capped[name] = {"rows": len(rows_capped), "requests": len(requests), "ui": ui_capped,
+                                "dispatches": dispatches}
+                receipt.check(f"history.{name}.load_more_was_available_for_every_page",
+                              all(dispatches), dispatches)
+                receipt.check(f"history.{name}.cap_stops_at_one_hundred_revisions",
+                              len(rows_capped) == 100 and rows_capped[-1] == "#100" and rows_capped[0] == "#1",
+                              {"rows": len(rows_capped), "last": rows_capped[-1:]})
+                receipt.check(f"history.{name}.cap_used_exactly_five_bounded_pages",
+                              len(requests) == 5,
+                              {"requests": len(requests),
+                               "cursors": [parse_query(row).get("after_revision") for row in requests]})
+                receipt.check(f"history.{name}.cap_hides_load_more", ui_capped["button"] is None,
+                              ui_capped["button"])
+                cap_copy = [note for note in ui_capped["notes"] if "limited to" in note.lower()]
+                receipt.check(f"history.{name}.cap_copy_states_the_limit",
+                              bool(cap_copy) and "100" in cap_copy[0], cap_copy)
+                receipt.check(f"history.{name}.cap_copy_never_claims_more_revisions_exist",
+                              bool(cap_copy) and "may exist" in cap_copy[0].lower()
+                              and "later revisions exist" not in cap_copy[0].lower(), cap_copy)
+                held = len(server_gets(fx, run_capped, "/history"))
+                page.wait_for_timeout(2500)
+                receipt.check(f"history.{name}.cap_issues_no_sixth_request",
+                              len(server_gets(fx, run_capped, "/history")) == held,
+                              {"before": held, "after": len(server_gets(fx, run_capped, "/history"))})
+                shot_name = f"notes-history-capped-{name.replace('_', '-')}-1440x1000.png"
+                shots_index.append(shot_panel(browser, page, shot_name, width=1440, height=1000,
+                                              target=f"{REVISIONS}:first-child"))
+            receipt.check("history.exactly_100_known_revisions_leaves_existence_unproven",
+                          len(fx.revisions("paging100")) == 100
+                          and capped["exactly_100"]["rows"] == 100,
+                          {"server_rows": len(fx.revisions("paging100")),
+                           "shown": capped["exactly_100"]["rows"]})
+            receipt.check("history.101_real_revisions_are_beyond_the_cap_but_say_only_may_exist",
+                          len(fx.revisions("paging101")) == 101
+                          and capped["more_than_100"]["rows"] == 100
+                          and fx.revisions("paging101")[-1]["revision"] == 101,
+                          {"server_rows": len(fx.revisions("paging101")),
+                           "shown": capped["more_than_100"]["rows"],
+                           "unloaded_revision": fx.revisions("paging101")[-1]["revision"]})
+            page.close()
+
+            receipt.check("history.every_request_was_a_cached_get",
+                          not refresh_posts(access_entries(fx.access_log), run61)
+                          and not refresh_posts(access_entries(fx.access_log), run100)
+                          and not refresh_posts(access_entries(fx.access_log), run101)
+                          and len(fx.notes_jobs()) == jobs_before,
+                          {"jobs_before": jobs_before, "jobs_after": len(fx.notes_jobs())})
+            receipt.check("history.reading_never_touched_the_run_record",
+                          fx.logs_digest("paging61") == digest_before["paging61"]
+                          and fx.logs_digest("paging101") == digest_before["paging101"]
+                          and fx.notes_digest("paging61") == digest_before["notes"],
+                          {"paging61": digest_before["paging61"][:12]})
+            receipt.check("history.no_unexpected_http_status",
+                          not bad_statuses(access_entries(fx.access_log)),
+                          bad_statuses(access_entries(fx.access_log))[:5])
+            receipt.check("history.browser_talked_only_to_the_owned_loopback_origin",
+                          external_hosts(browser) == [], external_hosts(browser))
+            receipt.evidence.update({"cursors": cursors,
+                                     "capped_requests": {key: value["requests"] for key, value in capped.items()},
+                                     "capped_rows": {key: value["rows"] for key, value in capped.items()},
+                                     "cap_copy": {key: [note for note in value["ui"]["notes"]
+                                                        if "limited to" in note.lower()]
+                                                  for key, value in capped.items()}})
+            retain_screenshots(receipt, shots_index)
+    return receipt
+
+
+def scenario_budget(shots: Path) -> Receipt:
+    """A slow cached read near the deadline: automatic polling stops at the budget, not after it."""
+    receipt = start_receipt("budget")
+    with fixture("budget", actor_login=COORDINATOR, receipt=receipt, workspaces=("shared",)) as fx:
+        receipt.evidence.update(fx.evidence())
+        shared = fx.workspaces["shared"]
+        run = fx.add_run("budget")
+        for value in ("first complete value", "complete value that must survive the budget"):
+            fx.import_once("budget", text=value)          # a last complete value exists to preserve
+
+        with InstalledBrowser(shots) as browser:
+            receipt.evidence["browser"] = browser.receipt
+            page = notes_page(browser, 1366, 900)
+            page.set_extra_http_headers({"X-QA-Actor": COORDINATOR})
+            step("budget: opening the app and queueing one refresh")
+            open_app(page, fx, SHARED[0])
+            open_run(page, run)
+            wait_notes(page, "accepted rev #2")
+            expand(page)
+
+            # Scoped, test-only telemetry for the one cached read this scenario holds: Playwright's
+            # own public failure event. Nothing is inferred if it does not fire; the recorded string
+            # is reported verbatim rather than translated into a claim.
+            held_failures: list[dict] = []
+            clicked = time.time()
+            clicked_monotonic = time.monotonic()
+
+            def note_failure(request) -> None:
+                if urlsplit(request.url).path.endswith(f"/runs/{run}/notion/notes"):
+                    held_failures.append({"url": request.url.split("?")[0], "method": request.method,
+                                          "failure": str(request.failure),
+                                          "observed_wall": round(time.time() - clicked, 3),
+                                          "observed_monotonic": round(time.monotonic() - clicked_monotonic, 3)})
+
+            page.on("requestfailed", note_failure)
+
+            page.locator(f"{PANEL} .notion-owner-controls button").first.click()
+            wait_body_text(page, "Import queued as", timeout=15_000)
+            # Every timing claim in this scenario compares the panel's own clock with this runner's,
+            # so the two clocks are measured instead of assumed to agree.
+            page_ms = bounded_js(page, "() => Date.now()", label="budget.page_clock")
+            clock_skew = round(page_ms / 1000 - time.time(), 2)
+            receipt.check("budget.page_clock_agrees_with_the_runner_clock", abs(clock_skew) <= 2.0,
+                          {"skew_s": clock_skew})
+            receipt.check("budget.refresh_queued_one_job",
+                          len(fx.queued_notes_jobs(run)) == 1,
+                          {"queued": len(fx.queued_notes_jobs(run))})
+            # The intentional write is acknowledged first: the durable snapshot below is taken after
+            # it, so the later comparison is about reads and never about the job the click queued.
+            digest_after_write = fx.notes_digest("budget")
+            jobs_after_write = [row["state"] for row in fx.queued_notes_jobs(run)]
+            reads_before = len(fx.transport.read_calls)
+
+            # The lane never runs, so the job stays pending for the whole budget. A cached read that
+            # is issued near the deadline is held past it: the panel may not wait for it.
+            # A raw sleep would stop this process from draining Playwright's events, so the browser
+            # log's own timestamps for reads issued during the wait would all be stamped when the
+            # driver resumed - measuring that artifact instead of the panel's pacing. Waiting through
+            # the page keeps the recorded times the browser's real ones.
+            page.wait_for_timeout(52_000)
+            held = fx.hold(f"/v1/workspaces/{shared}/runs/{run}/notion/notes", times=1, max_seconds=120)
+            in_flight = held["started"].wait(20)
+            held_offset = round(time.time() - clicked, 2)
+            receipt.check("budget.a_cached_read_was_held_near_the_deadline", in_flight, {"offset": held_offset})
+
+            # The real scoped notice, waited for through Playwright so events keep draining. The
+            # budget edge is the notice's own appearance, never a sleep or a text helper's return.
+            notice = page.locator(f'{PANEL} p.notion-note[role="status"]',
+                                  has_text="Still pending after 60 seconds")
+            notice.first.wait_for(state="visible", timeout=NOTICE_WAIT_MS)
+            page.wait_for_timeout(500)                     # let the held read's failure event land
+            expired_offset = round(time.time() - clicked, 2)
+            notice_text = notice.first.inner_text()
+            released_before_notice = bool(held.get("released"))
+            receipt.check("budget.expiry_notice_is_the_real_scoped_one",
+                          notice.first.is_visible() and "neither cancelled nor failed" in notice_text.lower()
+                          and "check status" in notice_text.lower(), {"notice": notice_text[:220]})
+            receipt.check("budget.expiry_is_after_the_deadline_and_within_tolerance",
+                          59.0 <= expired_offset <= 66.0,
+                          {"expired_at": expired_offset, "budget_s": 60.0})
+            receipt.check("budget.the_notice_shows_while_the_held_read_is_unanswered",
+                          not released_before_notice, {"released_before_notice": released_before_notice})
+            abort_offsets = [row["observed_wall"] for row in held_failures]
+            receipt.check("budget.the_held_read_was_aborted_before_its_response",
+                          bool(abort_offsets) and min(abort_offsets) >= 59.0
+                          and max(abort_offsets) <= expired_offset + 1.0,
+                          {"failures": held_failures[:2],
+                           "note": "Playwright requestfailed for the held cached GET, recorded verbatim"})
+
+            # Measured order is part of the claim: the read is still unanswered when the panel shows
+            # the local stop, and the response is only released afterwards.
+            release_offset = round(time.time() - clicked, 2)
+            fx.release(held)
+
+            starts = [round(row["started_wall"] - clicked, 2) for row in browser_notes_gets(browser, run)]
+            poll_starts = [start for start in starts if start >= 0]
+            poll_origin = poll_starts[0] if poll_starts else 0.0
+            gaps = [round(b - a, 2) for a, b in zip(starts, starts[1:])]
+            receipt.check("budget.poll_kept_its_three_second_pacing",
+                          all(gap >= 2.8 for gap in gaps), gaps)
+            # The panel's own deadline starts when its poll loop starts, so the bound is measured from
+            # the first poll read, with half a second of timer tolerance.
+            receipt.check("budget.no_cached_read_began_at_or_after_the_polls_own_deadline",
+                          bool(poll_starts) and max(poll_starts) - poll_origin <= 60.5,
+                          {"poll_origin_offset": poll_origin, "last_start": max(poll_starts or [0]),
+                           "relative_starts": [round(start - poll_origin, 2) for start in poll_starts][-4:]})
+            receipt.check("budget.no_cached_read_began_after_the_expiry_was_shown",
+                          bool(poll_starts) and max(poll_starts) < expired_offset,
+                          {"last_read_at": max(poll_starts or [0]), "expired_at": expired_offset})
+            receipt.check("budget.automatic_work_stopped_within_tolerance_of_the_budget",
+                          expired_offset <= 66.0, {"expired_at": expired_offset})
+            receipt.check("budget.the_inflight_read_was_still_unanswered_at_expiry",
+                          held_offset < expired_offset < release_offset,
+                          {"held": held_offset, "expired": expired_offset, "released": release_offset})
+            receipt.check("budget.the_current_cached_text_is_preserved_at_expiry",
+                          "complete value that must survive the budget" in notes_body(page),
+                          notes_body(page)[:160])
+            receipt.check("budget.manual_check_status_is_offered_at_expiry",
+                          page.locator(f"{PANEL} .notion-owner-controls button",
+                                       has_text="Check status").first.is_enabled(), {})
+
+            # The queued import is untouched, the accepted text is intact and the provider is quiet.
+            receipt.check("budget.the_queued_job_is_still_pending_and_not_cancelled",
+                          [row["state"].lower() for row in fx.queued_notes_jobs(run)] == ["pending"],
+                          {"states": [row["state"] for row in fx.queued_notes_jobs(run)],
+                           "after_write": jobs_after_write})
+            receipt.check("budget.the_cached_record_is_unchanged_since_the_acknowledged_write",
+                          fx.notes_digest("budget") == digest_after_write,
+                          {"digest_after_write": digest_after_write[:16],
+                           "reads": len(server_gets(fx, run))})
+            receipt.check("budget.the_last_complete_text_is_still_shown",
+                          "complete value that must survive the budget" in notes_body(page),
+                          notes_body(page)[:180])
+            receipt.check("budget.polling_never_contacted_the_provider",
+                          len(fx.transport.read_calls) == reads_before,
+                          {"before": reads_before, "after": len(fx.transport.read_calls)})
+            shots_index = [shot_panel(browser, page, "notes-slow-get-budget-expired-1366x900.png",
+                                      width=1366, height=900)]
+
+            # The manual read still works after the budget, and it is still only a cached GET. The
+            # window opens only now: after the real notice, after the held read was aborted and after
+            # its response was released.
+            reads_stopped = len(server_gets(fx, run))
+            page.wait_for_timeout(4000)
+            receipt.check("budget.no_automatic_read_after_the_budget",
+                          len(server_gets(fx, run)) == reads_stopped,
+                          {"before": reads_stopped, "after": len(server_gets(fx, run))})
+            posts_before = len(refresh_posts(access_entries(fx.access_log), run))
+            page.locator(f"{PANEL} .notion-owner-controls button", has_text="Check status").first.click()
+            settle_end = time.monotonic() + 5
+            while time.monotonic() < settle_end and len(server_gets(fx, run)) < reads_stopped + 1:
+                page.wait_for_timeout(150)
+            page.wait_for_timeout(1000)                    # a second manual read would show up here
+            manual_gets = len(server_gets(fx, run))
+            receipt.check("budget.manual_check_status_reads_the_cache_once",
+                          manual_gets == reads_stopped + 1,
+                          {"before": reads_stopped, "after": manual_gets})
+            receipt.check("budget.manual_check_keeps_the_truthful_pending_state",
+                          notice.first.is_visible()
+                          and "neither cancelled nor failed" in notice.first.inner_text().lower(),
+                          {"notice": notice.first.inner_text()[:160],
+                           "job_state": [row["state"] for row in fx.queued_notes_jobs(run)]})
+            receipt.check("budget.manual_check_status_never_posts",
+                          len(refresh_posts(access_entries(fx.access_log), run)) == posts_before,
+                          {"before": posts_before,
+                           "after": len(refresh_posts(access_entries(fx.access_log), run))})
+            shots_index.append(shot_panel(browser, page, "notes-manual-check-after-budget-1366x900.png",
+                                          width=1366, height=900))
+            page.close()
+
+            receipt.check("budget.one_post_for_the_whole_scenario",
+                          len(refresh_posts(access_entries(fx.access_log), run)) == 1,
+                          {"posts": len(refresh_posts(access_entries(fx.access_log), run))})
+            receipt.check("budget.no_unexpected_http_status",
+                          not bad_statuses(access_entries(fx.access_log)),
+                          bad_statuses(access_entries(fx.access_log))[:5])
+            receipt.check("budget.browser_talked_only_to_the_owned_loopback_origin",
+                          external_hosts(browser) == [], external_hosts(browser))
+            receipt.evidence.update({"read_starts": starts, "read_gaps": gaps,
+                                     "held_offset": held_offset, "expired_at": expired_offset,
+                                     "release_offset": release_offset,
+                                     "notice_text": notice_text,
+                                     "held_read_failures": held_failures,
+                                     "held_read_aborted_at": min(abort_offsets) if abort_offsets else None,
+                                     "poll_origin_offset": poll_origin})
+            retain_screenshots(receipt, shots_index)
+    return receipt
+
+
 SCENARIOS = {"complete": scenario_complete, "attention": scenario_attention,
-             "refresh": scenario_refresh, "fences": scenario_fences}
+             "refresh": scenario_refresh, "fences": scenario_fences,
+             "actor": scenario_actor, "history": scenario_history, "budget": scenario_budget}
 
 
 def main(argv=None) -> int:
+    global BUNDLE, BACKUPS, VERBOSE
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--shots", default=str(DEFAULT_SHOTS))
     parser.add_argument("--only", action="append", choices=sorted(SCENARIOS))
+    parser.add_argument("--bundle", default=None,
+                        help="serve this built bundle instead of the repo dist (pre-fix probe runs)")
+    parser.add_argument("--backups", default=None,
+                        help="retain a real SQLite backup of every fixture database here")
+    parser.add_argument("--deadline", type=float, default=600.0,
+                        help="abort before starting a scenario once this many seconds have passed")
+    parser.add_argument("--verbose", action="store_true",
+                        help="print a flushed progress marker at each major step")
     args = parser.parse_args(argv)
+    if args.bundle:
+        BUNDLE = Path(args.bundle).resolve()
+    VERBOSE = bool(args.verbose)
+    if args.backups:
+        BACKUPS = Path(args.backups).resolve()
+        BACKUPS.mkdir(parents=True, exist_ok=True)
 
     shots_dir = Path(args.shots)
     shots_dir.mkdir(parents=True, exist_ok=True)
     started = time.time()
     sources_before = source_hashes()
     report = {"shots": str(shots_dir), "git": git_head(), "sources_before": sources_before,
-              "dist_index": (DIST / "index.html").is_file(), "scenarios": [],
+              "bundle": str(served_bundle()),
+              "bundle_is_repo_dist": served_bundle() == DIST,
+              "backups": str(BACKUPS) if BACKUPS else None,
+              "dist_index": (served_bundle() / "index.html").is_file(), "scenarios": [],
               "guards": {"own_pid": os.getpid(), "python": sys.executable, "cwd": os.getcwd(),
-                         "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "deadline_s": 600,
-                         "no_process_kill_code": True},
+                         "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                         "deadline_s": args.deadline,
+                         "no_process_kill_code": True,
+                         "os_exit_code": "recorded by the owned System.Diagnostics.Process guard, "
+                                         "not by this process"},
               "fixture_vs_live": {
                   "fixture": ["the provider adapter (FakeNotesTransport): offline, journals every call",
                               "the notion_mirror binding and notion_run_mirrors page maps",
@@ -1542,11 +2485,13 @@ def main(argv=None) -> int:
                               "the QA-only loopback shim (localhost auth smoke, not G3)"}}
     try:
         _assert_no_process_kill_code()
-        if not (DIST / "index.html").is_file():
-            raise QAError("built_gui_missing", {"dist": str(DIST)})
+        if not (served_bundle() / "index.html").is_file():
+            raise QAError("built_gui_missing", {"dist": str(served_bundle())})
         for name in (args.only or list(SCENARIOS)):
-            if time.time() - started > 600:
-                raise QAError("deadline_exceeded", {"seconds": round(time.time() - started, 1)})
+            if time.time() - started > args.deadline:
+                raise QAError("deadline_exceeded", {"seconds": round(time.time() - started, 1),
+                                                    "deadline": args.deadline})
+            step(f"scenario {name} starting at {round(time.time() - started, 1)}s")
             began = time.time()
             receipt = SCENARIOS[name](shots_dir)
             entry = receipt.as_dict()
@@ -1574,6 +2519,8 @@ def main(argv=None) -> int:
     report["sources_after"] = sources_after
     report["sources_unchanged"] = sources_before == sources_after
     report["real_provider_attempts"] = REAL_TRANSPORT_ATTEMPTS
+    report["retained_fixtures"] = sorted(
+        str(path) for path in (BACKUPS.glob("*") if BACKUPS else []))
     report["screenshots"] = [{"name": item.name, "bytes": item.stat().st_size, "size": png_size(item)}
                              for item in sorted(shots_dir.glob("*.png"))]
     browser_receipts = [item["evidence"]["browser"] for item in report["scenarios"]
@@ -1598,7 +2545,6 @@ def main(argv=None) -> int:
                                for item in report["scenarios"] for check in item["checks"]
                                if not check["ok"]]
     report["seconds"] = round(time.time() - started, 1)
-    report["exit_code_expected"] = 0 if not failures else 1
     report["result"] = "PASS" if not failures and "qa_error" not in report \
         and "unexpected_error" not in report and len(report["scenarios"]) == len(ran) \
         and profiles_removed and not own_leftovers and report["sources_unchanged"] \
