@@ -109,6 +109,25 @@ def test_concurrent_claim_has_exactly_one_winner(tmp_path):
     assert len([item for item in results if item is not None]) == 1
 
 
+def test_claim_clamps_the_initial_lease_to_the_absolute_deadline(tmp_path):
+    path, _, _, service = build(tmp_path)
+    tight = open_job(service, request_id="req-tight", deadline_at=(NOW + timedelta(seconds=10)).isoformat())
+    claim = service.claim(workspace_id=WS, actor_id=ACTOR, now=NOW)
+    assert claim is not None and claim.id == tight.id
+    leased_until = rows(path, "SELECT leased_until FROM member_stage_jobs WHERE id=?", (tight.id,))[0][0]
+    assert leased_until == (NOW + timedelta(seconds=10)).isoformat()
+    assert leased_until <= tight.deadline_at
+    roomy = open_job(service, request_id="req-roomy")
+    second = service.claim(workspace_id=WS, actor_id="member-b", now=NOW)
+    assert second is None
+    other = open_job(service, request_id="req-roomy", assignee_actor_id="member-b")
+    claimed_roomy = service.claim(workspace_id=WS, actor_id="member-b", now=NOW)
+    assert claimed_roomy is not None and claimed_roomy.id == other.id
+    leased = rows(path, "SELECT leased_until FROM member_stage_jobs WHERE id=?", (other.id,))[0][0]
+    assert leased == (NOW + timedelta(seconds=60)).isoformat() and leased <= other.deadline_at
+    assert rows(path, "SELECT COUNT(*) FROM member_stage_jobs WHERE leased_until>deadline_at") == [(0,)]
+    assert roomy.id != other.id
+
 def test_cross_actor_and_cross_workspace_are_refused_with_zero_writes(tmp_path):
     path, _, store, service = build(tmp_path)
     job = open_job(service)

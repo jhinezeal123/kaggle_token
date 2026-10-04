@@ -131,11 +131,8 @@ class MemberJobService:
                                        nonce=uuid.uuid4().hex, now=stamp, leased_until=upper)
         if job is None:
             return None
-        deadline = _parse(job.deadline_at)
-        if deadline < now + timedelta(seconds=self._lease_seconds):
-            job = self._store.renew(job.id, nonce=job.lease_nonce or "", now=stamp,
-                                    leased_until=iso(min(now + timedelta(seconds=self._lease_seconds), deadline)))
         return job
+
 
     def status(self, *, job_id: str, workspace_id: str, actor_id: str, nonce: str | None = None) -> dict:
         job = self._visible(job_id, workspace_id, actor_id)

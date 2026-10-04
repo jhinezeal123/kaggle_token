@@ -60,9 +60,10 @@ class SqliteMemberJobsStore:
             if row is None:
                 return None
             updated = connection.execute(
-                f"UPDATE {TABLE} SET state='claimed',lease_nonce=?,leased_until=?,updated_at=? "
+                f"UPDATE {TABLE} SET state='claimed',lease_nonce=?,updated_at=?,"
+                "leased_until=MIN(?,deadline_at) "
                 "WHERE id=? AND state='queued' AND deadline_at>?",
-                (nonce, leased_until, now, row["id"], now),
+                (nonce, now, leased_until, row["id"], now),
             )
             if updated.rowcount != 1:
                 return None
