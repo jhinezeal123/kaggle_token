@@ -2,6 +2,8 @@
 
 M1 implements durable SQLite storage and the single-app coordinator lifecycle. M2 adds the project-scoped CLI, immutable workload bundles, bounded local CPU execution, and the desktop workbench. The accepted target is in [ARCHITECTURE_PROPOSAL.md](docs/ARCHITECTURE_PROPOSAL.md); exact checkpoints and evidence are in [IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md).
 
+Operator runbook — setup, start/stop, status, accounts and policies, troubleshooting, and backup/restore (including what a backup does not contain): [docs/OPERATIONS.md](docs/OPERATIONS.md).
+
 ## Current behavior
 
 - SQLite catalog plus one generated database file per workspace; app-managed `PRAGMA user_version` migrations.
