@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 import ipaddress
+import json
 import os
 from pathlib import Path
 import re
@@ -7,12 +8,29 @@ from urllib.parse import urlsplit
 
 TAILSCALE_ACTOR_PREFIX = "tailscale:"
 TAILSCALE_LOGIN_MAX = 320
+RESERVED_AGENT_CLI_PROFILE = "codex-local"
 _LOGIN_BODY = re.compile(r"^[^\s,\x00-\x1f\x7f]+$")
 _DNS_HOST = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
+# Mirrors the request profile contract in application/research_service.py.
+_AGENT_CLI_PROFILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$")
+_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 
 
 def _has_control(value: str) -> bool:
     return any(character < " " or character == "\x7f" for character in value)
+
+
+def _agent_cli_argv(raw: str) -> tuple[str, ...]:
+    """Parse the configured argv vector. JSON only: never shell-split a command line."""
+    if not raw.strip():
+        return ()
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError("AGENT_CLI_ARGS must be a JSON array of strings") from exc
+    if not isinstance(parsed, list) or any(not isinstance(part, str) for part in parsed):
+        raise ValueError("AGENT_CLI_ARGS must be a JSON array of strings")
+    return tuple(parsed)
 
 
 def tailscale_actor_id(login: str) -> str:
@@ -116,6 +134,13 @@ class Settings:
     codex_reasoning_effort: str = "max"
     codex_max_minutes: int = 5
     codex_max_repairs: int = 0
+    agent_cli_enabled: bool = False
+    agent_cli_profile: str = "local-cli"
+    agent_cli_executable: str = ""
+    agent_cli_args: tuple[str, ...] = ()
+    agent_cli_env_passthrough: tuple[str, ...] = ()
+    agent_cli_max_minutes: int = 5
+    agent_cli_max_repairs: int = 0
     wandb_reader_enabled: bool = False
 
     def __post_init__(self):
@@ -167,6 +192,27 @@ class Settings:
             raise ValueError("Codex profile requires the owner-approved gpt-6-luna model at max reasoning effort")
         if type(self.codex_max_minutes) is not int or not 1<=self.codex_max_minutes<=120 or type(self.codex_max_repairs) is not int or not 0<=self.codex_max_repairs<=3:
             raise ValueError("Codex owner budget caps must be 1–120 minutes and 0–3 repairs")
+        if self.codex_cli_enabled and self.agent_cli_enabled:
+            raise ValueError("AGENT_CODEX_CLI_ENABLED and AGENT_CLI_ENABLED cannot both authorize a runtime")
+        if not isinstance(self.agent_cli_profile, str) or not _AGENT_CLI_PROFILE.fullmatch(self.agent_cli_profile):
+            raise ValueError("AGENT_CLI_PROFILE must be 1-120 characters of letters, digits, dot, dash or underscore")
+        if self.agent_cli_profile == RESERVED_AGENT_CLI_PROFILE:
+            raise ValueError("AGENT_CLI_PROFILE is reserved for the existing Codex composition")
+        if not isinstance(self.agent_cli_executable, str) or "\x00" in self.agent_cli_executable:
+            raise ValueError("AGENT_CLI_EXECUTABLE must be a string without NUL")
+        if self.agent_cli_enabled and not self.agent_cli_executable.strip():
+            raise ValueError("AGENT_CLI_ENABLED requires AGENT_CLI_EXECUTABLE")
+        if self.agent_cli_enabled and not Path(self.agent_cli_executable.strip()).expanduser().is_absolute():
+            raise ValueError("AGENT_CLI_EXECUTABLE must be an absolute path")
+        if not isinstance(self.agent_cli_args, tuple) or len(self.agent_cli_args) > 64 or any(
+                not isinstance(part, str) or "\x00" in part or len(part) > 4096 for part in self.agent_cli_args):
+            raise ValueError("AGENT_CLI_ARGS must be at most 64 NUL-free strings")
+        if not isinstance(self.agent_cli_env_passthrough, tuple) or any(
+                not isinstance(name, str) or not _ENV_NAME.fullmatch(name)
+                for name in self.agent_cli_env_passthrough):
+            raise ValueError("AGENT_CLI_ENV_PASSTHROUGH must be environment variable names")
+        if type(self.agent_cli_max_minutes) is not int or not 1<=self.agent_cli_max_minutes<=120 or type(self.agent_cli_max_repairs) is not int or not 0<=self.agent_cli_max_repairs<=3:
+            raise ValueError("Local agent CLI owner budget caps must be 1–120 minutes and 0–3 repairs")
 
     @classmethod
     def from_env(cls, *, project_root: Path | None = None):
@@ -207,5 +253,12 @@ class Settings:
             codex_reasoning_effort=env.get("AGENT_CODEX_REASONING_EFFORT", "max"),
             codex_max_minutes=int(env.get("AGENT_CODEX_MAX_MINUTES", "5")),
             codex_max_repairs=int(env.get("AGENT_CODEX_MAX_REPAIRS", "0")),
+            agent_cli_enabled=env.get("AGENT_CLI_ENABLED", "false").lower() == "true",
+            agent_cli_profile=env.get("AGENT_CLI_PROFILE", "local-cli").strip(),
+            agent_cli_executable=env.get("AGENT_CLI_EXECUTABLE", ""),
+            agent_cli_args=_agent_cli_argv(env.get("AGENT_CLI_ARGS", "")),
+            agent_cli_env_passthrough=tuple(x.strip() for x in env.get("AGENT_CLI_ENV_PASSTHROUGH", "").split(",") if x.strip()),
+            agent_cli_max_minutes=int(env.get("AGENT_CLI_MAX_MINUTES", "5")),
+            agent_cli_max_repairs=int(env.get("AGENT_CLI_MAX_REPAIRS", "0")),
             wandb_reader_enabled=env.get("AGENT_WANDB_READER_ENABLED", "false").lower() == "true",
         )

@@ -27,7 +27,7 @@ from agent_platform.application.tracking_service import TrackingService
 from agent_platform.application.notion_mirror import NotionMirrorService
 from agent_platform.application.notion_logs import NotionLogService
 from agent_platform.application.notion_notes import NotionNotesService
-from agent_platform.infrastructure.agent_runtime import CodexCliRuntime
+from agent_platform.infrastructure.agent_runtime import CodexCliRuntime, HeadlessCliRuntime
 from agent_platform.domain.events import DomainEvent
 from agent_platform.domain.enums import RunStatus
 from agent_platform.infrastructure.kaggle_account_inventory import LocalKaggleAccountInventory
@@ -150,6 +150,45 @@ def _codex_profile(settings, which=shutil.which, *, windows=os.name == "nt", mac
     if not executable:
         return None, None
     return CodexCliRuntime(executable, settings.codex_model, settings.codex_reasoning_effort), "codex-local"
+
+
+_CHILD_ENV_ALLOWLIST = ("PATH", "PATHEXT", "SystemRoot", "WINDIR", "SystemDrive", "TEMP", "TMP",
+                        "HOME", "USERPROFILE", "LANG", "LC_ALL")
+
+
+def _agent_cli_child_env(settings, environ=None):
+    """Only the platform basics plus coordinator-named passthrough variables reach a BYO child.
+
+    Ambient provider tokens and other secrets in the coordinator process are never inherited.
+    """
+    source = os.environ if environ is None else environ
+    env = {name: source[name] for name in _CHILD_ENV_ALLOWLIST if name in source}
+    env.update({name: source[name] for name in settings.agent_cli_env_passthrough if name in source})
+    return env
+
+
+def _headless_profile(settings, *, windows=os.name == "nt"):
+    """Resolve only the coordinator-configured native executable for the BYO CLI profile.
+
+    The executable path comes from configuration alone: it is never taken from an API
+    request, never resolved through PATH and never run through a shell.
+    """
+    if not settings.agent_cli_enabled:
+        return None, None
+    candidate = settings.agent_cli_executable.strip()
+    if not candidate or "\x00" in candidate:
+        return None, None
+    try:
+        executable = Path(candidate).expanduser()
+        if not executable.is_absolute():
+            return None, None
+        executable = executable.resolve(strict=True)
+    except (OSError, ValueError):
+        return None, None
+    if not executable.is_file() or (windows and executable.suffix.casefold() != ".exe"):
+        return None, None
+    runtime = HeadlessCliRuntime(str(executable), settings.agent_cli_args, env=_agent_cli_child_env(settings))
+    return runtime, settings.agent_cli_profile
 
 
 def build_kaggle_gate(project_root: Path, catalog_path: Path | None = None,
@@ -369,10 +408,17 @@ class Platform:
         workbench = WorkbenchStore(session)
         proposal_inputs=LocalResearchProposalInputs(self.catalog.data_dir/"research",
                                                    self.catalog.data_dir/"datasets")
-        codex_runtime,authorized_profile=_codex_profile(self.settings)
-        research = ResearchService(workspace_id, workbench, self.catalog.data_dir / "research",codex_runtime,
-                                   authorized_profile=authorized_profile,max_minutes_cap=self.settings.codex_max_minutes,
-                                   max_repair_cap=self.settings.codex_max_repairs,proposal_inputs=proposal_inputs)
+        # The resolver is always consulted, exactly as before: it decides for itself whether the
+        # Codex profile is enabled and returns (None, None) when it is not. The BYO CLI profile is
+        # only composed when that first resolver produced no authorized runtime.
+        runtime,authorized_profile=_codex_profile(self.settings)
+        max_minutes_cap,max_repair_cap=self.settings.codex_max_minutes,self.settings.codex_max_repairs
+        if runtime is None:
+            runtime,authorized_profile=_headless_profile(self.settings)
+            max_minutes_cap,max_repair_cap=self.settings.agent_cli_max_minutes,self.settings.agent_cli_max_repairs
+        research = ResearchService(workspace_id, workbench, self.catalog.data_dir / "research",runtime,
+                                   authorized_profile=authorized_profile,max_minutes_cap=max_minutes_cap,
+                                   max_repair_cap=max_repair_cap,proposal_inputs=proposal_inputs)
         bundles = LocalBundleStore(self.project_root, self.catalog.data_dir / "artifacts",proposal_inputs)
         execution = RunExecutionService(run_repo, jobs, events, session, workbench, bundles, self.notebook_env,
                                         proposal_validator=research, launch_access=self.launch_access)

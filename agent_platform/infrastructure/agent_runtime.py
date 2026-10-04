@@ -23,10 +23,18 @@ from agent_platform.ports.research_outputs import (ResearchOutputValidationError
 class HeadlessCliRuntime:
     """Run a configured executable with a bounded JSON request/response contract."""
 
-    def __init__(self, executable: str, args: tuple[str, ...] = (), *, output_limit: int = 3_000_000):
+    def __init__(self, executable: str, args: tuple[str, ...] = (), *, env: dict[str, str] | None = None,
+                 output_limit: int = 3_000_000):
         if not executable or any("\x00" in part for part in (executable, *args)):
             raise ValueError("Agent executable configuration is invalid")
+        if env is not None and (not isinstance(env, dict) or any(
+                not isinstance(name, str) or not isinstance(value, str) or "\x00" in name or "\x00" in value
+                for name, value in env.items())):
+            raise ValueError("Agent executable environment is invalid")
         self.executable, self.args, self.output_limit = executable, args, output_limit
+        # Only an explicitly supplied mapping replaces the inherited environment; the
+        # default keeps the previous inherit-everything behaviour for existing callers.
+        self.env = dict(env) if env is not None else None
 
     def run(self, request: RuntimeRequest, progress: Callable[[RuntimeProgress], None], cancelled: Callable[[], bool]) -> RuntimeResult:
         if cancelled(): raise RuntimeCancelled("Agent request cancelled before start")
@@ -38,7 +46,7 @@ class HeadlessCliRuntime:
         options={"start_new_session":os.name!="nt"}
         if os.name=="nt":options["creationflags"]=getattr(subprocess,"CREATE_NEW_PROCESS_GROUP",0)
         proc=subprocess.Popen([self.executable,*self.args],cwd=request.workdir,stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,stderr=subprocess.PIPE,shell=False,**options)
+            stdout=subprocess.PIPE,stderr=subprocess.PIPE,shell=False,env=self.env,**options)
         output_limit=min(self.output_limit,request.max_output_bytes)
         overflow=Event();outputs={"stdout":bytearray(),"stderr":bytearray()}
         def drain(name,stream):

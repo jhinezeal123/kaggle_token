@@ -480,7 +480,8 @@ def create_app(*, platform=None, settings=None, github_identity=None):
                        who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who, write=True)
         profile = body.agent_profile.strip()
-        runtime_kind = body.runtime_kind or ("cli" if profile == "codex-local" else "")
+        runtime_kind = body.runtime_kind or (
+            "cli" if profile == "codex-local" or rt.research.selects_authorized_runtime(profile, "cli") else "")
         if rt.research.selects_authorized_runtime(profile, runtime_kind):
             require_shared_credential_owner(request.app.state.platform, who)
         result=rt.research.submit(who.id, body.text, body.task_kind, profile,
@@ -938,10 +939,13 @@ def create_app(*, platform=None, settings=None, github_identity=None):
     @app.post("/v1/workspaces/{workspace_id}/commands", status_code=202)
     def command(workspace_id: str, body: AskCreate, request: Request, who: Actor = Depends(actor)):
         rt, _ = scoped(request, workspace_id, who, write=True)
-        if rt.research.selects_authorized_runtime(body.agent_profile, body.runtime_kind):
+        profile = body.agent_profile.strip()
+        runtime_kind = body.runtime_kind or (
+            "cli" if profile == "codex-local" or rt.research.selects_authorized_runtime(profile, "cli") else "")
+        if rt.research.selects_authorized_runtime(profile, runtime_kind):
             require_shared_credential_owner(request.app.state.platform, who)
-        return rt.research.submit(who.id, body.text, body.task_kind, body.agent_profile,
-            runtime_kind=body.runtime_kind, endpoint=body.endpoint, credential_env=body.credential_env,
+        return rt.research.submit(who.id, body.text, body.task_kind, profile,
+            runtime_kind=runtime_kind, endpoint=body.endpoint, credential_env=body.credential_env,
             budget=body.budget, autonomy=body.autonomy, baseline_id=body.baseline_id,
             data_spec=body.data_spec, evaluation=body.evaluation)
 
