@@ -59,17 +59,25 @@ means a local executable resolved, not that the profile logged in or answered.
 
 The request form offers exactly two choices beside the task type and budget: *Save request only*
 (available to every workspace writer, sends `agent_profile`/`runtime_kind` empty) and *Use
-coordinator agent · \<profile\>* (only when the descriptor resolved a profile and this actor is the
-coordinator owner). The budget field's maximum is the descriptor's real `max_minutes`, an over-cap
-entry is refused inline instead of being rewritten, and a non-owner never posts the shared profile,
-so the coordinator-owner guard answers `403` only for hand-made calls. Switching that choice and
-the task type never touches the typed draft or budget.
+coordinator agent · \<profile\>* (only when the descriptor resolved a local `cli` profile and this
+actor is the coordinator owner). The budget field's maximum is the descriptor's real `max_minutes`
+and it takes whole minutes only; an over-cap or fractional entry is refused inline instead of being
+rewritten, and a non-owner never posts the shared profile, so the coordinator-owner guard answers
+`403` only for hand-made calls.
+
+The choice is fenced like the descriptor itself. A save whose response lands after the descriptor,
+the Save/Shared selection, the task kind, the budget, the actor or the workspace changed --
+including moving that selection away and back -- still publishes the row the server persisted, but
+it does not clear the typed draft and does not write a success notice for a runtime the user no
+longer has selected. A descriptor read that fails withdraws shared use until a read succeeds again:
+a previously configured descriptor in memory is never treated as standing authority.
 
 Operator note: a browser keeps one idempotency key per unsent intent for the page lifetime only —
 up to 12 unsent intents per actor and workspace, 24 per page. Unknown intents are never evicted; at
-the bound a new distinct intent is refused with a retry hint while a known one can still be
-retried. Reloading the page forgets those keys, so a request retried after a reload is a new
-intent: that is an honest limit, not reload continuity.
+the bound a new distinct intent is refused with a hint to review the saved requests and retry an
+existing exact intent, while every known intent keeps working. Those keys do not survive a page
+reload, so an intent retried after a reload is a new save. That is the honest limit of a
+page-lifetime map, not a way to clear intents.
 
 See also [RUNTIME_AND_INTEGRATIONS.md](RUNTIME_AND_INTEGRATIONS.md) and
 [TAILSCALE_ACCESS.md](TAILSCALE_ACCESS.md). No live vendor CLI was executed here: the exercised

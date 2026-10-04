@@ -310,11 +310,22 @@ class WorkspaceRuntime:
 
 
 class _WorkspaceEvents:
+    """Durable per-workspace event log writer, and nothing else.
+
+    Composing a workspace runtime here would resolve the coordinator's agent runtime, open every
+    store in the workspace and build the research service as a side effect of a domain event --
+    including before the coordinator has taken its one runtime decision. Publishing needs the
+    workspace's own event log, which `catalog.workspace_path` already creates and migrates.
+    """
+
     def __init__(self, platform):
         self.platform = platform
 
     def publish(self, event: DomainEvent):
-        return self.platform.workspace(event.workspace_id).events.publish(event)
+        platform = self.platform
+        session = SQLiteSession(platform.catalog.workspace_path(event.workspace_id), event.workspace_id,
+                                busy_timeout_ms=platform.settings.busy_timeout_ms)
+        return EventStore(session).publish(event)
 
 
 class Platform:
@@ -326,8 +337,9 @@ class Platform:
         self.coordinator_lock = CoordinatorLock(self.catalog.data_dir / "coordinator.lock")
         self.workspaces = WorkspaceService(self.catalog, _WorkspaceEvents(self))
         self._initialized = False
-        # One runtime decision for this coordinator, memoized on first use and forced at served
-        # startup: every workspace and /v1/me reuse exactly this choice instead of re-resolving.
+        # One runtime decision for this coordinator, resolved at most once: whichever comes first
+        # -- the served startup freeze or a workspace composed before it -- decides, and every later
+        # workspace and /v1/me reuse that exact immutable object instead of re-resolving.
         self._agent_runtime_decision: AgentRuntimeDecision | None = None
         self._agent_runtime_lock = Lock()
         project_root = Path(__file__).resolve().parents[2]
@@ -442,18 +454,16 @@ class Platform:
     def freeze_agent_runtime(self) -> AgentRuntimeDecision:
         """Coordinator startup: take the one runtime decision every later call reuses.
 
-        Only a workspace composed before startup (possible outside the served app, e.g. a unit
-        fixture creating a workspace first) can have used a provisional resolution; startup
-        replaces it, and from then on the process never consults a resolver again.
+        Idempotent and resolve-at-most-once. A workspace composed before startup (a fixture, a CLI
+        bootstrap, any pre-serve use) has already taken the decision; startup reuses that exact
+        immutable object rather than consulting a resolver again, so an already-composed workspace
+        and `/v1/me` can never disagree about the runtime or the caps it enforces.
         """
-        decision = resolve_agent_runtime(self.settings)
-        with self._agent_runtime_lock:
-            self._agent_runtime_decision = decision
-        return decision
+        return self.agent_runtime
 
     @property
     def agent_runtime(self) -> AgentRuntimeDecision:
-        """The frozen decision, resolved on first use when startup has not run yet."""
+        """The one decision, resolved under the lock at most once for the whole process."""
         decision = self._agent_runtime_decision
         if decision is None:
             with self._agent_runtime_lock:
@@ -464,8 +474,22 @@ class Platform:
         return decision
 
     def agent_runtime_descriptor(self) -> dict:
-        """Plain allowlisted projection for `/v1/me`; owner_allowed is added by the API layer."""
-        decision = self.agent_runtime
+        """Plain allowlisted projection for `/v1/me`; owner_allowed is added by the API layer.
+
+        A read path only: it projects the decision this process already captured and never
+        resolves, probes, stats or composes anything. A coordinator that has not taken its decision
+        (no startup, no workspace composed) reports the honest unconfigured state with the
+        configured policy caps; a served coordinator freezes the decision before it serves, so this
+        branch cannot describe a running one.
+        """
+        decision = self._agent_runtime_decision
+        if decision is None:
+            return {"profile": None, "kind": None, "configured": False,
+                    "max_minutes": int(self.settings.codex_max_minutes),
+                    "max_repairs": int(self.settings.codex_max_repairs),
+                    "unavailable_reason": "not_resolved"
+                    if (self.settings.codex_cli_enabled or self.settings.agent_cli_enabled)
+                    else "disabled"}
         return {"profile": decision.profile, "kind": decision.kind,
                 "configured": decision.runtime is not None,
                 "max_minutes": decision.max_minutes, "max_repairs": decision.max_repairs,
@@ -482,7 +506,7 @@ class Platform:
         workbench = WorkbenchStore(session)
         proposal_inputs=LocalResearchProposalInputs(self.catalog.data_dir/"research",
                                                    self.catalog.data_dir/"datasets")
-        # One decision for the whole coordinator, frozen at startup: the resolvers are not
+        # One decision for the whole coordinator, resolved at most once: the resolvers are not
         # consulted again per workspace, so every research service shares one runtime instance and
         # one pair of owner-configured caps.
         decision=self.agent_runtime

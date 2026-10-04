@@ -54,9 +54,14 @@ REFUSAL = ".ask-form .alert.warning"
 NOTICE = ".alert.success"
 ERROR = ".alert.error"
 PILL = ".setting-line"
+# Every path this change touches, not only the production sources: the guard pins the tests and
+# the operator note too, so a run cannot pass against a different test than the one it reports.
 PINNED_SOURCES = ("agent_platform/apps/api/main.py", "agent_platform/apps/bootstrap.py",
                   "agent_platform/frontend/src/App.tsx", "agent_platform/frontend/src/api.ts",
-                  "agent_platform/frontend/src/styles.css")
+                  "agent_platform/frontend/src/styles.css",
+                  "agent_platform/tests/test_me_runtime_descriptor.py",
+                  "agent_platform/tests/desktop_qa_agent_profile.py",
+                  "agent_platform/docs/BYO_AGENT_CLI.md")
 
 
 # -------------------------------------------------------------------------------------- fixture
@@ -171,7 +176,8 @@ class AgentFixture:
                         "status": payload.get("status"), "agent_profile": payload.get("agent_profile"),
                         "runtime_kind": payload.get("runtime_kind"),
                         "required_action": payload.get("required_action"),
-                        "missing_items": payload.get("missing_items")})
+                        "missing_items": payload.get("missing_items"),
+                        "text": payload.get("text")})
         return out
 
     def runs(self, workspace_id: str) -> list[dict]:
@@ -283,6 +289,13 @@ def submit(page, *, text: str, minutes: int, choice: str = "save") -> None:
     page.click(SUBMIT)
 
 
+def reopen_requests(page) -> None:
+    """Returning to the Experiments section collapses the requests box: open it and wait for the form."""
+    if page.locator(".requests-box").get_attribute("open") is None:
+        page.locator(".requests-box summary").click()
+    page.locator("#ask").wait_for(timeout=20000)
+
+
 def wait_text(page, selector: str, needle: str, timeout: float = 15000) -> str:
     deadline = time.monotonic() + timeout / 1000
     text = ""
@@ -350,6 +363,22 @@ def server_statuses(receipt: Receipt, fx: AgentFixture, prefix: str, *, allowed:
 
 def receipts_rows(fx: AgentFixture) -> list[dict]:
     return _receipt_lines(fx.receipts)
+
+
+def raw_pins(paths=PINNED_SOURCES) -> dict:
+    """Raw file facts for every pinned path: byte size, line endings and sha256 of the exact bytes."""
+    import hashlib
+    facts = {}
+    for name in paths:
+        data = (ROOT / name).read_bytes()
+        facts[name] = {"bytes": len(data), "lf": data.count(10), "cr": data.count(13),
+                       "sha256": hashlib.sha256(data).hexdigest()}
+    return facts
+
+
+def health_url(fx: AgentFixture, workspace_id: str) -> str:
+    """The exact coordinator-owner-only read the Settings health panel makes."""
+    return f"{fx.origin}/v1/workspaces/{workspace_id}/health"
 
 
 def browser_profile_dirs() -> set[str]:
@@ -613,14 +642,24 @@ def scenario_member_and_viewer(shots: Path) -> Receipt:
             receipt.equal("owner_viewer_option_still_enabled",
                           option_disabled(owner, f"{AGENT_SELECT} option[value=shared]"), False)
             layout_checks(receipt, viewer, "viewer")
-            # The workspace health read is coordinator-owner only, so a non-owner Settings visit
-            # earns exactly that one 403 -- and nothing else may error in either page.
-            receipt.check("non_owner_console_only_owner_only_health",
+            # The Settings health panel reads the coordinator-owner-only workspace health route, so
+            # each non-owner Settings visit earns exactly that one 403 and nothing else in either
+            # page may log an error. The assertion names the exact route, not any 403.
+            expected_health = health_url(fx, fx.workspaces["shared"])
+            receipt.check("non_owner_console_only_the_owner_only_health_route",
                           len(non_owner_console) == 2
-                          and all("403" in item["text"] and item["url"].endswith("/health")
-                                  for item in non_owner_console), non_owner_console)
+                          and all(item["url"] == expected_health and "403" in item["text"]
+                                  for item in non_owner_console),
+                          {"expected": expected_health, "console": non_owner_console})
             receipt.check("no_page_errors", browser.page_errors == [], browser.page_errors[:4])
-            server_statuses(receipt, fx, "member_viewer", allowed=(("/health", 403),))
+            health_path = f"/v1/workspaces/{fx.workspaces['shared']}/health"
+            receipt.equal("non_owner_health_403_is_the_only_allowed_status",
+                          [entry["path"] for entry in bad_statuses(
+                              access_entries(fx.access_log),
+                              allowed=((f"/v1/workspaces/{fx.workspaces['shared']}/health", 403),))], [])
+            receipt.equal("non_owner_health_reads_are_two",
+                          len([entry for entry in access_entries(fx.access_log)
+                               if entry["path"] == health_path]), 2)
             receipt.equal("no_external_hosts", external_hosts(browser), [])
 
             shared = {"text": "shared attempt", "task_kind": "EDA", "agent_profile": "team-cli",
@@ -715,10 +754,20 @@ def scenario_descriptor_states(shots: Path) -> Receipt:
     return receipt
 
 
+def wait_posts(posts: list, count: int, timeout: float = 8000) -> list:
+    """Wait until this page has really sent `count` request saves, then hand back what it sent."""
+    deadline = time.monotonic() + timeout / 1000
+    while time.monotonic() < deadline and len(posts) < count:
+        time.sleep(0.1)
+    return list(posts)
+
+
 def scenario_stale_response_fence(shots: Path) -> Receipt:
-    """A response that lands after the descriptor or the scope moved must not relabel or clear."""
+    """A response held across a descriptor, selection, identity or scope move must not relabel."""
     receipt = start("stale_fence")
     draft = "late response draft that must survive"
+    selection_draft = "held selection draft that must survive"
+    identity_calls = {"held": 0}
     with fixture("stale-fence", receipt=receipt,
                  overrides={"agent_cli_max_minutes": 7, "agent_cli_max_repairs": 1}) as fx:
         receipt.evidence["fixture"] = fx.evidence()
@@ -818,6 +867,115 @@ def scenario_stale_response_fence(shots: Path) -> Receipt:
                 page.locator(".requests-box summary").click()
             receipt.check("row_visible_after_reload",
                           dq.appears(page, ".request-row", has_text="scope fence draft"))
+
+            # --- the selection fence: the descriptor never moves, only the user's own choice does ---
+            # A save held server-side while the user moves Save -> Shared keeps its row but must not
+            # clear the draft or announce the profile the *old* selection used.
+            page.fill("#ask", selection_draft)
+            page.fill(MINUTES_INPUT, "4")
+            select_agent(page, "save")
+            fx.app.delays[f"/v1/workspaces/{fx.workspaces['shared']}/requests"] = 2.5
+            page.click(SUBMIT)
+            seen = wait_posts(posts, 4)
+            page.wait_for_timeout(300)
+            select_agent(page, "shared")
+            shared_hint = wait_text(page, HINT, "Uses team-cli", timeout=5000)
+            receipt.check("selection_moved_to_shared_while_save_held", "Uses team-cli" in shared_hint,
+                          shared_hint)
+            page.wait_for_timeout(2600)
+            fx.app.delays = {}
+            receipt.equal("held_neutral_posted_the_neutral_body",
+                          (seen[3]["body"]["agent_profile"], seen[3]["body"]["runtime_kind"]), ("", ""))
+            receipt.check("held_neutral_kept_its_own_key", bool(seen[3]["key"]), seen[3]["key"])
+            receipt.equal("held_neutral_kept_the_draft", page.input_value("#ask"), selection_draft)
+            receipt.equal("held_neutral_wrote_no_notice", page.locator(NOTICE).count(), 0)
+            receipt.equal("held_neutral_row_persisted", len(fx.requests(fx.workspaces["shared"])), 4)
+            receipt.check("held_neutral_row_is_in_the_list",
+                          dq.appears(page, ".request-row", has_text=selection_draft))
+
+            # The opposite direction, including moving away and back before the response lands: the
+            # epoch moves twice, so the held response still may not clear the draft or relabel.
+            page.fill("#ask", selection_draft)
+            select_agent(page, "shared")
+            fx.app.delays[f"/v1/workspaces/{fx.workspaces['shared']}/requests"] = 2.5
+            page.click(SUBMIT)
+            seen = wait_posts(posts, 5)
+            page.wait_for_timeout(300)
+            select_agent(page, "save")
+            select_agent(page, "shared")
+            page.wait_for_timeout(2600)
+            fx.app.delays = {}
+            receipt.equal("held_shared_posted_the_shared_body",
+                          (seen[4]["body"]["agent_profile"], seen[4]["body"]["runtime_kind"]),
+                          ("team-cli", "cli"))
+            receipt.check("held_shared_key_differs_from_the_neutral_one",
+                          seen[4]["key"] and seen[4]["key"] != seen[3]["key"],
+                          [seen[3]["key"], seen[4]["key"]])
+            receipt.equal("held_shared_kept_the_draft", page.input_value("#ask"), selection_draft)
+            receipt.equal("held_shared_wrote_no_notice", page.locator(NOTICE).count(), 0)
+            receipt.equal("held_shared_row_persisted", len(fx.requests(fx.workspaces["shared"])), 5)
+            stored = fx.requests(fx.workspaces["shared"])
+            receipt.equal("stored_profiles_are_the_posted_ones",
+                          [(row["text"], row["agent_profile"], row["key"]) for row in stored[-2:]],
+                          [(selection_draft, "", seen[3]["key"]),
+                           (selection_draft, "team-cli", seen[4]["key"])])
+            for size in SIZES:
+                shot(browser, receipt, page, "selection-fence", size)
+            layout_checks(receipt, page, "selection_fence")
+
+            # --- the identity read: held, single-flighted, and failing closed ---
+            identity_calls["held"] = 0
+
+            def counted_identity(route):
+                identity_calls["held"] += 1
+                route.continue_()
+
+            page.route("**/v1/me", counted_identity)
+            refresh_button = ".top-actions button"
+            fx.app.delays["/v1/me"] = 1.6                              # one held identity read
+            page.locator(refresh_button).first.click()
+            page.wait_for_timeout(300)
+            receipt.equal("refresh_button_held_during_identity_read",
+                          page.locator(refresh_button).first.is_disabled(), True)
+            # Force the activation the disabled attribute would swallow, so this proves the in-flight
+            # guard itself and not only the attribute: it still must not open a second /v1/me.
+            page.evaluate("""() => { const b = document.querySelector('.top-actions button');
+                                     b.disabled = false; b.click(); }""")
+            page.wait_for_timeout(2200)
+            fx.app.delays = {}
+            receipt.equal("held_identity_read_is_single_flight", identity_calls["held"], 1)
+            receipt.equal("descriptor_still_readable_after_held_identity",
+                          page.locator(f"{AGENT_SELECT} option").count(), 2)
+
+            # A descriptor read that fails withdraws shared use at once, even though the previous
+            # identity object in memory still carries a configured descriptor.
+            page.unroute("**/v1/me")
+
+            def failed_descriptor(route):
+                route.fulfill(status=503, json={"error": "QA injected descriptor failure"})
+
+            page.route("**/v1/me", failed_descriptor)
+            page.locator(".top-actions button").first.click()
+            failed_hint = wait_text(page, HINT, "could not be read", timeout=8000)
+            receipt.check("failed_descriptor_withdraws_shared_use",
+                          "could not be read" in failed_hint, failed_hint)
+            receipt.equal("failed_descriptor_removes_the_shared_option",
+                          page.locator(f"{AGENT_SELECT} option[value=shared]").count(), 0)
+            goto_section(page, "Settings")
+            receipt.equal("failed_descriptor_pill", pill_text(page),
+                          "Agent profile\nDescriptor unavailable · refresh")
+            goto_section(page, "Experiments")
+            reopen_requests(page)
+            page.fill("#ask", "neutral while the descriptor is unreadable")
+            receipt.check("failed_descriptor_still_allows_a_neutral_save",
+                          page.locator(SUBMIT).is_enabled())
+            for size in SIZES:
+                shot(browser, receipt, page, "descriptor-failure", size)
+            page.unroute("**/v1/me")
+            page.locator(".top-actions button").first.click()
+            page.wait_for_timeout(600)
+            receipt.equal("descriptor_recovers_after_a_successful_read",
+                          page.locator(f"{AGENT_SELECT} option").count(), 2)
             receipt.check("no_page_errors", browser.page_errors == [], browser.page_errors[:4])
     return receipt
 
@@ -889,6 +1047,7 @@ def main(argv=None) -> int:
     report = {"shots": str(shots_dir), "git": git_head(), "sources": source_hashes(),
               "pins": {name: (sha256_file(ROOT / name) if (ROOT / name).is_file() else "MISSING")
                        for name in PINNED_SOURCES},
+              "pin_facts": raw_pins(),
               "dist": {str(path.relative_to(DIST)): sha256_file(path)
                        for path in sorted(DIST.rglob("*")) if path.is_file()},
               "scenarios": []}
