@@ -3,6 +3,16 @@
 The gate contains no credential. Its file and one-use reservation live under
 the ignored runtime directory; the credential remains in the existing
 account-specific token file.
+
+Two separate documents share this one gate, each with its own purpose, its own
+allowance and its own reservation counter:
+
+* ``kaggle-smoke-policy.json`` + ``kaggle-smoke-reservations/``: the G1 private
+  synthetic CPU smoke, unchanged;
+* ``kaggle-custom-policy.json`` + ``kaggle-custom-reservations/``: an explicit
+  owner allowance for owner-declared ``project.*`` module contracts with one
+  pinned real input file and offline wheels, private CPU only. It is saved
+  disabled, so an unconfigured machine can never infer a custom launch.
 """
 from __future__ import annotations
 
@@ -12,6 +22,8 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from agent_platform.ports.research_outputs import module_contract_sha256
 
 
 def safe_identity(value: Any) -> bool:
@@ -38,6 +50,82 @@ def policy_is_valid(value: Any) -> bool:
             and value.get("allowed_competitions") == [] and value.get("allowed_datasets") == [])
 
 
+CUSTOM_POLICY_NAME = "kaggle-custom-policy.json"
+CUSTOM_RESERVATIONS_NAME = "kaggle-custom-reservations"
+CUSTOM_POLICY_VERSION = 1
+# The custom allowance reuses the existing private-package transfer limit and the
+# bundle's own local bounds; it never raises one of them.
+CUSTOM_MAX_PACKAGE_BYTES = 22_000_000
+CUSTOM_MAX_INPUT_BYTES = 20_000_000
+CUSTOM_MAX_OUTPUT_BYTES = 8_000_000
+CUSTOM_MAX_RUNTIME_SECONDS = 1800
+CUSTOM_MAX_RUNS = 3
+CUSTOM_POLICY_KEYS = (
+    "version", "enabled", "launch_authorized", "account_ref", "username", "private",
+    "accelerator", "data_scope", "target_python", "allowed_recipes", "max_runs",
+    "max_runtime_seconds", "max_package_bytes", "max_input_bytes", "max_output_bytes",
+    "allowed_competitions", "allowed_datasets",
+)
+_CUSTOM_RECIPE = re.compile(r"project\.[a-z][a-z0-9_]{0,47}\Z")
+_CUSTOM_DIGEST = re.compile(r"[a-f0-9]{64}\Z")
+
+
+def custom_policy_is_valid(value: Any) -> bool:
+    """Structure of the owner-declared custom Kaggle CPU policy.
+
+    One purpose, one exact key set: an unknown field is a refusal rather than a
+    silently carried option. The policy can only ever describe a private CPU
+    attempt on exactly one account, with one pinned local input file and no
+    competition or dataset mount.
+    """
+    if not isinstance(value, dict) or set(value) != set(CUSTOM_POLICY_KEYS):
+        return False
+    if value.get("version") != CUSTOM_POLICY_VERSION:
+        return False
+    if type(value.get("enabled")) is not bool or type(value.get("launch_authorized")) is not bool:
+        return False
+    if not safe_identity(value.get("account_ref")) or not safe_identity(value.get("username")):
+        return False
+    if value.get("private") is not True or value.get("accelerator") != "CPU":
+        return False
+    if value.get("data_scope") != "embedded-pinned-file":
+        return False
+    if not isinstance(value.get("target_python"), str) or not re.fullmatch(
+            r"\d{1,2}\.\d{1,2}(?:\.\d{1,3})?", value["target_python"]):
+        return False
+    recipes = value.get("allowed_recipes")
+    if (not isinstance(recipes, list) or not 1 <= len(recipes) <= 16
+            or any(not isinstance(item, str) or _CUSTOM_RECIPE.fullmatch(item) is None for item in recipes)
+            or len(set(recipes)) != len(recipes)):
+        return False
+    bounds = ((value.get("max_runs"), 1, CUSTOM_MAX_RUNS),
+              (value.get("max_runtime_seconds"), 60, CUSTOM_MAX_RUNTIME_SECONDS),
+              (value.get("max_package_bytes"), 1_024, CUSTOM_MAX_PACKAGE_BYTES),
+              (value.get("max_input_bytes"), 1, CUSTOM_MAX_INPUT_BYTES),
+              (value.get("max_output_bytes"), 4_096, CUSTOM_MAX_OUTPUT_BYTES))
+    if any(type(item) is not int or not low <= item <= high for item, low, high in bounds):
+        return False
+    return value.get("allowed_competitions") == [] and value.get("allowed_datasets") == []
+
+
+def custom_policy_digest(value: dict[str, Any]) -> str:
+    """Canonical digest of the exact validated policy bytes carried by an intent."""
+    import hashlib
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                     allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def _custom_manifest(manifest: Any) -> bool:
+    """An owner-declared module contract is required; a recipe name alone is never permission."""
+    if not isinstance(manifest, dict):
+        return False
+    contract = manifest.get("module_contract")
+    recipe = manifest.get("recipe")
+    return (isinstance(contract, dict) and isinstance(recipe, str)
+            and _CUSTOM_RECIPE.fullmatch(recipe) is not None
+            and contract.get("recipe") == recipe)
+
+
 class KaggleLaunchGate:
     def __init__(self, runtime_dir: Path, project_root: Path, account_root: Path | None = None) -> None:
         self.runtime_dir = runtime_dir.resolve()
@@ -49,6 +137,10 @@ class KaggleLaunchGate:
         self.account_root = Path(account_root).resolve() if account_root else self.project_root
         self.path = self.runtime_dir / "kaggle-smoke-policy.json"
         self.reservations = self.runtime_dir / "kaggle-smoke-reservations"
+        # The custom allowance is a second, explicitly enabled document with its own
+        # reservation directory, so neither policy can spend the other's allowance.
+        self.custom_path = self.runtime_dir / CUSTOM_POLICY_NAME
+        self.custom_reservations = self.runtime_dir / CUSTOM_RESERVATIONS_NAME
 
     def status(self, account_ref: str | None = None) -> dict[str, Any]:
         try:
@@ -261,6 +353,278 @@ class KaggleLaunchGate:
         finally:
             self._release_lock(lock_path)
         return policy
+
+    def custom_status(self, account_ref: str | None = None) -> dict[str, Any]:
+        """Read-only state of the custom workload allowance; it is never a permission by itself."""
+        try: policy=json.loads(self.custom_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {"configured":False,"enabled":False,"ready":False,"reason":"No local custom Kaggle workload policy is configured"}
+        except (OSError,ValueError):
+            return {"configured":False,"enabled":False,"ready":False,"reason":"The local custom Kaggle policy is unreadable or malformed"}
+        if not isinstance(policy,dict):
+            return {"configured":False,"enabled":False,"ready":False,"reason":"The local custom Kaggle policy has an invalid structure"}
+        if not custom_policy_is_valid(policy):
+            return {"configured":False,"enabled":False,"ready":False,"reason":"The local custom Kaggle policy is disabled or invalid"}
+        selected=account_ref or policy["account_ref"]
+        used=self._used_in(self.custom_reservations,selected)
+        reserved=used>=policy["max_runs"]
+        verified=self._identity_record(policy["account_ref"],policy["username"])
+        profile=self._verified_runtime_profile(policy["account_ref"],policy["username"])
+        runtime_pinned=bool(profile is not None and profile.get("python")==policy["target_python"])
+        return {"configured":True,
+                "enabled":bool(policy["enabled"] and policy["launch_authorized"] and verified and runtime_pinned),
+                "ready":bool(policy["enabled"] and policy["launch_authorized"] and verified and runtime_pinned and not reserved),
+                "reason": ("Configured custom run allowance is used" if reserved else
+                           "Exact token identity needs a fresh local verification" if not verified else
+                           "Policy saved; custom remote launch is awaiting separate owner authorization" if not policy["launch_authorized"] else
+                           "Policy is disabled" if not policy["enabled"] else
+                           "Target Kaggle Python must come from the already verified runtime profile" if not runtime_pinned else
+                           "Policy allows bounded private CPU owner-declared project runs"),
+                "account_ref": policy["account_ref"], "username": policy["username"],
+                "identity_verified":verified,"runtime_pinned":runtime_pinned,
+                "policy_sha256":custom_policy_digest(policy),"target_python":policy["target_python"],
+                "allowed_recipes":list(policy["allowed_recipes"]),"max_runs":policy["max_runs"],
+                "used_runs":used,"remaining_runs":max(0,policy["max_runs"]-used),
+                "max_runtime_seconds":policy["max_runtime_seconds"],
+                "max_package_bytes":policy["max_package_bytes"],
+                "max_input_bytes":policy["max_input_bytes"],
+                "max_output_bytes":policy["max_output_bytes"],
+                "accelerator":"CPU","private":True,"data_scope":"one embedded pinned input file"}
+
+    def configure_custom(self, account_ref: str, username: str, *, allowed_recipes: list[str],
+                         target_python: str | None = None, enable: bool = False,
+                         launch_authorized: bool = False, max_runs: int = 1,
+                         max_runtime_seconds: int = 900, max_package_bytes: int = 1_000_000,
+                         max_input_bytes: int = 1_000_000,
+                         max_output_bytes: int = 1_000_000) -> dict[str, Any]:
+        """Save the explicit custom allowance, disabled unless both owner flags are given.
+
+        The target Python is never a caller's free choice: it is read from the runtime
+        profile the exact account already proved, and a caller may only repeat that value.
+        """
+        if not self._safe_identity(account_ref) or not self._safe_identity(username):
+            raise ValueError("Account reference and username must be non-secret identifiers")
+        if enable != launch_authorized:
+            raise ValueError("Enabling a custom Kaggle allowance requires both explicit enable and launch-authorization flags")
+        if (not isinstance(allowed_recipes,list) or not 1 <= len(allowed_recipes) <= 16
+                or any(not isinstance(item,str) or _CUSTOM_RECIPE.fullmatch(item) is None for item in allowed_recipes)
+                or len(set(allowed_recipes)) != len(allowed_recipes)):
+            raise ValueError("Allowed custom recipes must be 1 to 16 unique exact project.<identifier> names")
+        if type(max_runs) is not int or not 1 <= max_runs <= CUSTOM_MAX_RUNS:
+            raise ValueError(f"Custom run count must be from 1 to {CUSTOM_MAX_RUNS}")
+        if type(max_runtime_seconds) is not int or not 60 <= max_runtime_seconds <= CUSTOM_MAX_RUNTIME_SECONDS:
+            raise ValueError(f"Custom runtime must be from 60 to {CUSTOM_MAX_RUNTIME_SECONDS} seconds")
+        if type(max_package_bytes) is not int or not 1_024 <= max_package_bytes <= CUSTOM_MAX_PACKAGE_BYTES:
+            raise ValueError("Custom package size must be from 1 KB to the existing 22 MB private package limit")
+        if type(max_input_bytes) is not int or not 1 <= max_input_bytes <= CUSTOM_MAX_INPUT_BYTES:
+            raise ValueError(f"Custom pinned input must be from 1 byte to {CUSTOM_MAX_INPUT_BYTES} bytes")
+        if type(max_output_bytes) is not int or not 4_096 <= max_output_bytes <= CUSTOM_MAX_OUTPUT_BYTES:
+            raise ValueError(f"Custom output must be from 4 KB to {CUSTOM_MAX_OUTPUT_BYTES} bytes")
+        profile=self._verified_runtime_profile(account_ref,username)
+        proven=profile["python"] if profile is not None else None
+        if target_python is not None and target_python!=proven:
+            raise RuntimeError("A custom Kaggle allowance pins only the Python version this exact account already proved in its verified runtime profile")
+        if proven is None:
+            raise RuntimeError("Complete the reviewed Kaggle runtime diagnostic first: a custom allowance pins the Python version that exact account already proved in its verified runtime profile")
+        if (enable or launch_authorized) and not self._identity_record(account_ref,username):
+            raise RuntimeError("Run `ailab kaggle verify <account-ref>` and confirm the exact owner identity before enabling a custom Kaggle allowance")
+        value={"version":CUSTOM_POLICY_VERSION,"enabled":bool(enable),"launch_authorized":bool(launch_authorized),
+               "account_ref":account_ref,"username":username,"private":True,"accelerator":"CPU",
+               "data_scope":"embedded-pinned-file","target_python":proven,
+               "allowed_recipes":sorted(allowed_recipes),"max_runs":max_runs,
+               "max_runtime_seconds":max_runtime_seconds,"max_package_bytes":max_package_bytes,
+               "max_input_bytes":max_input_bytes,"max_output_bytes":max_output_bytes,
+               "allowed_competitions":[],"allowed_datasets":[]}
+        if not custom_policy_is_valid(value):
+            raise ValueError("The custom Kaggle allowance is not a valid policy document")
+        self.runtime_dir.mkdir(parents=True, exist_ok=True)
+        temporary = self.custom_path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(value, sort_keys=True, indent=2), encoding="utf-8")
+        os.replace(temporary, self.custom_path)
+        try: os.chmod(self.custom_path, 0o600)
+        except OSError: pass
+        return self.custom_status(account_ref)
+
+    def custom_context(self, account_ref: str, username: str, manifest: Any,
+                       manifest_sha256: Any = None) -> dict[str, Any] | None:
+        """The pinned custom launch context, or None when this bundle is not an owner-declared contract.
+
+        A custom manifest is authorized by the policy document only - never by a recipe
+        name, an accelerator field or a caller's word - and every declared pin is
+        revalidated here, before any external dispatch and again before the one save.
+        """
+        if not _custom_manifest(manifest):
+            return None
+        policy=self._read_custom_valid()
+        if (account_ref!=policy["account_ref"] or username!=policy["username"]
+                or not self._identity_record(account_ref,username)):
+            raise RuntimeError("The custom Kaggle policy does not authorize this exact account identity")
+        if not policy["enabled"] or not policy["launch_authorized"]:
+            raise RuntimeError("The custom Kaggle workload policy is saved but is not enabled and launch-authorized")
+        profile=self._verified_runtime_profile(account_ref,username)
+        if profile is None or profile.get("python")!=policy["target_python"]:
+            raise RuntimeError("The custom Kaggle policy requires the already verified runtime profile for this exact account")
+        self._custom_verified_pins(policy,manifest,manifest_sha256)
+        return {"mode":"custom","account_ref":account_ref,"username":username,
+                "policy_sha256":custom_policy_digest(policy),"target_python":policy["target_python"],
+                "allowed_recipes":list(policy["allowed_recipes"]),"max_runs":policy["max_runs"],
+                "max_runtime_seconds":policy["max_runtime_seconds"],
+                "max_package_bytes":policy["max_package_bytes"],
+                "max_input_bytes":policy["max_input_bytes"],
+                "max_output_bytes":policy["max_output_bytes"]}
+
+    def authorize_custom(self, account_ref: str, username: str, run_id: str, package_bytes: int,
+                         manifest: dict[str, Any], manifest_sha256: str | None = None,
+                         pinned_policy_sha256: str | None = None) -> dict[str, Any]:
+        """Reserve exactly one custom attempt, after the intent's own policy digest still matches.
+
+        The pinned digest is what the attempt was approved under: a policy edited after
+        that approval refuses the launch instead of retargeting the queued intent.
+        """
+        context=self.custom_context(account_ref,username,manifest,manifest_sha256)
+        if context is None:
+            raise RuntimeError("A custom Kaggle launch requires an owner-declared module contract")
+        if (not isinstance(pinned_policy_sha256,str) or _CUSTOM_DIGEST.fullmatch(pinned_policy_sha256) is None
+                or pinned_policy_sha256!=context["policy_sha256"]):
+            raise RuntimeError("The custom Kaggle policy is not the exact document this attempt was approved under")
+        if not re.fullmatch(r"run_[a-f0-9]{32}",run_id):
+            raise ValueError("Invalid custom execution attempt identity")
+        if type(package_bytes) is not int or package_bytes>context["max_package_bytes"]:
+            raise RuntimeError("Pinned deployment exceeds the custom Kaggle package limit")
+        self.custom_reservations.mkdir(parents=True, exist_ok=True)
+        reservation,lock_path=self._reservation_paths(self.custom_reservations,account_ref,run_id)
+        self._acquire_reservation_lock(lock_path,"The custom Kaggle allowance is being reserved; retry only after explicit reconciliation")
+        record_value={"account_ref":account_ref,"username":username,"run_id":run_id,
+            "policy_version":CUSTOM_POLICY_VERSION,"kind":"custom","policy_sha256":context["policy_sha256"],
+            "recipe":manifest["recipe"],"manifest_sha256":manifest_sha256,
+            "source_sha256":manifest.get("source",{}).get("sha256"),"data_sha256":manifest.get("data_sha256"),
+            "kernel_slug":f"{username}/ailab-{run_id[4:]}"}
+        try:
+            if self._used_in(self.custom_reservations,account_ref)>=context["max_runs"]:
+                raise RuntimeError("The configured custom Kaggle run allowance is consumed; reconcile it before further work")
+            self._write_reservation(reservation,record_value)
+        finally:
+            self._release_lock(lock_path)
+        return context
+
+    def release_proven_unsent_custom(self, account_ref: str, run_id: str) -> bool:
+        """Release only a matching custom reservation when the final guard refused before POST."""
+        return self._release_reservation(self.custom_reservations, account_ref, run_id)
+
+    def _custom_verified_pins(self, policy: dict[str, Any], manifest: Any, manifest_sha256: Any) -> dict[str, Any]:
+        """Revalidate every declared custom pin against the policy and the live project files.
+
+        The manifest is the digest-verified deployment manifest, so this re-checks the
+        owner declaration, the provider runtime, the resource bounds, the offline wheels
+        and the exact bytes of the declared template and the single pinned input. Any
+        difference refuses the attempt instead of re-pinning changed owner intent.
+        """
+        if not isinstance(manifest,dict):
+            raise RuntimeError("Custom Kaggle authorization needs a verified bundle manifest")
+        if manifest_sha256 is not None and (not isinstance(manifest_sha256,str)
+                or _CUSTOM_DIGEST.fullmatch(manifest_sha256) is None):
+            raise RuntimeError("Custom Kaggle authorization needs the exact verified manifest digest")
+        if not _custom_manifest(manifest):
+            raise RuntimeError("This attempt is not an owner-declared module contract for its exact recipe")
+        recipe=manifest["recipe"];contract=manifest["module_contract"]
+        if recipe not in policy["allowed_recipes"]:
+            raise RuntimeError("The custom Kaggle policy does not allow this exact recipe")
+        if (module_contract_sha256(contract)!=contract.get("contract_sha256")
+                or contract.get("contract_sha256")!=manifest.get("module_contract_sha256")):
+            raise RuntimeError("The declared module contract digest differs from its frozen manifest pin")
+        task_kind=contract.get("task_kind")
+        if (task_kind,manifest.get("notebook_type")) not in {("TRAINING","TRAINING"),("Processing","ETC")}:
+            raise RuntimeError("The declared module contract does not match this attempt's task kind")
+        if manifest.get("parent_run_id") is not None or manifest.get("resume_checkpoint") is not None:
+            raise RuntimeError("A custom Kaggle attempt does not resume a parent run or checkpoint")
+        if manifest.get("preflight",{}).get("enabled") is not True:
+            raise RuntimeError("A custom Kaggle attempt requires its declared preflight to be enabled")
+        limits=manifest.get("resource_limits") if isinstance(manifest.get("resource_limits"),dict) else {}
+        if limits.get("device")!="cpu":
+            raise RuntimeError("Custom Kaggle execution is private CPU only")
+        if type(limits.get("timeout_seconds")) is not int or limits["timeout_seconds"]>policy["max_runtime_seconds"]:
+            raise RuntimeError("Pinned runtime exceeds the custom Kaggle policy bound")
+        if type(limits.get("max_output_bytes")) is not int or limits["max_output_bytes"]>policy["max_output_bytes"]:
+            raise RuntimeError("Pinned output bound exceeds the custom Kaggle policy bound")
+        target=manifest.get("target_runtime")
+        if (not isinstance(target,dict) or target.get("provider")!="kaggle" or "mode" in target
+                or target.get("python")!=policy["target_python"]):
+            raise RuntimeError("Pinned target runtime differs from the custom Kaggle policy runtime")
+        import hashlib
+        template=contract.get("template")
+        if (not isinstance(template,dict) or not isinstance(template.get("path"),str)
+                or not isinstance(template.get("sha256"),str) or _CUSTOM_DIGEST.fullmatch(template["sha256"]) is None):
+            raise RuntimeError("The declared module contract template pin is malformed")
+        if hashlib.sha256(self._declared_project_bytes(template["path"],"agent_platform/workloads")).hexdigest()!=template["sha256"]:
+            raise RuntimeError("The declared owner template differs from the approved contract pin")
+        inputs=manifest.get("inputs") if isinstance(manifest.get("inputs"),dict) else {}
+        files=inputs.get("files")
+        if inputs.get("kind")!="file" or not isinstance(files,list) or len(files)!=1:
+            raise RuntimeError("A custom Kaggle attempt packages exactly one pinned input file")
+        item=files[0]
+        if (not isinstance(item,dict) or not isinstance(item.get("source_path"),str)
+                or item.get("path")!="input/"+Path(item["source_path"]).name
+                or type(item.get("size_bytes")) is not int or item["size_bytes"]<1):
+            raise RuntimeError("The pinned input entry is malformed")
+        if item["size_bytes"]>policy["max_input_bytes"]:
+            raise RuntimeError("The pinned input exceeds the custom Kaggle policy bound")
+        data=self._declared_project_bytes(item["source_path"],"agent_platform/data")
+        if hashlib.sha256(data).hexdigest()!=item.get("sha256") or len(data)!=item["size_bytes"]:
+            raise RuntimeError("The pinned input file differs from the approved data pin")
+        dependencies=manifest.get("dependencies") if isinstance(manifest.get("dependencies"),dict) else {}
+        packages=dependencies.get("packages")
+        if not isinstance(packages,list) or len(packages)>32:
+            raise RuntimeError("Declared offline dependency wheels are malformed")
+        for package in packages:
+            if (not isinstance(package,dict) or not isinstance(package.get("name"),str)
+                    or not isinstance(package.get("version"),str) or not isinstance(package.get("path"),str)
+                    or not package["path"].startswith("wheelhouse/")
+                    or "/" in package["path"][len("wheelhouse/"):] or not package["path"].endswith(".whl")
+                    or not isinstance(package.get("sha256"),str)
+                    or _CUSTOM_DIGEST.fullmatch(package["sha256"]) is None):
+                raise RuntimeError("Declared offline dependency wheels are malformed")
+        schema=manifest.get("result_schema");evaluation=manifest.get("evaluation")
+        config=manifest.get("config");declared_config=contract.get("run_config")
+        if (not isinstance(config,dict) or not isinstance(declared_config,dict)
+                or any(config.get(key)!=value for key,value in declared_config.items())):
+            raise RuntimeError("Pinned configuration differs from the declared owner run configuration")
+        if task_kind=="TRAINING":
+            declared_artifacts=contract.get("result_schema",{}).get("required_artifact_kinds")
+            if (not isinstance(schema,dict) or schema.get("kind")!="registered-training-metric"
+                    or not isinstance(evaluation,dict) or not evaluation
+                    or schema.get("metric")!=evaluation.get("metric")
+                    or schema.get("version")!=evaluation.get("version")
+                    or schema.get("direction")!=evaluation.get("direction")
+                    or not isinstance(declared_artifacts,list)
+                    or not set(declared_artifacts).issubset(set(schema.get("required_artifact_kinds") or []))):
+                raise RuntimeError("Custom Training result schema differs from its pinned evaluation contract")
+        elif (not isinstance(schema,dict) or schema.get("kind")!="etc-task-output"
+                or schema.get("metrics_allowed") is not False or evaluation!={}):
+            raise RuntimeError("Custom Processing result schema must be the existing ETC output contract")
+        return {"recipe":recipe,"task_kind":task_kind,"contract_sha256":contract["contract_sha256"],
+                "input_source":item["source_path"],"input_sha256":item["sha256"],
+                "input_bytes":item["size_bytes"],"package_count":len(packages)}
+
+    def _declared_project_bytes(self, relative: str, allowed_prefix: str) -> bytes:
+        """Read one declared project file inside its allowed directory, refusing escapes.
+
+        The same containment rule the bundle reader applies: an absolute path, a parent
+        escape or a link that resolves outside the allowed directory is refused, and only
+        a regular file is read.
+        """
+        if not isinstance(relative,str) or not relative:
+            raise RuntimeError("A declared project file path is invalid")
+        allowed=(self.project_root/allowed_prefix).resolve()
+        path=(self.project_root/relative).resolve()
+        if path==allowed or allowed not in path.parents or not path.is_file():
+            raise RuntimeError("A declared project file is missing or outside its allowed project directory")
+        return path.read_bytes()
+
+    def _read_custom_valid(self) -> dict[str, Any]:
+        try: value = json.loads(self.custom_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError): raise RuntimeError("Configure a valid custom Kaggle workload policy first") from None
+        if not custom_policy_is_valid(value): raise RuntimeError("The local custom Kaggle policy is invalid")
+        return value
 
     def _verified_runtime_profile(self,account_ref,username):
         """The validated runtime-diagnostic profile for one exact account identity, or None.
