@@ -38,9 +38,10 @@ class RunExecutionService:
         The frozen spec pins who approved (`approved_by`) and in which role (`approval_scope`). The
         approval marker alone is never trusted here: a queued attempt must still be launched by that
         same pinned actor -- the rebuilt spec can only equal the frozen one then -- and that actor is
-        re-authorized through the same existing launch policy, so a revoked membership refuses the
-        queued attempt instead of riding on the marker. The policy is composed only where a second
-        actor can exist; an author approval needs no override and is left to `_require_access`.
+        re-authorized through the same existing policy, so a revoked or reduced membership refuses
+        the queued attempt instead of riding on the marker. Launching accepts a granted member, so an
+        owner approval asks the narrower coordinator-owner question too; the policy is composed only
+        where a second actor can exist, and an author approval stays with `_require_access`.
         """
         proposal = spec.get("research_proposal")
         if not isinstance(proposal, dict) or proposal.get("approval_scope") != "owner":
@@ -52,6 +53,10 @@ class RunExecutionService:
             raise PermissionDeniedError("Queued owner approval does not belong to the launching actor")
         if self.launch_access is None:
             raise PermissionDeniedError("Queued owner approval cannot be re-authorized here")
+        owner_guard = getattr(self.launch_access, "require_owner_approval", None)
+        if not callable(owner_guard):
+            raise PermissionDeniedError("Queued owner approval cannot be re-authorized here")
+        owner_guard(run.workspace_id, approved_by)
         self.launch_access.require_launch(run.workspace_id, approved_by, run.provider, run.account_ref)
 
     # A proposal resume may add only this linkage/progress envelope to the frozen

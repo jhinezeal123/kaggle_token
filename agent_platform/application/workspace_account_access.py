@@ -32,6 +32,7 @@ _UNSUPPORTED_PROVIDER = "This provider is not supported for workspace launches"
 _NO_WRITE_ROLE = "Workspace membership does not allow launching runs here"
 _COORDINATOR_ONLY = "Only the configured coordinator can launch this provider"
 _NO_GRANT = "This workspace has no account grant for the requested account"
+_OWNER_APPROVAL = "Only the configured coordinator with current ownership of this workspace may execute an owner-approved proposal"
 
 
 class LaunchAccessPolicy:
@@ -75,3 +76,20 @@ class LaunchAccessPolicy:
             raise PermissionDeniedError(_NO_GRANT) from exc
         if granted is not True:
             raise PermissionDeniedError(_NO_GRANT)
+
+    def require_owner_approval(self, workspace_id: str, actor_id: str) -> None:
+        """The narrower owner question: still the configured coordinator, still an owner here.
+
+        Launching here allows a workspace member with a grant, which is exactly why this cannot reuse
+        `require_launch`: an approval made by the machine and workspace owner must not be executable
+        by a member after the owner is demoted, and a member must not be able to ride a recorded
+        owner approval. Both halves are read from what this policy already holds -- the configured
+        coordinator identity and the injected current workspace role reader -- so a revoked or
+        reduced membership fails closed with no new storage, table or ACL.
+        """
+        if not isinstance(workspace_id, str) or not workspace_id.strip():
+            raise PermissionDeniedError(_NO_WORKSPACE)
+        if not isinstance(actor_id, str) or not actor_id.strip():
+            raise PermissionDeniedError(_NO_ACTOR)
+        if actor_id != self._coordinator or self._role_reader(workspace_id, actor_id) != "owner":
+            raise PermissionDeniedError(_OWNER_APPROVAL)

@@ -14,7 +14,9 @@ import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 
 from agent_platform.apps.api.main import create_app
@@ -400,6 +402,43 @@ def test_worker_that_never_claims_parks_the_request_and_quarantines_its_stage(tm
         assert (platform.catalog.data_dir / "research" / body["id"] / "proposed.diff").exists() is False
     finally:
         platform.close()
+
+
+def test_an_owner_approval_is_refused_once_the_coordinator_is_no_longer_an_owner():
+    """Launching accepts a granted member; an owner approval re-reads both ownership facts."""
+    from agent_platform.application.run_execution_service import RunExecutionService
+    from agent_platform.application.workspace_account_access import LaunchAccessPolicy
+    from agent_platform.ports.errors import PermissionDeniedError
+
+    class _NoGrants:
+        def is_granted(self, workspace_id, account_ref):
+            return False
+
+    roles = {("ws_owner", TS_OWNER_ID): "owner", ("ws_owner", TS_MEMBER_ID): "member"}
+    policy = LaunchAccessPolicy(_NoGrants(),
+                                lambda workspace_id, actor_id: roles.get((workspace_id, actor_id)),
+                                coordinator_actor_id=TS_OWNER_ID)
+    run = SimpleNamespace(workspace_id="ws_owner", requested_by=TS_OWNER_ID, provider="local", account_ref=None)
+    spec = {"research_proposal": {"approved_by": TS_OWNER_ID, "approval_scope": "owner"}}
+    service = SimpleNamespace(launch_access=policy)
+    # The coordinator owner may execute their own approval, and the launch policy still answers too.
+    assert RunExecutionService._require_approval_access(service, run, spec) is None
+
+    # The owner is demoted: launching would still accept a granted member, the approval must not.
+    roles[("ws_owner", TS_OWNER_ID)] = "member"
+    with pytest.raises(PermissionDeniedError) as demoted:
+        RunExecutionService._require_approval_access(service, run, spec)
+    assert "current ownership" in str(demoted.value)
+    # A plain launchable member cannot ride an owner's recorded approval at all.
+    riding = SimpleNamespace(workspace_id="ws_owner", requested_by=TS_MEMBER_ID, provider="local", account_ref=None)
+    with pytest.raises(PermissionDeniedError) as belongs:
+        RunExecutionService._require_approval_access(service, riding, spec)
+    assert "does not belong to the launching actor" in str(belongs.value)
+    # An author approval never reaches this guard, and an uncomposed policy fails closed.
+    assert RunExecutionService._require_approval_access(
+        service, run, {"research_proposal": {"approved_by": TS_OWNER_ID, "approval_scope": "author"}}) is None
+    with pytest.raises(PermissionDeniedError):
+        RunExecutionService._require_approval_access(SimpleNamespace(launch_access=None), run, spec)
 
 
 def test_a_member_reads_only_its_own_member_status_and_gains_nothing_else(tmp_path, monkeypatch):
