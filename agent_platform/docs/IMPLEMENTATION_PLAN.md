@@ -1524,3 +1524,14 @@ or leave the attempt unmeasured instead of falling through to the builtin branch
 
 Evidence reused: the 59-test focused guard run on the accepted CP-B commit. Integration results,
 PIDs and logs are added only if this step actually re-runs the affected nodes.
+
+Integration result (recorded once, after the guard): the combined A+B tree was run on 11 focused
+node groups - runtime descriptor, architecture, the builtin proposal pipeline and eight named custom
+nodes - and reported 31 passed, 1 warning in 105.38 s, executed by guard PID 20336 with OS exit 0
+(CIM creation time matched) on the frozen source below; no test was rerun for this note. Source
+freeze: the eight B source/test files stay byte-identical to the accepted CP-B commit ec0246bf, all
+A files are untouched, and the guard receipt with its raw stdout/stderr lives in
+`.receipts/integration-int1.*` with the pre-recorded node scope in
+`.receipts/integration-node-scope.txt`. This Plan section and the `null` typo fix in
+`docs/CUSTOM_PROPOSALS.md` are documentation-only edits made after that guard run. The earlier
+59-test scoped CP-B evidence and the previously accepted A 10-test BYO scope are reused, not rerun.
