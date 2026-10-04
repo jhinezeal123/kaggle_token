@@ -28,11 +28,13 @@ def read_json_file(path, label):
     """Read exactly one JSON object from disk, before any HTTP call is attempted.
 
     The server validates every declared field, path and provenance value; the CLI
-    only refuses a missing, unreadable, malformed or non-object file locally so an
-    invalid scope or spec can never reach the API or write scoped user data.
+    only refuses a missing, unreadable, undecodable, malformed or non-object file
+    locally so an invalid scope or spec can never reach the API or write scoped user
+    data.
     """
     try: text=path.read_text(encoding="utf-8")
     except FileNotFoundError: raise RuntimeError(f"{label} file not found: {path}")
+    except UnicodeDecodeError as exc: raise RuntimeError(f"{label} file is not valid UTF-8 text: {path}: {exc}")
     except OSError as exc: raise RuntimeError(f"{label} file cannot be read: {path}: {exc}")
     try: value=json.loads(text)
     except ValueError as exc: raise RuntimeError(f"{label} file is not valid JSON: {path}: {exc}")

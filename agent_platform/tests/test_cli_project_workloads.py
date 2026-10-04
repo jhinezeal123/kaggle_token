@@ -113,10 +113,14 @@ def test_cli_project_commands_refuse_bad_input_before_http(tmp_path, monkeypatch
     malformed = tmp_path / "malformed.json"
     malformed.write_text("{not json", encoding="utf-8")
     array = _write(tmp_path / "array.json", [1, 2, 3])
+    undecodable = tmp_path / "undecodable.json"
+    undecodable.write_bytes(b'{"name": "\xff\xfe not utf-8"}')
     for group, command in (("experiment", ["experiment", "create", "--file", str(missing)]),
                            ("experiment", ["experiment", "create", "--file", str(malformed)]),
                            ("experiment", ["experiment", "create", "--file", str(array)]),
+                           ("experiment", ["experiment", "create", "--file", str(undecodable)]),
                            ("resource", ["resource", "set", "evaluation", "--file", str(malformed)]),
+                           ("resource", ["resource", "set", "evaluation", "--file", str(undecodable)]),
                            ("resource", ["resource", "set", "workloads", "--file", str(malformed)])):
         assert cli_module.main(["--json", "--project", str(project), *command]) == 2, (group, command)
         payload = json.loads(capsys.readouterr().out)
@@ -139,22 +143,33 @@ def _free_port():
 
 
 def _server_env(origin, catalog, account_root):
-    env = dict(os.environ)
+    """A hermetic child environment: real Settings names, every optional feature off.
+
+    Ambient ``AGENT_*`` values are dropped first so a developer machine cannot switch a
+    vendor, provider, Notion/W&B reader or Codex agent path on behind the test's back.
+    """
+    env = {name: value for name, value in os.environ.items() if not name.startswith("AGENT_")}
     env.update({"PYTHONPATH": str(PROJECT), "AGENT_CATALOG_PATH": str(catalog),
                 "AGENT_KAGGLE_ACCOUNT_ROOT": str(account_root), "AGENT_AUTH_MODE": "local",
-                "AGENT_LOCAL_USER": "local-user", "AGENT_PUBLIC_URL": origin})
+                "AGENT_LOCAL_USER": "local-user", "AGENT_PUBLIC_URL": origin,
+                "AGENT_CODEX_CLI_ENABLED": "false", "AGENT_CODEX_MAX_MINUTES": "1", "AGENT_CODEX_MAX_REPAIRS": "0",
+                "AGENT_WANDB_READER_ENABLED": "false", "AGENT_NOTION_TOKEN": "",
+                "AGENT_GITHUB_CLIENT_ID": "", "AGENT_GITHUB_CLIENT_SECRET": "", "AGENT_GITHUB_ALLOWED_LOGINS": "",
+                "AGENT_TAILSCALE_ALLOWED_LOGINS": "", "AGENT_TAILSCALE_OWNER_LOGIN": ""})
     return env
 
 
-def _cli(env, origin, workspace_id, *command, expect=0):
-    argv = [sys.executable, "-m", "agent_platform.apps.cli", "--project", str(PROJECT), "--api", origin,
+def _cli(env, origin, workspace_id, *command, expect=0, timeout=180, project=PROJECT):
+    argv = [sys.executable, "-m", "agent_platform.apps.cli", "--project", str(project), "--api", origin,
             "--json", "--workspace", workspace_id, *command]
     child = subprocess.Popen(argv, cwd=PROJECT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     started = time.time()
     try:
-        out, err = child.communicate(timeout=180)
+        out, err = child.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
+        # Reap the exact owned child before re-raising: no orphan is left running.
         child.kill()
+        child.wait(timeout=30)
         raise
     receipt = {"pid": child.pid, "returncode": child.returncode, "seconds": round(time.time() - started, 2),
                "command": command}
@@ -163,6 +178,8 @@ def _cli(env, origin, workspace_id, *command, expect=0):
 
 
 def test_real_cli_declares_and_runs_a_project_workload_over_owned_api(tmp_path):
+    scoped_config = PROJECT / ".runtime" / "ailab.json"
+    saved_scoped = scoped_config.read_bytes() if scoped_config.is_file() else None
     origin_dir = tmp_path / "owned"
     catalog = origin_dir / "catalog.sqlite3"
     origin_dir.mkdir(parents=True)
@@ -189,10 +206,19 @@ def test_real_cli_declares_and_runs_a_project_workload_over_owned_api(tmp_path):
             raise TimeoutError("owned API did not become healthy")
         assert catalog.is_file(), "the owned server must create its own real SQLite catalog"
 
-        created, receipt = _cli(env, origin, "pending", "workspace", "create", "Project CLI", "project-cli")
+        # The real CLI child keeps its scoped state in a temporary project, so the
+        # developer's own project config is neither read nor written by this test.
+        cli_project = tmp_path / "cli-project"
+        (cli_project / "agent_platform").mkdir(parents=True)
+        (cli_project / ".runtime").mkdir(parents=True)
+        created, receipt = _cli(env, origin, "pending", "workspace", "create", "Project CLI", "project-cli",
+                                project=cli_project)
         receipts.append(receipt)
         workspace_id = created["id"]
         workspace_db = Path(catalog).parent / "workspaces" / f"{workspace_id}.sqlite3"
+
+        def cli(*command, expect=0):
+            return _cli(env, origin, workspace_id, *command, expect=expect, project=cli_project)
 
         data_file = _write(tmp_path / "data.json", {"path": SAMPLE})
         spec = {"name": "Sample CSV processing", "objective": "process one pinned CSV column locally",
@@ -200,19 +226,20 @@ def test_real_cli_declares_and_runs_a_project_workload_over_owned_api(tmp_path):
                 "code_ref": f"local:{RECIPE}",
                 "config": {"recipe": RECIPE, "workload_module": TEMPLATE, "task_subtype": "Processing",
                            "preflight": True, "timeout_seconds": 180,
-                           "run_config": {"task_subtype": "Processing", "column": COLUMN, "transform": "normalize"},
+                           "run_config": {"task_subtype": "Processing", "column": COLUMN, "transform": "normalize",
+                                          "synthetic_data": True},
                            "result_schema": RESULT_SCHEMA}}
         spec_file = _write(tmp_path / "spec.json", spec)
 
-        stored, receipt = _cli(env, origin, workspace_id, "resource", "set", "data", "--file", str(data_file))
+        stored, receipt = cli("resource", "set", "data", "--file", str(data_file))
         receipts.append(receipt)
         assert stored["data"] == {"path": SAMPLE} and stored["evaluation"] == {}
-        shown, receipt = _cli(env, origin, workspace_id, "resource", "show", "data")
+        shown, receipt = cli("resource", "show", "data")
         receipts.append(receipt)
         assert shown == {"path": SAMPLE}
-        experiment, receipt = _cli(env, origin, workspace_id, "experiment", "create", "--file", str(spec_file))
+        experiment, receipt = cli("experiment", "create", "--file", str(spec_file))
         receipts.append(receipt)
-        started, receipt = _cli(env, origin, workspace_id, "run", "start", experiment["id"],
+        started, receipt = cli("run", "start", experiment["id"],
                                 "--provider", "local", "--task-subtype", "Processing")
         receipts.append(receipt)
         run_id = started["id"]
@@ -220,14 +247,14 @@ def test_real_cli_declares_and_runs_a_project_workload_over_owned_api(tmp_path):
         run = None
         end = time.monotonic() + 180
         while time.monotonic() < end:
-            run, receipt = _cli(env, origin, workspace_id, "run", "show", run_id)
+            run, receipt = cli("run", "show", run_id)
+            receipts.append(receipt)
             if run["status"] in {"SUCCEEDED", "FAILED", "CANCELLED", "SUBMISSION_UNCERTAIN"}:
                 break
             time.sleep(0.2)
-        receipts.append(receipt)
         assert run["status"] == "SUCCEEDED", (run, (tmp_path / "owned-api.log").read_text(errors="replace")[-2000:])
         assert not run["metrics"]
-        artifacts, receipt = _cli(env, origin, workspace_id, "run", "artifacts", run_id)
+        artifacts, receipt = cli("run", "artifacts", run_id)
         receipts.append(receipt)
         kinds = {item["kind"] for item in artifacts}
         assert {"dataset", "summary", "report", "notebook", "source", "config", "manifest"}.issubset(kinds)
@@ -236,44 +263,48 @@ def test_real_cli_declares_and_runs_a_project_workload_over_owned_api(tmp_path):
         dataset_id = next(item["id"] for item in artifacts if item["kind"] == "dataset")
         summary_path = tmp_path / "summary.json"
         dataset_path = tmp_path / "processed.csv"
-        _, receipt = _cli(env, origin, workspace_id, "run", "artifact", run_id, summary_id, "--output", str(summary_path))
+        _, receipt = cli("run", "artifact", run_id, summary_id, "--output", str(summary_path))
         receipts.append(receipt)
-        _, receipt = _cli(env, origin, workspace_id, "run", "artifact", run_id, dataset_id, "--output", str(dataset_path))
+        _, receipt = cli("run", "artifact", run_id, dataset_id, "--output", str(dataset_path))
         receipts.append(receipt)
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
         assert summary["rows"] == len(VALUES) and summary["rows_in_file"] == len(VALUES)
-        assert summary["synthetic"] is False and summary["transform"] == "normalize"
+        assert summary["synthetic"] is True and summary["transform"] == "normalize"
+        assert summary["provenance"] == "owner-declared"
+        assert summary["scope"]["synthetic_data"] is True
         rows = list(csv.DictReader(dataset_path.read_text(encoding="utf-8").splitlines()))
         assert len(rows) == len(VALUES) and rows[4][f"{COLUMN}_normalize"] == "1.000000"
 
         variant_spec = json.loads(json.dumps(spec))
         variant_spec["config"]["run_config"]["transform"] = "running_total"
         variant_spec["name"] = "Sample CSV running total"
-        variant, receipt = _cli(env, origin, workspace_id, "experiment", "create",
+        variant, receipt = cli("experiment", "create",
                                 "--file", str(_write(tmp_path / "variant.json", variant_spec)))
         receipts.append(receipt)
-        variant_run, receipt = _cli(env, origin, workspace_id, "run", "start", variant["id"],
+        variant_run, receipt = cli("run", "start", variant["id"],
                                     "--provider", "local", "--task-subtype", "Processing")
         receipts.append(receipt)
         end = time.monotonic() + 180
         while time.monotonic() < end:
-            variant_state, receipt = _cli(env, origin, workspace_id, "run", "show", variant_run["id"])
+            variant_state, receipt = cli("run", "show", variant_run["id"])
+            receipts.append(receipt)
             if variant_state["status"] in {"SUCCEEDED", "FAILED", "CANCELLED"}:
                 break
             time.sleep(0.2)
-        receipts.append(receipt)
         assert variant_state["status"] == "SUCCEEDED", variant_state
-        diff, receipt = _cli(env, origin, workspace_id, "run", "diff", run_id, variant_run["id"])
+        diff, receipt = cli("run", "diff", run_id, variant_run["id"])
         receipts.append(receipt)
         assert diff["comparison"]["comparable"] is False
         assert "no registered metric" in json.dumps(diff["comparison"])
-        requests, receipt = _cli(env, origin, workspace_id, "requests", "list")
+        requests, receipt = cli("requests", "list")
         receipts.append(receipt)
         assert requests == [], "a direct local run must not create a research request"
         assert workspace_db.is_file(), workspace_db
+        assert (scoped_config.read_bytes() if scoped_config.is_file() else None) == saved_scoped, \
+            "the real CLI must not read or write the developer's scoped project config"
         print("cli-receipts=" + json.dumps({"origin": origin, "catalog": str(catalog),
                                             "workspace_db": str(workspace_db), "server_pid": server.pid,
-                                            "children": receipts}))
+                                            "child_count": len(receipts), "children": receipts}))
     finally:
         if server.poll() is None:
             server.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM)
