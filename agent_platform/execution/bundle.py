@@ -272,6 +272,11 @@ def create_bundle(root:Path,run_id:str,spec:dict,*,project_root:Path|None=None,
         raise ValueError("Only the built-in synthetic CPU runtime diagnostic may use discovery mode")
     if provider=="local" and target_runtime["python"]!=local_python:
         raise ValueError("Local bundles must pin the exact coordinator Python patch version")
+    # The device is part of the frozen manifest, never a runtime hope: a bundle is
+    # packaged for exactly one device and the runner refuses to run it anywhere else.
+    declared_device=spec.get("device","cpu")
+    if declared_device not in {"cpu","cuda"}:
+        raise ValueError("A pinned bundle declares only a cpu or cuda device")
     manifest={"schema_version":1,"run_id":run_id,"logical_run_id":spec.get("logical_run_id") or spec.get("parent_run_id") or run_id,"workspace_id":spec.get("workspace_id"),"experiment_id":spec.get("experiment_id"),
         "recipe":recipe,"notebook_type":notebook_type,"task_subtype":task_subtype,
         "target_runtime":target_runtime,
@@ -281,7 +286,7 @@ def create_bundle(root:Path,run_id:str,spec:dict,*,project_root:Path|None=None,
         "evaluation":json.loads(eval_bytes),"evaluation_sha256":sha256(eval_bytes),"result_schema":result_schema,
         "dependencies":{"lock_version":1,"python":f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}","packages":sorted(dependency_records,key=lambda item:item["name"].lower())},
         "harness_files":[{"path":"harness/"+path,"sha256":sha256(content)} for path,content in sorted(harness_sources.items())],
-        "resource_limits":{"device":"cpu","timeout_seconds":timeout,"max_output_bytes":max_output_bytes},
+        "resource_limits":{"device":declared_device,"timeout_seconds":timeout,"max_output_bytes":max_output_bytes},
         "preflight":{"enabled":bool(spec.get("preflight",True)),"scope":(
             module_contract["preflight"]["scope"] if module_contract is not None
             else "5 training steps or 3-row ETC check")}}

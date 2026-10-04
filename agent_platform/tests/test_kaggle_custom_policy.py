@@ -16,7 +16,8 @@ import pytest
 from agent_platform.execution.bundle import create_bundle, load_verified
 from agent_platform.infrastructure.kaggle_gate import (
     CUSTOM_ACCELERATORS, CUSTOM_MAX_ARTIFACT_BYTES, CUSTOM_MAX_INPUT_BYTES,
-    CUSTOM_MAX_OUTPUT_BYTES, CUSTOM_MAX_PACKAGE_BYTES, CUSTOM_MAX_RUNTIME_SECONDS, CUSTOM_MAX_RUNS,
+    CUSTOM_MAX_OUTPUT_BYTES, CUSTOM_MAX_PACKAGE_BYTES, CUSTOM_MAX_RESULT_BYTES,
+    CUSTOM_MAX_RUNTIME_SECONDS, CUSTOM_MAX_RUNS,
     CUSTOM_POLICY_KEYS, CUSTOM_POLICY_NAME, CUSTOM_RESERVATIONS_NAME, KaggleLaunchGate,
     custom_policy_digest, custom_policy_is_valid, policy_is_valid,
 )
@@ -146,7 +147,8 @@ def custom_bundle(project_root: Path, artifacts: Path, *, contract: dict, run_id
                   data_path: str = DATA, timeout: int = 60, max_output_bytes: int = 262_144,
                   preflight: bool = True, python: str = PROVEN_PYTHON,
                   evaluation: dict | None = None, notebook_type: str = "ETC",
-                  task_subtype: str = "Processing", result_schema: dict | None = None):
+                  task_subtype: str = "Processing", result_schema: dict | None = None,
+                  device: str = "cpu"):
     data_bytes = (project_root / data_path).read_bytes()
     source_sha256 = hashlib.sha256(SOURCE).hexdigest()
     spec = {"recipe": contract["recipe"], "provider": "kaggle",
@@ -160,7 +162,7 @@ def custom_bundle(project_root: Path, artifacts: Path, *, contract: dict, run_id
             "data_spec": {"path": data_path}, "data_path": data_path,
             "data_path_sha256": hashlib.sha256(data_bytes).hexdigest(),
             "result_schema": result_schema if result_schema is not None else contract["result_schema"],
-            "preflight": preflight, "timeout_seconds": timeout,
+            "preflight": preflight, "timeout_seconds": timeout, "device": device,
             "max_output_bytes": max_output_bytes, "module_contract": contract,
             "research_proposal": {"request_id": REQUEST_ID, "context_sha256": "1" * 64,
                                   "diff_sha256": "2" * 64, "source_sha256": source_sha256,
@@ -210,13 +212,14 @@ def test_a_document_saved_under_the_previous_ceilings_still_validates(tmp_path):
     # The two real technical constraints of the private transfer are unchanged.
     assert custom_policy_is_valid(custom_policy(max_package_bytes=CUSTOM_MAX_PACKAGE_BYTES + 1)) is False
     assert custom_policy_is_valid(custom_policy(max_input_bytes=CUSTOM_MAX_INPUT_BYTES + 1)) is False
-    # A GPU or TPU claim is still refused while the manifest carries no device vocabulary
-    # for it: no accelerator is accepted here that the frozen manifest cannot describe.
-    assert custom_policy_is_valid(custom_policy(accelerator="GPU")) is False
+    # An accelerator the route cannot describe end to end is still refused; CPU and GPU
+    # are the two the frozen manifest, the runner and the request can agree on.
+    assert custom_policy_is_valid(custom_policy(accelerator="GPU"))
     assert custom_policy_is_valid(custom_policy(accelerator="CUDA")) is False
+    assert custom_policy_is_valid(custom_policy(accelerator="TPU")) is False
     # G1's own validator keeps its exact smoke shape: a custom document is not one.
     assert policy_is_valid(custom_policy()) is False and policy_is_valid(smoke_policy())
-    assert set(CUSTOM_ACCELERATORS) == {"CPU"}
+    assert set(CUSTOM_ACCELERATORS) == {"CPU", "GPU"}
 
 
 def test_an_owner_can_declare_a_budget_that_carries_real_training(tmp_path):
@@ -236,7 +239,8 @@ def test_an_owner_can_declare_a_budget_that_carries_real_training(tmp_path):
                                 "max_input_bytes": CUSTOM_MAX_INPUT_BYTES,
                                 "max_output_bytes": CUSTOM_MAX_OUTPUT_BYTES,
                                 "max_artifact_output_bytes": CUSTOM_MAX_ARTIFACT_BYTES,
-                                "accelerators": ["CPU"]}
+                                "max_result_output_bytes": CUSTOM_MAX_RESULT_BYTES,
+                                "accelerators": ["CPU", "GPU"]}
     for field, value in (("max_runs", CUSTOM_MAX_RUNS + 1),
                          ("max_runtime_seconds", CUSTOM_MAX_RUNTIME_SECONDS + 1),
                          ("max_output_bytes", CUSTOM_MAX_OUTPUT_BYTES + 1)):
@@ -244,6 +248,42 @@ def test_an_owner_can_declare_a_budget_that_carries_real_training(tmp_path):
             gate.configure_custom(ACCOUNT, USERNAME, allowed_recipes=["project.measurements"],
                                   **{field: value})
     assert gate.custom_status(ACCOUNT)["used_runs"] == 0
+
+
+def test_a_gpu_allowance_needs_a_cuda_pin_and_never_stamps_one_on_a_cpu_run(tmp_path):
+    """A GPU allowance is a mapping, not a wish: policy, frozen pin and real device agree."""
+    from agent_platform.execution.runner import _verified_environment
+    gate = gate_for(tmp_path)
+    with pytest.raises(ValueError, match="implemented accelerator"):
+        gate.configure_custom(ACCOUNT, USERNAME, allowed_recipes=["project.measurements"],
+                              accelerator="TPU")
+    gate.configure_custom(ACCOUNT, USERNAME, allowed_recipes=["project.measurements"], accelerator="GPU",
+                          enable=True, launch_authorized=True)
+    assert gate.custom_status(ACCOUNT)["accelerator"] == "GPU"
+    # A CPU bundle under a GPU allowance is refused, and a CUDA bundle under the default
+    # CPU allowance is refused: the pin and the policy must name the same device.
+    cpu_bundle, cpu_digest, cpu_manifest = bundle_manifest(
+        gate_for(tmp_path / "cpu-root").project_root, tmp_path / "cpu-artifacts")
+    assert cpu_manifest["resource_limits"]["device"] == "cpu"
+    with pytest.raises(RuntimeError, match="does not match the accelerator"):
+        gate.custom_context(ACCOUNT, USERNAME, cpu_manifest, cpu_digest)
+    cuda_bundle, cuda_digest, cuda_manifest = bundle_manifest(
+        gate_for(tmp_path / "gpu-root").project_root, tmp_path / "gpu-artifacts", device="cuda")
+    assert cuda_manifest["resource_limits"]["device"] == "cuda"
+    context = gate.custom_context(ACCOUNT, USERNAME, cuda_manifest, cuda_digest)
+    assert context["accelerator"] == "GPU"
+    gate.configure_custom(ACCOUNT, USERNAME, allowed_recipes=["project.measurements"], enable=True,
+                          launch_authorized=True)
+    with pytest.raises(RuntimeError, match="does not match the accelerator"):
+        gate.custom_context(ACCOUNT, USERNAME, cuda_manifest, cuda_digest)
+    # Fail closed on this physical CPU machine: the pinned bundle is refused instead of
+    # producing a run that claims a device it never had.
+    assert _verified_environment(cpu_manifest)["device"] == "cpu"
+    with pytest.raises(RuntimeError, match="CUDA device"):
+        _verified_environment(cuda_manifest)
+    with pytest.raises(ValueError, match="unsupported device"):
+        _verified_environment({"resource_limits": {"device": "gpu"}})
+    assert cuda_bundle.is_dir()
 
 
 def test_custom_policy_is_absent_by_default_and_pins_only_a_proven_python(tmp_path):
@@ -265,7 +305,8 @@ def test_custom_policy_is_absent_by_default_and_pins_only_a_proven_python(tmp_pa
             "allowed_competitions": [], "allowed_datasets": []}
     assert custom_policy_is_valid(good) is True
     assert custom_policy_is_valid({**good, "device": "gpu"}) is False
-    assert custom_policy_is_valid({**good, "accelerator": "GPU"}) is False
+    assert custom_policy_is_valid({**good, "accelerator": "GPU"}) is True
+    assert custom_policy_is_valid({**good, "accelerator": "TPU"}) is False
     assert custom_policy_is_valid({**good, "private": False}) is False
     assert custom_policy_is_valid({**good, "allowed_recipes": ["training.linear_synthetic"]}) is False
     assert custom_policy_is_valid({**good, "allowed_datasets": ["someone/data"]}) is False
@@ -465,7 +506,9 @@ def test_custom_refuses_code_data_dependency_and_traversal_drift(tmp_path):
             (lambda value: value.__setitem__("preflight", {"enabled": False}), "preflight to be enabled"),
             (lambda value: value.__setitem__("notebook_type", "TRAINING"), "task kind"),
             (lambda value: value.__setitem__("resource_limits", {**value["resource_limits"], "device": "gpu"}),
-             "private CPU only"),
+             "does not match the accelerator"),
+            (lambda value: value.__setitem__("resource_limits", {**value["resource_limits"], "device": "cuda"}),
+             "does not match the accelerator"),
             (lambda value: value.__setitem__("result_schema", {**value["result_schema"], "metrics_allowed": True}),
              "ETC output contract"),
             (lambda value: value.__setitem__("evaluation", {"metric": "mse"}), "ETC output contract"),

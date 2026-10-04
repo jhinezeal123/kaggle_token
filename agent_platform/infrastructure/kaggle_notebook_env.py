@@ -17,7 +17,7 @@ from typing import Any, Callable
 
 from agent_platform.execution.bundle import load_verified
 from agent_platform.infrastructure.kaggle_bundle import build_private_package
-from agent_platform.infrastructure.kaggle_gate import KaggleLaunchGate
+from agent_platform.infrastructure.kaggle_gate import CUSTOM_MAX_ARTIFACT_BYTES, CUSTOM_MAX_RESULT_BYTES, KaggleLaunchGate
 from agent_platform.ports.notebook_env import CancellationReceipt, LaunchReceipt, LogDelta, OutputManifest, RunObservation, MonitorPolicy
 
 
@@ -396,10 +396,12 @@ class KaggleNotebookEnv:
                                                          package["archive_size_bytes"],package["manifest"],
                                                          manifest_sha256=value["manifest_sha256"],
                                                          pinned_policy_sha256=custom_policy_sha256)
+            # The provider option follows the accelerator this exact attempt was authorized
+            # for, and only then: a CPU document can never produce a GPU request.
             request = {"slug": value["slug"], "new_title": value.get("new_title") or f"AILab {value['run_id'][-8:]}",
                        "text": Path(value["package_path"]).read_text(encoding="utf-8"),
                        "kernel_type": "notebook", "language": "python", "is_private": True,
-                       "enable_internet": False,"enable_gpu":False,"enable_tpu":False,
+                       "enable_internet": False,"enable_gpu":policy.get("accelerator")=="GPU","enable_tpu":False,
                        "session_timeout_seconds":policy["max_runtime_seconds"],
                        "kernel_execution_type":"SAVE_AND_RUN_ALL",
                        "dataset_data_sources":[],"competition_data_sources":[],
@@ -702,9 +704,9 @@ class KaggleNotebookEnv:
                 raise RuntimeError("Pinned bundle has no valid output collection byte limit")
             collection_cap=min(100_000_000,declared_cap)
             result_item=remote_files["output/result.json"]
-            if result_item["size"]>min(8_000_000,collection_cap):
+            if result_item["size"]>min(CUSTOM_MAX_RESULT_BYTES,collection_cap):
                 raise RuntimeError("Kaggle result exceeds the pinned collection byte limit")
-            result_bytes=client.download_output(result_item["url"],max_bytes=min(8_000_000,collection_cap))
+            result_bytes=client.download_output(result_item["url"],max_bytes=min(CUSTOM_MAX_RESULT_BYTES,collection_cap))
             if len(result_bytes)!=result_item["size"]:
                 raise RuntimeError("Kaggle result length differs from the exact session listing")
             try:result_hint=json.loads(result_bytes.decode("utf-8"))
@@ -734,10 +736,10 @@ class KaggleNotebookEnv:
                 for relative in sorted(needed):
                     item=remote_files.get(relative)
                     if item is None:raise RuntimeError(f"Kaggle output is missing required file {relative}")
-                    if item["size"]>min(8_000_000,collection_cap-total):
+                    if item["size"]>min(CUSTOM_MAX_ARTIFACT_BYTES,collection_cap-total):
                         raise RuntimeError("Kaggle output exceeds the pinned collection byte limit")
                     raw=result_bytes if relative=="output/result.json" else client.download_output(
-                        item["url"],max_bytes=min(8_000_000,collection_cap-total))
+                        item["url"],max_bytes=min(CUSTOM_MAX_ARTIFACT_BYTES,collection_cap-total))
                     if len(raw)!=item["size"]:raise RuntimeError("Kaggle output byte length differs from the exact session listing")
                     total+=len(raw)
                     if total>collection_cap:

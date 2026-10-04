@@ -66,10 +66,16 @@ CUSTOM_MAX_INPUT_BYTES = 20_000_000
 CUSTOM_MAX_OUTPUT_BYTES = 100_000_000
 CUSTOM_MAX_RUNTIME_SECONDS = 43_200
 CUSTOM_MAX_RUNS = 1_000
-# One artifact is still fetched whole into memory, so its own bound stays where the SDK
-# client's download bound already is; a larger single file needs a streaming helper first.
-CUSTOM_MAX_ARTIFACT_BYTES = 8_000_000
-CUSTOM_ACCELERATORS = ("CPU",)
+# One artifact is streamed in bounded chunks and refused the moment it exceeds its own
+# limit, so a checkpoint may use the whole aggregate; only the small result envelope keeps
+# its own tighter bound because it is parsed as JSON in memory.
+CUSTOM_MAX_ARTIFACT_BYTES = 100_000_000
+CUSTOM_MAX_RESULT_BYTES = 8_000_000
+# The accelerators this route can describe end to end: the frozen manifest carries the
+# device, the runner proves it in the target runtime, and the request asks the provider
+# for exactly that. CPU stays the default, and G1 keeps its own CPU-only path.
+CUSTOM_ACCELERATORS = ("CPU", "GPU")
+_CUSTOM_DEVICE = {"CPU": "cpu", "GPU": "cuda"}
 CUSTOM_POLICY_KEYS = (
     "version", "enabled", "launch_authorized", "account_ref", "username", "private",
     "accelerator", "data_scope", "target_python", "allowed_recipes", "max_runs",
@@ -96,7 +102,7 @@ def custom_policy_is_valid(value: Any) -> bool:
         return False
     if not safe_identity(value.get("account_ref")) or not safe_identity(value.get("username")):
         return False
-    if value.get("private") is not True or value.get("accelerator") != "CPU":
+    if value.get("private") is not True or value.get("accelerator") not in CUSTOM_ACCELERATORS:
         return False
     if value.get("data_scope") != "embedded-pinned-file":
         return False
@@ -403,18 +409,19 @@ class KaggleLaunchGate:
                 "max_package_bytes":policy["max_package_bytes"],
                 "max_input_bytes":policy["max_input_bytes"],
                 "max_output_bytes":policy["max_output_bytes"],
-                "accelerator":"CPU","private":True,"data_scope":"one embedded pinned input file",
+                "accelerator":policy["accelerator"],"private":True,"data_scope":"one embedded pinned input file",
                 # The exact choices a client may offer come from the gate, so a CLI or
                 # view never has to hardcode a bound this gate would refuse.
                 "bounds":{"max_runs":CUSTOM_MAX_RUNS,"max_runtime_seconds":CUSTOM_MAX_RUNTIME_SECONDS,
                           "max_package_bytes":CUSTOM_MAX_PACKAGE_BYTES,"max_input_bytes":CUSTOM_MAX_INPUT_BYTES,
                           "max_output_bytes":CUSTOM_MAX_OUTPUT_BYTES,
                           "max_artifact_output_bytes":CUSTOM_MAX_ARTIFACT_BYTES,
+                          "max_result_output_bytes":CUSTOM_MAX_RESULT_BYTES,
                           "accelerators":list(CUSTOM_ACCELERATORS)}}
 
     def configure_custom(self, account_ref: str, username: str, *, allowed_recipes: list[str],
-                         target_python: str | None = None, enable: bool = False,
-                         launch_authorized: bool = False, max_runs: int = 1,
+                         target_python: str | None = None, accelerator: str = "CPU",
+                         enable: bool = False, launch_authorized: bool = False, max_runs: int = 1,
                          max_runtime_seconds: int = 900, max_package_bytes: int = 1_000_000,
                          max_input_bytes: int = 1_000_000,
                          max_output_bytes: int = 1_000_000) -> dict[str, Any]:
@@ -431,6 +438,9 @@ class KaggleLaunchGate:
                 or any(not isinstance(item,str) or _CUSTOM_RECIPE.fullmatch(item) is None for item in allowed_recipes)
                 or len(set(allowed_recipes)) != len(allowed_recipes)):
             raise ValueError("Allowed custom recipes must be 1 to 16 unique exact project.<identifier> names")
+        if accelerator not in CUSTOM_ACCELERATORS:
+            raise ValueError("A custom Kaggle allowance authorizes only an implemented accelerator: "
+                             + ", ".join(CUSTOM_ACCELERATORS))
         if type(max_runs) is not int or not 1 <= max_runs <= CUSTOM_MAX_RUNS:
             raise ValueError(f"Custom run count must be from 1 to {CUSTOM_MAX_RUNS}")
         if type(max_runtime_seconds) is not int or not 60 <= max_runtime_seconds <= CUSTOM_MAX_RUNTIME_SECONDS:
@@ -450,7 +460,7 @@ class KaggleLaunchGate:
         if (enable or launch_authorized) and not self._identity_record(account_ref,username):
             raise RuntimeError("Run `ailab kaggle verify <account-ref>` and confirm the exact owner identity before enabling a custom Kaggle allowance")
         value={"version":CUSTOM_POLICY_VERSION,"enabled":bool(enable),"launch_authorized":bool(launch_authorized),
-               "account_ref":account_ref,"username":username,"private":True,"accelerator":"CPU",
+               "account_ref":account_ref,"username":username,"private":True,"accelerator":accelerator,
                "data_scope":"embedded-pinned-file","target_python":proven,
                "allowed_recipes":sorted(allowed_recipes),"max_runs":max_runs,
                "max_runtime_seconds":max_runtime_seconds,"max_package_bytes":max_package_bytes,
@@ -492,7 +502,8 @@ class KaggleLaunchGate:
                 "max_runtime_seconds":policy["max_runtime_seconds"],
                 "max_package_bytes":policy["max_package_bytes"],
                 "max_input_bytes":policy["max_input_bytes"],
-                "max_output_bytes":policy["max_output_bytes"]}
+                "max_output_bytes":policy["max_output_bytes"],
+                "accelerator":policy["accelerator"]}
 
     def authorize_custom(self, account_ref: str, username: str, run_id: str, package_bytes: int,
                          manifest: dict[str, Any], manifest_sha256: str | None = None,
@@ -561,8 +572,8 @@ class KaggleLaunchGate:
         if manifest.get("preflight",{}).get("enabled") is not True:
             raise RuntimeError("A custom Kaggle attempt requires its declared preflight to be enabled")
         limits=manifest.get("resource_limits") if isinstance(manifest.get("resource_limits"),dict) else {}
-        if limits.get("device")!="cpu":
-            raise RuntimeError("Custom Kaggle execution is private CPU only")
+        if limits.get("device")!=_CUSTOM_DEVICE.get(policy["accelerator"]):
+            raise RuntimeError("Pinned device does not match the accelerator this custom allowance authorized")
         if type(limits.get("timeout_seconds")) is not int or limits["timeout_seconds"]>policy["max_runtime_seconds"]:
             raise RuntimeError("Pinned runtime exceeds the custom Kaggle policy bound")
         if type(limits.get("max_output_bytes")) is not int or limits["max_output_bytes"]>policy["max_output_bytes"]:

@@ -127,23 +127,37 @@ accepts, so a client can offer exactly those choices instead of hardcoding them:
 | `max_package_bytes` | 22 000 000 | real technical constraint of the private deployment transfer |
 | `max_input_bytes` | 20 000 000 | real technical constraint of the single embedded pinned file |
 | `max_output_bytes` | 100 000 000 | the collector's own aggregate bound, `min(100_000_000, declared_cap)` |
-| `max_artifact_output_bytes` | 8 000 000 | one artifact is fetched whole into memory; a larger single file needs a streaming helper first |
-| `accelerators` | `["CPU"]` | nothing is accepted that the frozen manifest cannot describe |
+| `max_artifact_output_bytes` | 100 000 000 | one artifact is streamed in bounded chunks and refused the moment it exceeds its limit |
+| `max_result_output_bytes` | 8 000 000 | the result envelope is parsed as JSON in memory, so it keeps its own tighter bound |
+| `accelerators` | `["CPU", "GPU"]` | the two the policy, the frozen pin, the runner and the request can agree on |
 
 Every value stays a bounded, explicit owner declaration and the allowance is still off
 by default (`enabled` and `launch_authorized` must both be given). G1 smoke keeps its own
 separate, much smaller caps, its own reservation counter and its own document.
 
+## Choosing an accelerator
+
+`accelerator` is a policy field with `CPU` (default) or `GPU`, and it is honoured only
+where all four layers agree:
+
+1. the policy names the accelerator;
+2. the deployment is packaged with `spec["device"]` = `cpu` or `cuda` and the frozen
+   `manifest.resource_limits.device` carries it;
+3. `custom_context`/`authorize_custom` refuse any mismatch between the two before a
+   single provider request is sent;
+4. the request sets `enable_gpu` only for a `GPU` allowance (`enable_tpu` stays false,
+   the kernel stays private), and the **runner proves the device in the target runtime**:
+   a `cuda` pin is refused unless `torch.cuda.is_available()`, so a CPU machine can never
+   produce a run stamped as a GPU one.
+
+State of the evidence: this is metadata, unit and fail-closed proof only. A GPU-policy
+attempt is asserted to set `enable_gpu: true`, a CUDA-pinned bundle is asserted to be
+refused on this CPU machine with no run started (`device: gpu` is refused as an
+unsupported device), and the CPU route is unchanged and still green. **No live GPU
+attempt has been run and no GPU success is claimed.**
+
 ## Not available on this route
 
-* **Free GPU/TPU.** The request builder already carries `enable_gpu`/`enable_tpu` and the
-  SDK client already forwards `enable_gpu`, `enable_tpu` and `machine_shape`, but the pinned
-  manifest and the runner hardcode `device: "cpu"` (`execution/bundle.py:284`,
-  `execution/runner.py:116`) and the gate requires `resource_limits.device == "cpu"` and
-  `environment.device == "cpu"`. Asking the provider for a GPU while the frozen manifest
-  says CPU would be a false claim and would leave local CPU runs indistinguishable from GPU
-  ones, so no accelerator is offered until the device vocabulary and a real in-runner device
-  assertion exist.
 * **Mounted competition or dataset input.** The request sends empty source lists and the
   policy requires exactly one embedded, hash-pinned file. A mount must be pinned to exact
   immutable bytes (owner, slug and version) before it can be frozen in the manifest; an

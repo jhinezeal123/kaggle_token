@@ -406,7 +406,7 @@ class KaggleSdkAccountClient:
 
     def download_output(self, url: str, *, max_bytes: int = 8_000_000) -> bytes:
         self._ensure_open()
-        if type(max_bytes) is not int or not 1 <= max_bytes <= 8_000_000:
+        if type(max_bytes) is not int or not 1 <= max_bytes <= 100_000_000:
             raise ValueError("Kaggle output size is outside the supported bound")
         if not self._direct:
             return self._in_child("download_output", (url, max_bytes))

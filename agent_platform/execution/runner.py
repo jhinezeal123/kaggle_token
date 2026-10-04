@@ -109,11 +109,32 @@ def _load_workload(bundle:Path):
         raise ValueError("Workload must implement preflight(context) and run(context)")
     return module
 
+def _verified_environment(manifest):
+    """The device this run may truthfully claim, proven here and never assumed.
+
+    A CPU pin is used as-is. A CUDA pin is refused unless this runtime really has a
+    CUDA device, so a CPU machine can never silently produce a run that claims a GPU.
+    """
+    declared=manifest.get("resource_limits",{}).get("device","cpu")
+    if declared=="cpu":
+        return {"python":f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+                "device":"cpu","amp":"not applicable"}
+    if declared!="cuda":
+        raise ValueError("Pinned bundle declares an unsupported device")
+    try:
+        import torch
+    except ImportError as exc:
+        raise RuntimeError("The pinned bundle declares a CUDA device but this runtime has no CUDA-capable framework") from exc
+    if not torch.cuda.is_available():
+        raise RuntimeError("The pinned bundle declares a CUDA device but no CUDA device is available in this runtime")
+    return {"python":f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+            "device":"cuda","amp":"not applicable"}
+
 def _context(bundle,manifest,out_dir,resume_state=None):
     return {"config":manifest["config"],"input_dir":bundle/"input","output_dir":out_dir,"run_id":manifest["run_id"],
         "source_sha256":manifest["source"]["sha256"],"data_sha256":manifest["data_sha256"],
         "inputs":manifest["inputs"],"task_subtype":manifest["task_subtype"],"result_schema":manifest["result_schema"],
-        "evaluation_sha256":manifest["evaluation_sha256"],"compatibility_sha256":manifest["compatibility_sha256"],"environment":{"python":f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}","device":"cpu","amp":"not applicable"},
+        "evaluation_sha256":manifest["evaluation_sha256"],"compatibility_sha256":manifest["compatibility_sha256"],"environment":_verified_environment(manifest),
         "resume_state":resume_state}
 
 def _resume(bundle,manifest):

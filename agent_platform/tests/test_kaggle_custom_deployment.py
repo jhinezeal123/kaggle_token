@@ -166,6 +166,28 @@ def test_custom_submission_refuses_after_policy_edit_and_records_one_private_cpu
     assert gate._used_in(gate.custom_reservations, ACCOUNT) == 1
 
 
+def test_a_gpu_allowance_asks_the_provider_and_still_refuses_a_cpu_machine(tmp_path):
+    """The only truthful GPU claim: policy, frozen pin and the request all say cuda."""
+    from agent_platform.execution.runner import _verified_environment
+    gate = enabled_gate(tmp_path, accelerator="GPU")
+    contract = policy.custom_contract(gate.project_root)
+    bundle, digest = policy.custom_bundle(gate.project_root, tmp_path / "artifacts", contract=contract,
+                                          device="cuda")
+    env = environment(tmp_path, gate)
+    handle = env.prepare(str(bundle), RUN_ID, digest, {"account_ref": ACCOUNT, "account_username": USERNAME})
+    env.submit(handle)
+    request = created[-1].requests[0]
+    assert request["enable_gpu"] is True and request["enable_tpu"] is False
+    assert request["is_private"] is True and request["enable_internet"] is False
+    manifest = policy.load_verified(bundle, digest)
+    assert manifest["resource_limits"]["device"] == "cuda"
+    assert gate.custom_status()["accelerator"] == "GPU"
+    # This machine has no CUDA device: the pinned bundle is refused before preflight and
+    # before main, so no CPU run is ever stamped as a GPU one.
+    with pytest.raises(RuntimeError, match="CUDA device"):
+        _verified_environment(manifest)
+
+
 def test_custom_notebook_is_four_protected_cells_over_the_pinned_csv_archive(tmp_path):
     gate = enabled_gate(tmp_path)
     contract = policy.custom_contract(gate.project_root)
