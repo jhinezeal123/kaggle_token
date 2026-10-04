@@ -22,7 +22,7 @@ from agent_platform.application.notion_logs import LogRedactionError, redact_log
 from agent_platform.ports.notion import NotionTransportError
 from agent_platform.ports.notion_notes import (
     HISTORY_DEFAULT_LIMIT, MAX_NOTES_CHARS, MENTION_LIMIT, NotesBinding, NotesObservation,
-    history_after, history_limit,
+    RemoteComments, history_after, history_limit,
 )
 
 
@@ -46,6 +46,23 @@ ACTION_ACTOR_REVOKED = "The owner who requested this import no longer has permis
 ACTION_ACTOR_MISSING = "This import carries no captured requester; an owner must refresh it again"
 ACTION_RETRYABLE = "The provider read was interrupted; the coordinator retries this import automatically"
 ACTION_INTERNAL = "Inspect coordinator health, then refresh this run's team notes"
+ACTION_COMMENTS_FORBIDDEN = "Enable this connection's read comment capabilities in Notion, then refresh"
+ACTION_COMMENTS_UNAVAILABLE = "The comments of this run's Notion page could not be read; refresh again later"
+ACTION_COMMENTS_PARTIAL = ("The provider returned only part of this run page's discussion; open the page in "
+                           "Notion to read the rest, then refresh")
+ACTION_COMMENTS_OVERSIZED = (f"The imported notes and discussion together are longer than the platform's "
+                             f"{MAX_NOTES_CHARS}-character snapshot bound, so the discussion is kept as a "
+                             "bounded excerpt; shorten the notes or resolve some comments in Notion, then refresh")
+COMMENTS_TITLE = "### Notion comments (unresolved, imported read-only"
+COMMENTS_TRUNCATED = "NOTION_NOTES_COMMENTS_OVERSIZED"
+# Reasons a discussion read is not a complete one, in the provider's own words: an
+# unreadable discussion keeps the failure category, a partially returned one is the
+# existing incomplete read.
+COMMENTS_PARTIAL_REASON = "NOTION_NOTES_INCOMPLETE"
+COMMENTS_PERMISSION = ("NOTION_FORBIDDEN", "NOTION_UNAUTHORIZED")
+# Never dropped, even when the notes excerpt already fills the snapshot bound: the
+# stored value always says that it holds only part of the discussion.
+COMMENTS_MARKER = "\n[discussion truncated: the snapshot bound was reached]\n"
 
 _REFUSALS = {
     "NOTION_NOTES_PROPERTY_MISSING": ACTION_PROPERTY_MISSING,
@@ -61,6 +78,9 @@ _REFUSALS = {
 }
 _PARKED = ("NOTION_FORBIDDEN", "NOTION_UNAUTHORIZED", "NOTION_NOT_FOUND", "NOTION_NOTES_PAGE_UNREADABLE",
            "NOTION_NOTES_PAGE_IDENTITY")
+# Failures of the attempt itself, not of one provider read: they keep the released
+# classification instead of being reported as a comments problem.
+_JOB_LEVEL = ("NOTION_JOB_SCOPE_REQUIRED", "NOTION_JOB_DEADLINE")
 # Status fields any projection may carry. The stored digest is safe hash metadata;
 # no token, raw provider body or foreign URL is reachable from this allowlist.
 STATUS_FIELDS = (
@@ -103,7 +123,75 @@ def observation_digest(text, *, complete, truncated, mentions, source):
     }).encode("utf-8")).hexdigest()
 
 
-def plan(remote, *, observed_at=None):
+def _comments_header(comments, shown, *, cut):
+    """Header of the imported section, always stating its real coverage.
+
+    `shown` is what the stored snapshot actually holds, never what the page returned:
+    a bounded excerpt, an entry the adapter could not read and a longer discussion are
+    each named here, so the section can never read as a complete discussion.
+    """
+    bits = [f"{shown} of {len(comments.comments)} shown"] if cut or shown != len(comments.comments) \
+        else [f"first {shown}"]
+    if comments.omitted:
+        bits.append(f"{comments.omitted} entries omitted")
+    if comments.has_more:
+        bits.append("more available in Notion")
+    return f"\n\n---\n{COMMENTS_TITLE}, {', '.join(bits)})\n"
+
+
+def _comment_line(comment):
+    """One attributed comment line; a body is redacted like any other provider text."""
+    try:
+        body = redact_log_text(comment.text)
+    except LogRedactionError:
+        body = "[withheld: this comment could not be safely redacted]"
+    marks = []
+    if comment.edited:
+        marks.append(f"edited {comment.last_edited_time}")
+    if comment.truncated:
+        marks.append("body truncated")
+    suffix = f" ({'; '.join(marks)})" if marks else ""
+    return (f"- {comment.created_time} · user {comment.created_by_id or 'unknown'} · "
+            f"{comment.comment_id}{suffix}: {body}\n")
+
+
+def comments_section(comments, room):
+    """One bounded section, the fact that it is bounded, and the unbound rendering.
+
+    Returns `(text, cut, whole)`. The whole discussion is stored when it fits inside
+    `room`; when it does not, the section keeps the notes bound, reports how many
+    comments it really holds, keeps a truncation marker that is never dropped and
+    returns `cut=True`, so a snapshot that lost content it had read can never pass as
+    the accepted revision. `whole` is the same section without the bound, so the stored
+    digest still covers content this snapshot could not hold. Only these are left out
+    silently: nothing. A longer provider discussion, an unreadable entry and a body
+    longer than the per-comment bound are each named in the section itself.
+    """
+    if comments is None:
+        return "", False, ""
+    if comments.unavailable_reason:
+        text = (f"\n\n---\n{COMMENTS_TITLE}, unreadable)\n"
+                f"Notion comments could not be read ({comments.unavailable_reason}); this is not a "
+                "statement that there are none.\n")
+        return text, False, text
+    if not comments.comments and not comments.has_more and not comments.omitted:
+        text = f"\n\n---\n{COMMENTS_TITLE})\nNo comments returned by Notion for this page.\n"
+        return text, False, text
+    lines = [_comment_line(comment) for comment in comments.comments]
+    whole = _comments_header(comments, len(lines), cut=False) + "".join(lines)
+    if len(whole) <= room and not any(comment.truncated for comment in comments.comments):
+        return whole, False, whole
+    kept, size = [], len(COMMENTS_MARKER)
+    for line in lines:
+        header = _comments_header(comments, len(kept) + 1, cut=True)
+        if len(header) + size + len(line) > room:
+            break
+        kept.append(line)
+        size += len(line)
+    return _comments_header(comments, len(kept), cut=True) + "".join(kept) + COMMENTS_MARKER, True, whole
+
+
+def plan(remote, *, comments=None, observed_at=None):
     """Classify one provider read into an observation or an explicit refusal.
 
     Returns `(observation, category, action)`: exactly one of the observation or
@@ -115,6 +203,12 @@ def plan(remote, *, observed_at=None):
     provider itself may have truncated, or one longer than the platform's bound,
     is an observation that is explicitly *not* complete: it stays visible as a
     labelled bounded diagnostic and never becomes the accepted revision.
+
+    `comments` is the same attempt's single bounded comments read, or None when the
+    transport serves no comments at all. It shares the notes bound and the notes
+    completeness flags: the discussion is appended to the same immutable snapshot, and
+    any part of it that had to be left out makes the whole observation not complete,
+    so a bounded excerpt is never mistaken for the accepted team value.
     """
     observed_at = observed_at or _now()
     if not remote.present:
@@ -139,20 +233,53 @@ def plan(remote, *, observed_at=None):
             return None, "NOTION_NOTES_UNSAFE", ACTION_UNSAFE
     else:
         safe = ""
-    truncated = len(safe) > MAX_NOTES_CHARS
+    notes_overflow = len(safe) > MAX_NOTES_CHARS
+    truncated = notes_overflow
     stored = safe[:MAX_NOTES_CHARS]
-    complete = reason is None and not truncated
+    section, comments_cut, whole_section = comments_section(comments, MAX_NOTES_CHARS - len(stored))
+    cut_by_section = False
+    if len(stored) + len(section) > MAX_NOTES_CHARS:
+        # The section's own coverage statement and truncation marker are never
+        # dropped, not even when the notes excerpt already fills the bound: the notes
+        # excerpt gives up exactly the space they need, and a notes value shortened
+        # that way is itself reported instead of silently trimmed.
+        cut_by_section = len(section) > MAX_NOTES_CHARS - len(stored)
+        stored = stored[:max(0, MAX_NOTES_CHARS - len(section))]
+        truncated = truncated or cut_by_section
+    stored += section
+    # A complete imported value needs both sides complete: the notes read itself, the
+    # discussion read as the provider returned it (nothing longer held back, nothing
+    # unreadable, no entry dropped) and every value this platform chose to cut. Only a
+    # cut of the platform's own bounds is reported as an oversized value; a discussion
+    # the provider only returned in part is the existing incomplete read.
+    unreadable = comments is not None and comments.unavailable_reason is not None
+    provider_partial = comments is not None and not unreadable and (
+        comments.has_more or bool(comments.omitted))
+    own_cut = cut_by_section or comments_cut
+    truncated = notes_overflow or own_cut
+    complete = reason is None and not truncated and not provider_partial and not unreadable
     if complete:
         source, partial_reason, required_action = ("text" if stored else "empty"), None, None
     else:
         source = "diagnostic"
-        partial_reason = "NOTION_NOTES_OVERSIZED" if truncated else reason
-        required_action = ACTION_OVERSIZED if truncated else (
-            ACTION_MENTION_LIMIT if partial_reason == "NOTION_NOTES_MENTION_LIMIT" else ACTION_INCOMPLETE)
+        if unreadable:
+            partial_reason = comments.unavailable_reason
+            required_action = ACTION_COMMENTS_FORBIDDEN \
+                if partial_reason in COMMENTS_PERMISSION else ACTION_COMMENTS_UNAVAILABLE
+        elif notes_overflow:
+            partial_reason, required_action = "NOTION_NOTES_OVERSIZED", ACTION_OVERSIZED
+        elif own_cut:
+            partial_reason, required_action = COMMENTS_TRUNCATED, ACTION_COMMENTS_OVERSIZED
+        elif provider_partial:
+            partial_reason, required_action = COMMENTS_PARTIAL_REASON, ACTION_COMMENTS_PARTIAL
+        else:
+            partial_reason = reason
+            required_action = ACTION_MENTION_LIMIT if partial_reason == "NOTION_NOTES_MENTION_LIMIT" \
+                else ACTION_INCOMPLETE
     return NotesObservation(
         source=source,
-        digest=observation_digest(safe, complete=complete, truncated=truncated, mentions=mentions,
-                                  source=source),
+        digest=observation_digest(safe + whole_section, complete=complete, truncated=truncated,
+                                  mentions=mentions, source=source),
         text=stored, text_chars=len(stored), complete=complete, truncated=truncated, mentions=mentions,
         observed_at=observed_at, page_last_edited_time=remote.page_last_edited_time,
         page_editor_id=remote.page_editor_id, partial_reason=partial_reason,
@@ -267,9 +394,25 @@ class NotionNotesService:
             self.transport.assert_job_active()
         except NotionTransportError as error:
             return self._failure(job, attempt, error)
+        comments = None
+        read_comments = getattr(self.transport, "get_run_comments", None)
+        if callable(read_comments):
+            # One bounded comments read per refresh, through the same lease and the
+            # same deadline as the notes read it belongs to.
+            try:
+                comments = read_comments(attempt.remote_page_id, expected=attempt.identity)
+            except NotionTransportError as error:
+                if error.category in _JOB_LEVEL:
+                    return self._failure(job, attempt, error)
+                state = self.store.state(run_id)
+                if state is not None and state.current_revision is not None:
+                    # A last good snapshot exists: it is never replaced because the
+                    # discussion alone could not be read.
+                    return self._comments_failure(job, attempt, error)
+                comments = RemoteComments(unavailable_reason=error.category or "NOTION_INTERNAL")
         if not self.store.owns_active_claim(job.id, lease_token):
             return JobDisposition()
-        observation, category, action = plan(remote)
+        observation, category, action = plan(remote, comments=comments)
         if observation is None:
             self.store.refuse(job.id, binding_version, lease_token, run_id, category=category, action=action)
             return JobDisposition()
@@ -298,3 +441,23 @@ class NotionNotesService:
                                   category=category)
         self.store.fail(*fencing, category=category, action=ACTION_INTERNAL)
         return JobDisposition(category=category)
+
+    def _comments_failure(self, job, attempt, error):
+        """Record an unreadable discussion without touching the last good snapshot.
+
+        Only reached when a current revision already exists, so the stored notes stay
+        exactly as accepted and the run's state carries the explicit reason instead.
+        A retryable provider failure is deferred, everything else is parked with a
+        bounded action: an unreadable discussion is never reported as an empty one and
+        never costs the notes value that was already imported.
+        """
+        category = error.category or "NOTION_INTERNAL"
+        fencing = (job.id, attempt.binding_version, job.lease_token, attempt.run_id)
+        if error.retryable:
+            self.store.defer(*fencing, category=category)
+            return JobDisposition(retry=True, retry_after_seconds=error.retry_after_seconds,
+                                  category=category)
+        action = ACTION_COMMENTS_FORBIDDEN if category in ("NOTION_FORBIDDEN", "NOTION_UNAUTHORIZED") \
+            else ACTION_COMMENTS_UNAVAILABLE
+        self.store.refuse(*fencing, category=category, action=action)
+        return JobDisposition()

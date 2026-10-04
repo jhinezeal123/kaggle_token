@@ -93,6 +93,54 @@ class RemoteNotes:
     page_last_edited_time: str | None
 
 
+# The provider serves comments one page at a time. The platform reads exactly one
+# bounded page per refresh and never follows a cursor, so a partial view of a long
+# discussion is always labelled as such instead of being fetched in full.
+MAX_COMMENTS = 25
+# One comment's joined rich text is bounded for the same reason the notes value is:
+# an imported provider value is never presented as unbounded local content.
+COMMENT_TEXT_CHARS = 2_000
+COMMENTS_MALFORMED = "NOTION_NOTES_COMMENTS_MALFORMED"
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteComment:
+    """One provider comment projected onto the fields the platform surfaces.
+
+    `created_by_id` is the provider's own opaque external user handle, recorded
+    exactly as returned: the platform never maps it to, or guesses it as, a member
+    identity or a display name, and the comment body is never platform-owned text.
+    `truncated` is True when the provider body was longer than the per-comment bound,
+    so a shortened body is never presented as the comment's whole text.
+    """
+
+    comment_id: str
+    created_time: str
+    last_edited_time: str | None
+    created_by_id: str | None
+    text: str
+    edited: bool = False
+    truncated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteComments:
+    """One bounded read of a mapped page's comments.
+
+    `has_more` is True when the provider declared more comments than this single
+    page returned, and `omitted` counts entries of that page the adapter could not
+    read as a comment at all, so neither a longer discussion nor an unreadable entry
+    can be presented as fully covered. `unavailable_reason` is set only when the
+    comments could not be read at all: the page's notes import still proceeds, and
+    the stored value says the discussion was unreadable rather than that it was empty.
+    """
+
+    comments: tuple[RemoteComment, ...] = ()
+    has_more: bool = False
+    unavailable_reason: str | None = None
+    omitted: int = 0
+
+
 @dataclass(frozen=True, slots=True)
 class NotesObservation:
     """What the service asks the store to record, already safe to persist.
@@ -191,6 +239,18 @@ class NotionNotesTransport(Protocol):
     def assert_job_active(self) -> None: ...
 
     def get_run_notes(self, page_id: str, *, expected: NotesIdentity) -> RemoteNotes: ...
+
+
+class NotionCommentsTransport(Protocol):
+    """The one bounded comments read, declared apart from the notes port.
+
+    A transport or fixture that only serves the notes read is never forced to grow
+    a comments method, and a transport that does serve comments is read through this
+    separate capability, so a comments failure is classified on its own instead of
+    being folded into the notes read.
+    """
+
+    def get_run_comments(self, page_id: str, *, expected: NotesIdentity) -> RemoteComments: ...
 
 
 class NotionNotesStore(Protocol):

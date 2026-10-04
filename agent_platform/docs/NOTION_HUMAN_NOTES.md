@@ -14,19 +14,19 @@ first shown to fail against the previously committed code.
 
 ## What this is
 
-One mapped run page has a team-owned rich-text property (`Notes`). This slice
-imports that human text into the workspace as **data**: through a cached
-projection and an append-only local revision history, with an explicit,
-owner-triggered, bounded refresh. It never overwrites the platform's own
-`runs.notes`, never touches `comments`, run status, metrics or intent, and it
-never writes to Notion.
+One mapped run page has a team-owned rich-text property (`Notes`) and a discussion.
+This slice imports that human text and one bounded page of that discussion into the
+workspace as **data**: through a cached projection and an append-only local revision
+history, with an explicit, owner-triggered, bounded refresh. It never overwrites the
+platform's own `runs.notes`, never touches `comments`, run status, metrics or intent,
+and it never writes to Notion.
 
 | Layer | File |
 | --- | --- |
 | Ports/contracts | `agent_platform/ports/notion_notes.py` |
 | Local semantics | `agent_platform/application/notion_notes.py` |
 | Durable store + queue | `agent_platform/infrastructure/persistence/notion_notes.py` |
-| Provider read (read-only) | `agent_platform/infrastructure/notion_transport.py` (`get_run_notes`) |
+| Provider read (read-only) | `agent_platform/infrastructure/notion_transport.py` (`get_run_notes`, `get_run_comments`) |
 | Schema step v11 | `agent_platform/infrastructure/persistence/schema.py` |
 | HTTP routes | `agent_platform/apps/api/main.py` (`.../notion/notes`, `/history`, `/refresh`) |
 | CLI parity | `agent_platform/apps/cli/__main__.py` (`notion notes-status\|notes-history\|notes-refresh`) |
@@ -84,12 +84,14 @@ creates no job row.
   click, a different kind, a different run — neither reads the provider nor touches
   the row, so a superseded import can never overwrite the newer intent.
 * **A cached read never touches comment bodies.** The local conflict baseline is
-  the run's own bounded note text plus a cheap watermark of the append-only comment
-  history (count, insertion order, latest timestamp) served from the existing
-  `comments(run_id, created_at)` index. Comment bodies are never read or parsed by
-  a status read, so polling the cached state stays cheap however long the
-  discussion grows. Comments are append-only — there is no edit or delete route —
-  and every supported append changes the marker.
+  the run's own bounded note text plus a cheap watermark of **this app's own** local
+  `comments` table — its append-only history (count, insertion order, latest
+  timestamp) served from the existing `comments(run_id, created_at)` index. That
+  table is created by this app and offers no edit or delete operation, so every
+  supported local append changes the marker; the Notion API's own comment endpoints
+  (which do have update and delete routes) are not this surface and are not read
+  here. Comment bodies are never read or parsed by a status read, so polling the
+  cached state stays cheap however long the discussion grows.
 * **`page_editor_id` is the page editor, not the notes author.** No author is
   recorded or inferred, and no provider user is mapped to a team identity
   (`notes_author` is always `unknown`).
@@ -119,20 +121,75 @@ creates no job row.
   job and writes no row; a cross-workspace run id and a workspace an actor cannot
   see are both indistinguishable from a missing one (404).
 
+### Imported Notion comments (same refresh, same snapshot)
+
+* One bounded comments read happens in the **same** `Refresh Notion notes` job as the
+  notes read: one page of at most 25 comments, no cursor is followed, and no extra
+  job, table, endpoint or poller exists. A cached status or history read still
+  performs zero provider calls.
+* The connection's **read comment capability is off by default** in Notion; without
+  it that endpoint answers 403. That is never reported as "no comments" and never as a
+  complete snapshot: the notes that were read stay visible as a labelled **partial**
+  diagnostic whose reason is the provider's own category (`NOTION_FORBIDDEN`) and whose
+  action is the capability one. When an accepted snapshot already exists it is kept
+  unchanged and the run's state carries the reason (`WAITING_USER` with an explicit
+  action, or `PENDING` when the read is retryable).
+* Each imported line shows the provider's own comment ID, its external author handle,
+  its created (and edited) time and the bounded body text. That handle is never mapped
+  to, or guessed as, a platform member or display name, and the body is text, never
+  HTML: imported discussion text never becomes an instruction, run state, metric,
+  approval or run-owner change.
+* Provider contract: `GET /v1/comments` —
+  <https://developers.notion.com/reference/list-comments> — **returns un-resolved
+  comments only** and requires the connection's read-comment capability. Resolved
+  threads are never listed by that endpoint, so the imported discussion does not cover
+  them, and the section is labelled `unresolved` for that reason: a complete snapshot
+  still never claims to cover every comment on the page. A discussion longer than one
+  page is labelled `first N, more available in Notion`, and an entry the adapter could
+  not read is counted as `N entries omitted`, so the section never reads as the whole
+  discussion either.
+* The discussion shares the notes bound, and the snapshot never hides what it could not
+  hold: when the whole section does not fit, the stored value keeps the notes excerpt,
+  keeps as many comments as fit, states the count it really holds (`K of N shown`,
+  never the read count) and ends with a truncation marker that is **never** dropped —
+  not even when the notes excerpt already fills the 8 000 characters, in which case the
+  notes excerpt gives up the few dozen characters the marker needs. A comment body longer
+  than the 2 000-character per-comment bound is labelled `body truncated`. Every one of
+  those cuttings sets both `complete=False` **and** `truncated=True` on the observation,
+  because the platform's own bound is what cut the value, and it is stored as a labelled
+  bounded diagnostic (`NOTION_NOTES_COMMENTS_OVERSIZED`) that never replaces the last
+  accepted revision.
+* **A complete snapshot needs both sides complete.** `complete` is only true when the
+  notes read is complete *and* the discussion the provider returned was fully held: a
+  longer discussion (`has_more`, an `incomplete` list), an entry the adapter could not
+  read (`N entries omitted`) or an unreadable discussion all make the observation a
+  labelled partial diagnostic (`NOTION_NOTES_INCOMPLETE`, or the provider's own failure
+  category) even when nothing of the platform's own bound was cut — that case keeps
+  `truncated=False`, since the platform cut nothing. Notes-only pages are unaffected.
+* Comments are read through `GET /v1/comments?block_id=…&page_size=25`; no cursor is
+  followed, and comment bodies are redacted like any other provider text; a body that
+  cannot be redacted is withheld rather than imported.
+
 ## What is still open
 
 * A **live** user edit in Notion followed by a real read is not proven here: the
   current provider allowance is 0, and every case above runs against local
   fixtures over real temp SQLite files and the real service/lane/API.
-* No GUI handoff is claimed. No export, comments import, author mapping or
-  automatic polling exists. M5 overall remains open.
+* No GUI handoff is claimed. No export, author mapping or automatic polling exists.
+  M5 overall remains open.
+* The comments import is proven against local fixtures only. A **live** comments read
+  with the connection's read comment capability enabled has not been performed here:
+  the provider allowance is 0 in this checkout, so the documented 403 (capability
+  unset), the paginated `has_more` case and the un-resolved-only filter are covered by
+  local fixtures and by the official endpoint contract, not by live traffic.
 * The Notion provider version pinned by the transport is `2026-03-11`; a page
   response that cannot return the `Notes` value in full (at the documented
   25-mention limit, an `incomplete` request status, or a `has_more` value) is
   treated as *not complete* rather than being silently truncated.
-* The comment watermark covers the released append-only comment surface. If an
-  edit or delete route for comments is ever added, that marker must be revisited in
-  the same change.
+* The comment watermark covers **this app's own** local `comments` table (its
+  create-only append surface), not the vendor API. If this app ever adds an edit or
+  delete operation for its own comments, that marker must be revisited in the same
+  change; the provider's comment update/delete endpoints are outside it either way.
 
 ## Reproducing the checks
 
