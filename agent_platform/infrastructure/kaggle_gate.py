@@ -118,6 +118,8 @@ class KaggleLaunchGate:
                  "data_scope": "synthetic-only", "max_runs": max_runs,
                  "max_runtime_seconds": max_runtime_seconds, "max_package_bytes": max_package_bytes,
                  "allowed_competitions": [], "allowed_datasets": []}
+        reusable = self._reusable_runtime_pins(account_ref, username, target_python)
+        if reusable: value.update(reusable)
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix(".tmp")
         temporary.write_text(json.dumps(value, sort_keys=True, indent=2), encoding="utf-8")
@@ -158,6 +160,25 @@ class KaggleLaunchGate:
         except RuntimeError:return False
         import hashlib
         return record.get("credential_sha256")==hashlib.sha256(credential["api_token"].encode()).hexdigest()
+
+    def _reusable_runtime_pins(self,account_ref,username,target_python):
+        """Keep the existing runtime-diagnostic pin only for its own unchanged context.
+
+        The pin names the exact probe that proved the target Python. Re-configuring the
+        allowance or the launch flags must not silently unprove it, but no caller may
+        supply a pin either: it is read back from the validated policy and carried
+        forward only while the observed identity and the saved runtime profile still
+        describe the same account, username and target.
+        """
+        try:candidate=json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError,ValueError):return None
+        if not self._valid(candidate):return None
+        if (candidate.get("account_ref")!=account_ref or candidate.get("username")!=username
+                or candidate.get("target_python")!=target_python):return None
+        run_id=candidate.get("runtime_probe_run_id");manifest_sha256=candidate.get("runtime_probe_manifest_sha256")
+        if not isinstance(run_id,str) or not isinstance(manifest_sha256,str):return None
+        if not self._identity_record(account_ref,username) or not self._runtime_profile_matches(candidate):return None
+        return {"runtime_probe_run_id":run_id,"runtime_probe_manifest_sha256":manifest_sha256}
 
     def authorize(self, account_ref: str, username: str, run_id: str, package_bytes: int,
                   manifest: dict[str, Any], manifest_sha256: str | None = None) -> dict[str, Any]:

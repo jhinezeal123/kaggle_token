@@ -51,6 +51,12 @@ has to be deleted after a stop or a crash. Startup runs recovery once
   The gate keeps its policy, its one-use reservations and its observed identity in the data
   directory: `kaggle-smoke-policy.json`, `kaggle-smoke-reservations/`,
   `kaggle-verified-identity.json` (`agent_platform/infrastructure/kaggle_gate.py:26`).
+* Re-enabling or re-sizing the gate with the same verified account, username and pinned target
+  Python keeps the runtime diagnostic that proved that target, so raising `--max-runs` makes the
+  remaining allowance usable again and re-running with the same cap still reports the allowance as
+  spent. The measured probe is never re-used across a different account, username target or runtime
+  profile: that drops the pin and leaves the gate not ready, and no caller can supply a probe
+  reference. Reservations are never released or renumbered by `gate-configure`.
 * Shared/team mode: [TAILSCALE_ACCESS.md](TAILSCALE_ACCESS.md),
   [TEAM_LOGIN_SETUP.md](TEAM_LOGIN_SETUP.md),
   [WORKSPACE_ACCOUNT_ACCESS.md](WORKSPACE_ACCOUNT_ACCESS.md).
