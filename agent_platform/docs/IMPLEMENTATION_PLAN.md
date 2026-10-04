@@ -1503,3 +1503,24 @@ is claimed, and the live preview, the user's database and its ports were not tou
   API/ACP composition, live Notion evidence and remote quota failover are not claimed. This section is
   the only doc-only change after the last executed guard; the two BYO documentation sentences changed
   after the guarded build are documentation review only.
+## Owner-declared module contracts (CP-B, local integration)
+
+Scope: an owner may declare one module contract in `baseline.module_contract`; the existing request
+-> planner/coder/analyst -> owner approval -> local CPU bundle path is reused unchanged. Custom
+Processing stays `outputs_only` (no metric, no comparison verdict). Custom Training keeps the
+registered finite metric read only from the real run envelope, and two runs with the same pinned
+data/evaluation but different owner code stay comparable through the existing `compare_runs`
+verdict. Wheel, template, helper and dataset pins stay separate from the owner contract digest: a
+declared helper is rendered once at `<bundle>/source/...`, a declared project-local wheel is
+installed offline by the existing `pip --no-index` path, and the measured proof is the collected
+artifact inventory plus the recomputed contract digest.
+
+Template and scope drift are refusals, never re-pins: an edited template is refused before durable
+intent and again after it (the submission refuses before any bundle or CPU child exists), and the
+data/evaluation scope is compared over the union of the declared snapshots, so a removed key, an
+added key, a `null` and a changed type are all drift. Malformed contracts (non-string payload
+types, non-ASCII recipes, and a missing or nulled contract while a pin survives) park the request
+or leave the attempt unmeasured instead of falling through to the builtin branch.
+
+Evidence reused: the 59-test focused guard run on the accepted CP-B commit. Integration results,
+PIDs and logs are added only if this step actually re-runs the affected nodes.
