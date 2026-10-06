@@ -163,6 +163,62 @@ def launch_readiness(account, competition_slug, kernel_ref):
 
 
 def register_mvp0_tools(mcp):
+    @mcp.tool()
+    def workbench_monitor_snapshot(account: str, pinned_identity: dict) -> dict:
+        """Read exact-session status and bounded ordered logs; never submit or cancel."""
+        selected = _selected(account)
+        keys = ('account','username','kernel_ref','version','kernel_id','script_version_id','session_id')
+        if any(key not in pinned_identity for key in keys):
+            raise ValueError('Complete pinned identity required for monitoring')
+        if selected['account'] != pinned_identity['account'] or selected['username'] != pinned_identity['username']:
+            raise ValueError('Pinned monitor account mismatch')
+        expected = {key:pinned_identity[key] for key in keys if key != 'version'}
+        before,view = _identity(selected,pinned_identity['kernel_ref'],pinned_identity['version'],expected,outputs=True)
+        terminal = before['status'] in {'COMPLETE','COMPLETED','SUCCEEDED','FAILED','ERROR','CANCELLED','CANCELED','TIMED_OUT'}
+        client = KaggleSdkAccountClient(selected['username'],selected['token'])
+        runner_log = None
+        try:
+            if terminal:
+                page = client.output_page(selected['username'],pinned_identity['kernel_ref'].split('/')[1],pinned_identity['version'],None)
+                records = json.loads(page['log']) if page['log'] else []
+                complete = not page['log_truncated'] and bool(records)
+                if before['status'] in _SUCCESS_STATUSES:
+                    log_file = next((item for item in view['files'] if item['full_path'] == 'ailab_bundle/output/runner.log'),None)
+                    if log_file is None or not 0 < log_file['size'] <= 1_000_000:
+                        raise RuntimeError('Terminal runner log unavailable within bounds')
+                    raw = client.download_output(log_file['url'],max_bytes=log_file['size'])
+                    if len(raw) != log_file['size']:
+                        raise RuntimeError('Runner log size differs from exact manifest')
+                    runner_log = raw.decode('utf-8')
+                    replay_metrics = [line for record in records for line in record.get('data','').splitlines() if line.startswith('AILAB_METRIC ')]
+                    file_metrics = [line for line in runner_log.splitlines() if line.startswith('AILAB_METRIC ')]
+                    marker = 'AILAB_COMPLETE '+pinned_identity['kernel_ref'].split('/')[1].removeprefix('ailab-')
+                    complete = complete and replay_metrics == file_metrics and marker in runner_log.splitlines()
+            else:
+                records = client.session_logs(pinned_identity['session_id'])
+                complete = False  # A live SSE window can be only a replay prefix.
+            if not isinstance(records,list) or len(records)>5000:
+                raise RuntimeError('Monitor log exceeded record bounds')
+            safe=[];size=0
+            import math
+            for record in records:
+                if not isinstance(record,dict):raise RuntimeError('Malformed monitor log record')
+                stream=record.get('stream_name'); stamp=record.get('time'); data=record.get('data')
+                if (not isinstance(stream,str) or len(stream)>64 or not isinstance(data,str)
+                        or type(stamp) not in (int,float) or not math.isfinite(stamp)):
+                    raise RuntimeError('Malformed monitor log fields')
+                encoded=data.encode('utf-8');size+=len(encoded)
+                if len(encoded)>65536 or size>1_000_000:
+                    raise RuntimeError('Monitor log exceeded byte bounds')
+                safe.append({'stream_name':stream,'time':float(stamp),'data':data})
+            after,_ = _identity(selected,pinned_identity['kernel_ref'],pinned_identity['version'],expected)
+            if terminal and after['status'] != before['status']:
+                raise RuntimeError('Terminal monitor status changed during read')
+            return {'identity':after,'records':safe,'complete':complete,'truncated': bool(terminal and not complete),
+                    'terminal':terminal,'source':'terminal_rest' if terminal else 'session_stream',
+                    'runner_log':runner_log,'observed_at':datetime.now(timezone.utc).isoformat()}
+        finally:
+            client.close()
 
     @mcp.tool()
     def workbench_account_idle(account: str) -> dict:

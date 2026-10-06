@@ -12,8 +12,9 @@ def test_register_additive_tool_shapes():
             return register
     registry=Registry()
     module.register_mvp0_tools(registry)
-    assert set(registry.tools)=={'workbench_launch_readiness','workbench_reconcile_run','workbench_inspect_run','workbench_logs_snapshot','workbench_account_idle'}
+    assert set(registry.tools)=={'workbench_launch_readiness','workbench_reconcile_run','workbench_inspect_run','workbench_logs_snapshot','workbench_account_idle','workbench_monitor_snapshot'}
     assert list(inspect.signature(registry.tools['workbench_logs_snapshot']).parameters)==['account','kernel_session_id']
+    assert list(inspect.signature(registry.tools['workbench_monitor_snapshot']).parameters)==['account','pinned_identity']
 
 
 def test_exact_session_pin_rejects_mismatch(monkeypatch):
@@ -30,12 +31,61 @@ def test_exact_session_pin_rejects_mismatch(monkeypatch):
 
 
 
+@pytest.fixture
+def monitor_tool(monkeypatch):
+    class Registry:
+        def __init__(self):self.tools={}
+        def tool(self):
+            def register(fn):self.tools[fn.__name__]=fn;return fn
+            return register
+    registry=Registry()
+    module.register_mvp0_tools(registry)
+    monkeypatch.setattr(module,'_selected',lambda account:{'account':account,'username':'owner','token':'fixture','cookie_file':'fixture'})
+    pin={'account':'chosen','username':'owner','kernel_ref':'owner/ailab-'+'a'*32,
+         'version':1,'kernel_id':11,'script_version_id':12,'session_id':13}
+    return registry.tools['workbench_monitor_snapshot'],pin
 
 
+def test_monitor_live_reads_only_pinned_session(monitor_tool,monkeypatch):
+    tool,pin=monitor_tool
+    records=[{'stream_name':'stdout','time':1.0,'data':'A'}]*2
+    monkeypatch.setattr(module,'_identity',lambda *a,**kw:({**pin,'status':'RUNNING'},{}))
+    calls=[]
+    class Client:
+        def __init__(self,*_):pass
+        def session_logs(self,session_id):calls.append(session_id);return records
+        def close(self):pass
+    monkeypatch.setattr(module,'KaggleSdkAccountClient',Client)
+    result=tool('chosen',pin)
+    assert calls==[13] and result['records']==records
+    assert not result['terminal'] and not result['complete'] and result['source']=='session_stream'
 
 
+def test_monitor_terminal_without_training_metric(monitor_tool,monkeypatch):
+    tool,pin=monitor_tool
+    import json
+    runner='Generated synthetic data\nAILAB_COMPLETE '+'a'*32+'\n'
+    records=[{'stream_name':'stdout','time':1.0,'data':runner}]
+    view={'files':[{'full_path':'ailab_bundle/output/runner.log','size':len(runner.encode()),'url':'https://fixture.example/log'}]}
+    monkeypatch.setattr(module,'_identity',lambda *a,**kw:({**pin,'status':'COMPLETE'},view))
+    class Client:
+        def __init__(self,*_):pass
+        def output_page(self,owner,slug,version,page):
+            assert (owner,slug,version,page)==('owner',pin['kernel_ref'].split('/')[1],1,None)
+            return {'log':json.dumps(records),'log_truncated':False}
+        def download_output(self,url,max_bytes):return runner.encode()
+        def close(self):pass
+    monkeypatch.setattr(module,'KaggleSdkAccountClient',Client)
+    result=tool('chosen',pin)
+    assert result['terminal'] and result['complete'] and not result['truncated']
+    assert result['runner_log']==runner
 
 
+def test_monitor_rejects_identity_mismatch_before_log_read(monitor_tool,monkeypatch):
+    tool,pin=monitor_tool
+    monkeypatch.setattr(module,'_read_exact_remote_view',lambda *a:{'kernel_id':11,'script_version_id':12,'kernel_session_id':999,'status':'RUNNING'})
+    with pytest.raises(RuntimeError,match='session_id'):
+        tool('chosen',pin)
 
 
 def test_legacy_push_signature_is_unchanged():
