@@ -12,8 +12,9 @@ def test_register_additive_tool_shapes():
             return register
     registry=Registry()
     module.register_mvp0_tools(registry)
-    assert set(registry.tools)=={'workbench_launch_readiness','workbench_reconcile_run','workbench_inspect_run','workbench_logs_snapshot','workbench_account_idle','workbench_monitor_snapshot'}
+    assert set(registry.tools)=={'workbench_launch_readiness','workbench_reconcile_run','workbench_inspect_run','workbench_logs_snapshot','workbench_collect_outputs','workbench_account_idle','workbench_monitor_snapshot'}
     assert list(inspect.signature(registry.tools['workbench_logs_snapshot']).parameters)==['account','kernel_session_id']
+    assert list(inspect.signature(registry.tools['workbench_collect_outputs']).parameters)==['account','pinned_identity','destination']
     assert list(inspect.signature(registry.tools['workbench_monitor_snapshot']).parameters)==['account','pinned_identity']
 
 
@@ -29,6 +30,13 @@ def test_exact_session_pin_rejects_mismatch(monkeypatch):
         module.inspect_run('chosen','owner/slug',0)
 
 
+def test_collect_requires_complete_identity_before_download(monkeypatch):
+    monkeypatch.setattr(module,'_selected',lambda account:{'account':account,'username':'owner'})
+    with pytest.raises(ValueError,match='Complete pinned'):
+        module.collect_outputs('chosen',{'version':1},'unused')
+    wrong={'account':'other','username':'owner','kernel_ref':'owner/slug','version':1,'kernel_id':11,'script_version_id':12,'session_id':13}
+    with pytest.raises(ValueError,match='account mismatch'):
+        module.collect_outputs('chosen',wrong,'unused')
 
 
 @pytest.fixture

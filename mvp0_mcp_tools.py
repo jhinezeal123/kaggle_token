@@ -160,6 +160,71 @@ def launch_readiness(account, competition_slug, kernel_ref):
             'mount_verified':False,'observed_at':datetime.now(timezone.utc).isoformat()}
 
 
+def collect_outputs(account, pinned_identity, destination):
+    selected = _selected(account)
+    required = {'account','username','kernel_ref','version','kernel_id','script_version_id','session_id'}
+    if not isinstance(pinned_identity, dict) or not required.issubset(pinned_identity):
+        raise ValueError('Complete pinned identity required')
+    if pinned_identity['account'] != selected['account'] or pinned_identity['username'] != selected['username']:
+        raise ValueError('Pinned account mismatch')
+    expected = {key: pinned_identity[key] for key in required - {'version'}}
+    before, view = _identity(selected, pinned_identity['kernel_ref'], pinned_identity['version'], expected, outputs=True)
+    if before['status'] not in _SUCCESS_STATUSES:
+        raise RuntimeError('Outputs may only be collected after exact-session success')
+    root = Path(destination)
+    # Restrict collection to app-configured workspace/project/run tree; no arbitrary destinations.
+    workspace = Path(__file__).with_name('mvp0-workspace.json')
+    if not workspace.is_file():
+        raise ValueError('Configure donor mvp0-workspace.json before collection')
+    allowed = Path(json.loads(workspace.read_text(encoding='utf-8'))['workspace_root']).resolve() / '.workbench/projects'
+    resolved = root.resolve()
+    parts = resolved.relative_to(allowed).parts
+    if len(parts) != 3 or parts[1] != 'runs' or not all(re.fullmatch('[0-9a-f]{32}', part) for part in (parts[0], parts[2])):
+        raise ValueError('Collection destination is not a managed project run')
+    if root.is_symlink():
+        raise ValueError('Collection root cannot be linked')
+    if root.absolute() != resolved or parts[2] != pinned_identity['kernel_ref'].split('/',1)[1].removeprefix('ailab-'):
+        raise ValueError('Collection destination must be the pinned notebook run, without linked parents')
+    files = view['files']
+    if sum(item['size'] for item in files) > 10_000_000:
+        raise ValueError('Exact output manifest exceeds 10 MB')
+    relative_files = []
+    for item in files:
+        parts = PurePosixPath(item['full_path'].replace('\\','/')).parts
+        relative = '/'.join(parts[parts.index('ailab_bundle')+1:])
+        if relative in {name for name,_ in relative_files}:
+            raise ValueError('Duplicate output manifest paths')
+        relative_files.append((relative,item))
+    names = {name for name,_ in relative_files}
+    if not {'output/result.json','output/metrics.json','output/runner.log'}.issubset(names):
+        raise ValueError('Required result/metrics/log outputs missing')
+    root.mkdir(parents=True,exist_ok=True)
+    staged = []
+    client = KaggleSdkAccountClient(selected['username'], selected['token'])
+    try:
+        for relative,item in relative_files:
+            target = _safe_output_path(root, relative, create_parent=True)
+            data = client.download_output(item['url'], max_bytes=max(1,item['size']))
+            if len(data) != item['size']:
+                raise ValueError('Downloaded output size differs from pinned manifest')
+            temporary = target.with_name(target.name + '.mvp0-part')
+            if temporary.is_symlink():
+                raise ValueError('Unsafe output staging path')
+            temporary.write_bytes(data)
+            staged.append((temporary,target,{'path':relative,'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest()}))
+        after,after_view = _identity(selected,pinned_identity['kernel_ref'],pinned_identity['version'],expected,outputs=True)
+        if after['status'] not in _SUCCESS_STATUSES:
+            raise RuntimeError('Exact identity changed during collection')
+        if sorted((f['full_path'],f['size']) for f in files) != sorted((f['full_path'],f['size']) for f in after_view['files']):
+            raise RuntimeError('Output manifest changed during collection')
+        for temporary,target,_ in staged:
+            temporary.replace(target)
+        return {'identity':after,'manifest':[item for _,_,item in staged]}
+    finally:
+        client.close()
+        for temporary,_,_ in staged:
+            if temporary.is_file():
+                temporary.unlink()
 
 
 def register_mvp0_tools(mcp):
@@ -254,3 +319,8 @@ def register_mvp0_tools(mcp):
     def workbench_logs_snapshot(account: str, kernel_session_id: int) -> dict:
         """Read bounded ordered structured records for one positive session ID; no footer parsing."""
         return logs_snapshot(account,kernel_session_id)
+
+    @mcp.tool()
+    def workbench_collect_outputs(account: str, pinned_identity: dict, destination: str) -> dict:
+        """Collect exact-session successful outputs into a configured managed run directory, at most10MB."""
+        return collect_outputs(account,pinned_identity,destination)
