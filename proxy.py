@@ -90,8 +90,15 @@ class _UpstreamPool:
     def request(self, method, path, body, headers):
         """Gửi request lên upstream, đọc đủ body. Trả (conn, status, resp_headers, body).
         Conn được release vào pool (hoặc đóng nếu stale)."""
-        for attempt in range(2):
-            conn, reused = self.acquire()
+        # Saving a notebook can launch a paid/quota-consuming session. A lost
+        # response does not prove rejection: never replay that POST in the pool.
+        save = method == 'POST' and urllib.parse.urlsplit(path).path in {
+            '/api/v1/kernels.KernelsApiService/SaveKernel', '/api/v1/kernels/push',
+            '/v1/kernels.KernelsApiService/SaveKernel'}
+        attempts = 1 if save else 2
+        for attempt in range(attempts):
+            # Avoid stale idle connections for the single allowed save attempt.
+            conn, reused = (self._new(), False) if save else self.acquire()
             try:
                 conn.request(method, path, body=body, headers=headers)
                 resp = conn.getresponse()
@@ -103,7 +110,7 @@ class _UpstreamPool:
             except (http.client.RemoteDisconnected, http.client.BadStatusLine,
                     ConnectionResetError, BrokenPipeError, ssl.SSLError) as exc:
                 self.release(conn, healthy=False)
-                if attempt == 1:
+                if attempt == attempts - 1:
                     raise
                 self._log_upstream('stale conn, reconnect 1 lần: %s' % exc)
                 self._drop_idle()  # chồng còn lại có thể cũng chết -> lần 2 mở MỚI

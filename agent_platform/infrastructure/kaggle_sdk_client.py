@@ -680,6 +680,9 @@ def _bounded_child_call(target: str, args: tuple[Any, ...], timeout: float):
     """Hard wall-clock deadline for SDK calls, including response headers/body."""
     if not (0 < timeout <= 30):
         raise ValueError("Kaggle operation deadline exceeds the supported bound")
+    import os
+    if os.name == 'nt':
+        return _bounded_windows_child_call(target, args, timeout)
     ctx=multiprocessing.get_context("spawn")
     parent,child=ctx.Pipe(duplex=False)
     process=ctx.Process(target=_child_entry,args=(child,target,args),name="ailab-kaggle-request",daemon=True)
@@ -705,3 +708,58 @@ def _bounded_child_call(target: str, args: tuple[Any, ...], timeout: float):
         if process.is_alive():
             process.kill();process.join(timeout=1)
         process.close()
+
+
+def _stdio_child_entry():
+    """Private local worker protocol; credentials travel only through stdin."""
+    import pickle, sys, contextlib, io
+    output = sys.stdout.buffer
+    try:
+        target, args = pickle.load(sys.stdin.buffer)
+        module_name, function_name = target.split(':', 1)
+        with contextlib.redirect_stdout(io.StringIO()):
+            function = getattr(importlib.import_module(module_name), function_name)
+            result = (True, function(*args))
+    except BaseException as exc:
+        result = (False, _safe_failure(exc))
+    pickle.dump(result, output, protocol=4)
+    output.flush()
+
+
+def _bounded_windows_child_call(target, args, timeout):
+    """Hidden Windows worker avoids console startup hangs beneath stdio MCP.
+
+    A dedicated module entry also avoids importing the MCP server in each
+    worker. Keep the original process isolation and whole-operation deadline.
+    """
+    import os, pickle, subprocess, sys
+    from pathlib import Path
+    deadline = time.monotonic() + timeout
+    # Bypass Windows' venv redirect launcher so kill() stops the actual worker,
+    # rather than leaving its base-Python child alive after a deadline.
+    executable = sys.executable
+    environment = os.environ.copy()
+    if sys.executable != sys._base_executable:
+        executable = sys._base_executable
+        environment['__PYVENV_LAUNCHER__'] = sys.executable
+    process = subprocess.Popen(
+        [executable, '-c',
+         'from agent_platform.infrastructure.kaggle_sdk_client import _stdio_child_entry; _stdio_child_entry()'],
+        cwd=Path(__file__).resolve().parents[2],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW, shell=False, env=environment)
+    try:
+        try:
+            body, _ = process.communicate(pickle.dumps((target, args), protocol=4),
+                                          timeout=max(0, deadline-time.monotonic()))
+        except subprocess.TimeoutExpired as exc:
+            process.kill(); process.communicate(timeout=1)
+            raise KaggleResponseLimitError('Kaggle request exceeded its whole-operation deadline; exact attempt outcome may be unknown') from exc
+        if process.returncode or not body:
+            raise KaggleResponseLimitError('Kaggle request process exited without a response')
+        return pickle.loads(body)
+    finally:
+        if process.poll() is None:
+            process.kill(); process.wait(timeout=1)
+        for stream in (process.stdin, process.stdout):
+            if stream is not None: stream.close()

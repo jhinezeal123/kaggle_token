@@ -184,5 +184,8 @@ def get_session_logs(account: str, kernel_session_id: int = None, kernel_ref: st
     return _out(pool.get_session_logs_core(account, kernel_session_id, kernel_ref, wait_seconds))
 
 
+from mvp0_mcp_tools import register_mvp0_tools
+register_mvp0_tools(mcp)
+
 if __name__ == '__main__':
     mcp.run()
