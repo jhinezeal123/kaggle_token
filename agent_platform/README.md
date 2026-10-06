@@ -4,6 +4,11 @@ M1 implements durable SQLite storage and the single-app coordinator lifecycle. M
 
 Operator runbook — setup, start/stop, status, accounts and policies, troubleshooting, and backup/restore (including what a backup does not contain): [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
+Product development now targets the [AI-Scientist-v2 fork](https://github.com/jhinezeal123/AI-Scientist-v2); this repository is a source for Codex/Kaggle integrations and prior research. The local customization plan is in [AI-Scientist-v2/docs/customization](../../AI-Scientist-v2/docs/customization/CUSTOMIZATION_PLAN.md).
+Current product needs and constraints: [docs/DESIGN_BRIEF.md](docs/DESIGN_BRIEF.md) — a local General Implementation Agent, with a first real Codex-to-Kaggle GUI journey targeted in under 8 hours.
+Delivery roadmap: [docs/COMPLETION_ROADMAP.md](docs/COMPLETION_ROADMAP.md) — first usable journey, then a complete personal workflow, then a 3–4 person team. Each stage still requires actual usage evidence; these documents are plans, not completed-work claims.
+Prior-art and reuse research: [docs/REUSE_RESEARCH.md](docs/REUSE_RESEARCH.md) — source-pinned comparisons, licenses, and concrete reuse decisions for V0 and later personal development; integrations remain to be validated.
+
 ## Current behavior
 
 - SQLite catalog plus one generated database file per workspace; app-managed `PRAGMA user_version` migrations.
