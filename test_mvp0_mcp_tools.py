@@ -19,6 +19,7 @@ def test_register_additive_tool_shapes():
 
 
 def test_exact_session_pin_rejects_mismatch(monkeypatch):
+    monkeypatch.setattr(module.pool,'_ensure_cookie',lambda selected, **kw: selected)
     monkeypatch.setattr(module,'_selected',lambda account:{'account':account,'username':'owner','cookie_file':'fixture'})
     monkeypatch.setattr(module,'_resolve_exact_session',lambda *a,**kw:{'kernel_id':11,'script_version_id':12,'kernel_session_id':13,'status':'RUNNING'})
     monkeypatch.setattr(module.pool,'_session_status_single',lambda *a:'RUNNING')
@@ -90,6 +91,7 @@ def test_monitor_terminal_without_training_metric(monitor_tool,monkeypatch):
 
 
 def test_monitor_rejects_identity_mismatch_before_log_read(monitor_tool,monkeypatch):
+    monkeypatch.setattr(module.pool,'_ensure_cookie',lambda selected, **kw: selected)
     tool,pin=monitor_tool
     monkeypatch.setattr(module,'_read_exact_remote_view',lambda *a:{'kernel_id':11,'script_version_id':12,'kernel_session_id':999,'status':'RUNNING'})
     with pytest.raises(RuntimeError,match='session_id'):
@@ -100,10 +102,11 @@ def test_legacy_push_signature_is_unchanged():
     # Read declaration without importing/starting the server.
     import ast
     from pathlib import Path
-    tree=ast.parse(Path(__file__).with_name('mcp_server.py').read_text(encoding='utf-8'))
-    push=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='push_notebook')
+    path=Path(__file__).parent/'interface_old'/'push_notebook.py'
+    tree=ast.parse(path.read_text(encoding='utf-8'))
+    push=next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name=='push_notebook')
     assert [a.arg for a in push.args.args]==['account','folder','accelerator','timeout']
-    source=ast.get_source_segment(Path(__file__).with_name('mcp_server.py').read_text(encoding='utf-8'),push)
+    source=ast.get_source_segment(path.read_text(encoding='utf-8'),push)
     assert 'return _out(pool.push_notebook_core(account, folder, accelerator, timeout))' in source
 
 
