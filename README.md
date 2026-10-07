@@ -1,19 +1,81 @@
-# AI Experiment Workspace
+# Kaggle account manager and AI Scientist SSH interface
 
-Team workspace for reproducible AI experiments, evolving from the multi-account Kaggle manager.
+The MCP launch path remains D:\Documents\kaggle_token\mcp_server.py.
+Existing tools live in interface_old. The new AI Scientist interface starts
+Kaggle SSH through a fixed Tokyo Tailcat relay.
 
-The accepted implementation target is
-[ARCHITECTURE_PROPOSAL.md](agent_platform/docs/ARCHITECTURE_PROPOSAL.md).
-The executable checkpoint checklist is
-[IMPLEMENTATION_PLAN.md](agent_platform/docs/IMPLEMENTATION_PLAN.md).
-The platform is developed in [PR #1](https://github.com/jhinezeal123/kaggle_token/pull/1).
-Current implementation and setup instructions are in [agent_platform/README.md](agent_platform/README.md).
-The operator runbook — setup, start/stop, status, accounts and policies, troubleshooting, and
-backup/restore — is [OPERATIONS.md](agent_platform/docs/OPERATIONS.md).
-Legacy Kaggle account management instructions remain in [PERFORMANCE_REPORT.md](PERFORMANCE_REPORT.md).
+## Layout
 
-The accepted target is a Python modular monolith with FastAPI, React, one SQLite catalog plus a
-file per workspace, and a single in-app scheduler on one existing coordinator PC. Runtime
-adapters for notebook execution, research agents and external integrations are later checkpoints.
-Check the implementation checklist for completed work and manual setup gates; the target is not a
-claim that those future features are already implemented.
+```text
+kaggle_token/
+  mcp_server.py                  # stable MCP entrypoint
+  account_store.py               # shared profile token/config access
+  proxy.py / proxy_control.py    # account-aware proxy and explicit startup
+  interface_old/                 # existing MCP tools and compatibility helpers
+  interface_ai_scientist/        # SDK push, Tailcat bootstrap, SSH connection
+  auto_login/                    # browser login and cookie recovery
+  profiles/
+    accounts.json               # account aliases and file paths
+    credentials.json            # editable Kaggle username/password
+    <profile>/
+      token.txt
+      web-session.json
+      ...                       # browser profile data
+```
+
+agent_platform has been removed. Its Codex runtime is now owned by
+D:\Documents\AI-Scientist-v2\ai_scientist\workbench\agents.
+Root kaggle_pool.py, web_session.py and mvp0_mcp_tools.py remain compatibility
+entrypoints; their implementation lives in the interface/login directories.
+
+## Account configuration
+
+Edit D:\Documents\kaggle_token\profiles\credentials.json:
+
+```json
+{
+  "version": 1,
+  "accounts": {
+    "jhin_access_token.txt": {
+      "username": "huynhtrungcuong",
+      "password": "YOUR_KAGGLE_PASSWORD"
+    }
+  }
+}
+```
+
+Keep the other account entries. Previously saved passwords were migrated;
+accounts without one have an empty string. Recovery reads this file each time,
+so edits do not require restarting the server. Kaggle CAPTCHA or additional
+verification still requires completing browser login.
+
+Tokens, cookies and configuration remain ignored by Git. Canonical aliases
+such as jhin_access_token.txt remain valid after moving tokens into profiles.
+
+## Start
+
+```powershell
+Set-Location D:\Documents\kaggle_token
+& .\.venv\Scripts\python.exe mcp_server.py
+```
+
+The legacy account UI still starts with start_kaggle_ui.py at
+http://127.0.0.1:8765/. MCP and the new interface use the same proxy at port 80.
+
+## AI Scientist
+
+| New MCP tool | Action |
+|---|---|
+| kaggle_ssh_start | Prepare and explicitly submit one private SSH bootstrap notebook for the selected account. |
+| kaggle_ssh_connection | Wait for the existing bootstrap and return a local SSH config path and terminal command. No submit. |
+
+Keep one SSH terminal open while editing and running the workload. Read logs
+and transfer files over SSH/SFTP. Execute the returned stop_command in that
+terminal to end the bootstrap; exiting the terminal alone does not end Kaggle.
+
+Users choose each new session; there is no total session count cap. A saved
+submission intent prevents replaying an ambiguous request for the same session.
+
+[CLI and connection details](interface_ai_scientist/README.md).
+The AI Scientist GUI still uses the compatibility tools. Switching its execution
+workflow to the new SSH interface is a separate integration change.

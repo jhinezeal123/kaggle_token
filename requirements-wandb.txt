@@ -1,2 +1,0 @@
-# Optional public API reader only; install only for an explicitly enabled owner refresh.
-wandb==0.30.0

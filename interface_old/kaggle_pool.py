@@ -11,6 +11,7 @@ HIỆU NĂNG:
 """
 import os, json, sys, subprocess, urllib.request, urllib.error, urllib.parse, datetime, re, threading, http.client, time
 import web_session
+import account_store
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOKENS = {}
@@ -18,41 +19,26 @@ _TOKEN_ERRORS = {}
 
 
 def _sync_tokens():
-    """Re-read every *.txt token file so tokens rotated on disk (Kaggle
-    invalidates old KGAT on "Create New Token") are picked up without a
-    process restart. Cheap: a handful of small reads per call."""
-    try:
-        names = sorted(f for f in os.listdir(BASE) if f.endswith('.txt'))
-    except Exception:
-        return
+    """Refresh profile-owned tokens; keep canonical account aliases unchanged."""
     seen = set()
-    for f in names:
-        if not f.endswith('.txt'):
-            continue
-        seen.add(f)
+    for key, path in account_store.token_files():
+        seen.add(key)
         try:
-            t = open(os.path.join(BASE, f), encoding='utf-8').read().strip()
-        except PermissionError as exc:
-            # Do not turn an ACL problem into "account not found".  This is
-            # especially important after the workspace is moved between
-            # Windows identities (e.g. CodexSandboxUsers -> Offline).
-            TOKENS.pop(f, None)
-            _TOKEN_ERRORS[f] = 'Permission denied khi đọc token: %s' % f
+            token = path.read_text(encoding='utf-8-sig').strip()
+        except OSError:
+            TOKENS.pop(key, None)
+            _TOKEN_ERRORS[key] = 'Cannot read profile token; check file permissions'
             continue
-        except OSError as exc:
-            TOKENS.pop(f, None)
-            _TOKEN_ERRORS[f] = 'Không đọc được token %s: %s' % (f, exc)
-            continue
-        if t.startswith('KGAT_'):
-            TOKENS[f] = t
-            _TOKEN_ERRORS.pop(f, None)
+        if token.startswith('KGAT_'):
+            TOKENS[key] = token
+            _TOKEN_ERRORS.pop(key, None)
         else:
-            TOKENS.pop(f, None)
-            _TOKEN_ERRORS.pop(f, None)
-
-    for f in list(_TOKEN_ERRORS):
-        if f not in seen:
-            _TOKEN_ERRORS.pop(f, None)
+            TOKENS.pop(key, None)
+            _TOKEN_ERRORS.pop(key, None)
+    for key in set(TOKENS) | set(_TOKEN_ERRORS):
+        if key not in seen:
+            TOKENS.pop(key, None)
+            _TOKEN_ERRORS.pop(key, None)
 
 
 # Load once for backwards-compatible account discovery, but never let one
@@ -165,6 +151,7 @@ def _account(account_or_alias):
     return {
         'account': key,
         'token': token,
+        'token_file': str(account_store.token_path(key, reg)),
         'username': _username(key),
         'alias': alias,
         'browser': reg.get('browser', 'coccoc'),
@@ -248,7 +235,7 @@ def add_account_core(token, alias, browser='coccoc', timeout_minutes=15, open_lo
     if alias in existing_aliases:
         raise ValueError('Alias "%s" đã tồn tại (trùng account/tên token có sẵn).' % alias)
     token = token.strip()
-    token_file = os.path.join(BASE, alias + '.txt')
+    token_file = os.path.join(web_session.PROFILES_DIR, alias, 'token.txt')
     _write_token_file(alias, token)
     TOKENS[alias + '.txt'] = token
 
@@ -266,9 +253,11 @@ def add_account_core(token, alias, browser='coccoc', timeout_minutes=15, open_lo
 
 
 def _write_token_file(alias, token):
-    token_file = os.path.join(BASE, alias + '.txt')
-    with open(token_file, 'w', encoding='utf-8') as f:
-        f.write(token + '\n')
+    profile = os.path.join(web_session.PROFILES_DIR, alias)
+    os.makedirs(profile, exist_ok=True)
+    token_file = os.path.join(profile, 'token.txt')
+    with open(token_file, 'w', encoding='utf-8') as stream:
+        stream.write(token.strip() + '\n')
     web_session.protect_acl(token_file)
 
 
@@ -283,24 +272,19 @@ def get_web_session_core(account, headless=True, timeout=120):
 
 
 def store_credentials_core(account, kaggle_username=None, kaggle_password=None):
-    """Lưu username/password Kaggle cho auto-login vào registry."""
-    a = _account(account)
-    fields = {}
-    if kaggle_username is not None:
-        fields['kaggle_username'] = kaggle_username
-    if kaggle_password is not None:
-        fields['kaggle_password'] = kaggle_password
-    if not fields:
-        raise ValueError('Không có credential nào để lưu')
-    _set_registry(a['account'], **fields)
-    reg = web_session.load_registry().get('accounts', {}).get(a['account'], {})
-    return {'account': a['account'], 'stored': sorted(fields.keys()),
-            'has_kaggle_login': bool(reg.get('kaggle_username') and reg.get('kaggle_password'))}
+    selected = _account(account)
+    if kaggle_username is None and kaggle_password is None:
+        raise ValueError('No login credentials supplied')
+    saved = account_store.store_credentials(selected['account'], kaggle_username, kaggle_password)
+    fields = [name for name, value in [('kaggle_username', kaggle_username), ('kaggle_password', kaggle_password)] if value is not None]
+    return {'account': selected['account'], 'stored': fields,
+            'has_kaggle_login': bool(saved['kaggle_username'] and saved['kaggle_password'])}
 
 
 def _get_registry_entry(account):
-    a = _account(account)
-    return web_session.load_registry().get('accounts', {}).get(a['account'], {})
+    selected = _account(account)
+    metadata = web_session.load_registry().get('accounts', {}).get(selected['account'], {})
+    return {**metadata, **account_store.credentials(selected['account'])}
 
 
 def auto_login_core(account, timeout_minutes=3):
@@ -320,10 +304,16 @@ def remove_account_core(account, delete_profile=False, delete_token=False):
     web_session.remove_registry_entry(a['account'])  # atomic load+pop+save
     if delete_profile:
         import shutil
-        shutil.rmtree(a['profile_dir'], ignore_errors=True)
+        for item in os.scandir(a['profile_dir']):
+            if item.path == a['token_file'] and not delete_token:
+                continue
+            if item.is_dir(follow_symlinks=False):
+                shutil.rmtree(item.path)
+            else:
+                os.unlink(item.path)
     removed_token = False
     if delete_token:
-        tf = os.path.join(BASE, a['account'])
+        tf = a['token_file']
         try:
             os.remove(tf)
             removed_token = True

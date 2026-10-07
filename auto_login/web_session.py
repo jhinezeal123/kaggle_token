@@ -9,13 +9,14 @@ cookie — mọi API bearer token đều bị 400. Module này:
   - login_headed()         mở headed 1 lần, poll tới khi có __Host-KAGGLEID
   - cookie_jar()           build http.cookiejar.CookieJar từ file cookie
   - resolve_session_id()   dùng cookie gọi /api/i/ -> {kernel_id, ..., kernel_session_id}
-  - registry load/save     accounts.json (paths, metadata, Kaggle login credentials;
-                            KHÔNG chứa cookie values)
+  - registry load/save     profiles/accounts.json (paths and metadata)
+  - login credentials     profiles/credentials.json (editable username/password)
 
 Playwright được lazy-import (bên trong hàm) để các caller không cần browser
 (vd mcp_server) vẫn import được module này.
 """
 import argparse
+import account_store
 import base64
 import datetime
 import http.cookiejar
@@ -39,7 +40,7 @@ except Exception:
     pass
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-REGISTRY_PATH = os.path.join(BASE, 'accounts.json')
+REGISTRY_PATH = os.path.join(BASE, 'profiles', 'accounts.json')
 PROFILES_DIR = os.path.join(BASE, 'profiles')
 
 BROWSERS = {
@@ -90,19 +91,10 @@ def protect_acl(path, recursive=False):
 # ---------------------------------------------------------------- registry
 
 def load_registry():
-    if not os.path.exists(REGISTRY_PATH):
-        return {'version': 1, 'accounts': {}}
-    try:
-        with open(REGISTRY_PATH, encoding='utf-8') as f:
-            reg = json.load(f)
-        if not isinstance(reg, dict) or 'accounts' not in reg:
-            return {'version': 1, 'accounts': {}}
-        return reg
-    except Exception:
-        return {'version': 1, 'accounts': {}}
+    return account_store.load_registry()
 
 
-_registry_lock = threading.Lock()
+_registry_lock = account_store.REGISTRY_LOCK
 
 
 def _save_registry_nolock(reg):

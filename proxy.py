@@ -9,6 +9,8 @@
 # Content-Length (không còn Connection: close) nên client <-> proxy cũng giữ kết nối.
 import http.server, urllib.request, urllib.parse, urllib.error, http.client, ssl, threading, sys, time, os, re
 
+import account_store
+
 UPSTREAM = os.environ.get('KAGGLE_PROXY_UPSTREAM', 'https://www.kaggle.com')
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 80
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -127,17 +129,11 @@ POOL = _UpstreamPool(UPSTREAM)
 # tokens: [name, token, n_requests, blocked_until]
 tokens = []
 token_errors = []
-for f in sorted(os.listdir(BASE)):
-    if not f.endswith('.txt'):
-        continue
+for f, token_path in account_store.token_files():
     try:
-        with open(os.path.join(BASE, f), encoding='utf-8') as fh:
-            t = fh.read().strip()
-    except PermissionError:
-        token_errors.append('%s (permission denied)' % f)
-        continue
-    except OSError as exc:
-        token_errors.append('%s (%s)' % (f, exc))
+        t = token_path.read_text(encoding='utf-8-sig').strip()
+    except OSError:
+        token_errors.append(f + ' (unreadable profile token)')
         continue
     if t.startswith('KGAT_'):
         tokens.append([f, t, 0, 0.0])

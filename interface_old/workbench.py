@@ -23,6 +23,7 @@ def _selected(account):
 def _identity(selected, kernel_ref, version, expected=None, outputs=False):
     if type(version) is not int or version < 1:
         raise ValueError('Positive exact notebook version required')
+    selected = pool._ensure_cookie(selected, headless=True)
     view = (_read_exact_remote_view(selected['cookie_file'], selected['username'], kernel_ref, version)
             if outputs else _resolve_exact_session(selected['cookie_file'], selected['username'], kernel_ref, version))
     status = view['status']
@@ -288,7 +289,7 @@ def register_mvp0_tools(mcp):
     @mcp.tool()
     def workbench_account_idle(account: str) -> dict:
         """Read only: verify selected cookie identity and all active Kaggle sessions."""
-        selected = _selected(account)
+        selected = pool._ensure_cookie(_selected(account), headless=True)
         if pool.web_session.identify_user(selected['cookie_file']) != selected['username']:
             raise RuntimeError('Cookie identity differs from selected account')
         data = pool.active_sessions_core(account)
