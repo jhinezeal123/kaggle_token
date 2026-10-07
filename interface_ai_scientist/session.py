@@ -5,6 +5,7 @@ the Kaggle notebook is private. No Codex credential goes to Kaggle.
 """
 
 import argparse
+import base64
 from datetime import datetime, timezone
 import functools
 import hashlib
@@ -209,14 +210,46 @@ def ssh_options(state):
     root = Path(state["root"])
     return ["-i", str(root / "id_ed25519"), "-o", "IdentitiesOnly=yes",
             "-o", "BatchMode=yes", "-o", "ConnectTimeout=12", "-o", "ConnectionAttempts=1",
+            "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2",
             "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=" + str(root / "known_hosts"),
             "-o", 'ProxyCommand="' + state["tailcat"].replace("\\", "/") + '" ' + state["address"] + " 22"]
+
+
+def notebook_environment_command(command):
+    """Tailcat shells omit the notebook environment; inherit it from their parent.
+
+    Recover only from this SSH process's ancestry. Environment credentials stay
+    inside the Kaggle VM and are never written to an output file or printed.
+    python -c leaves stdin attached to the terminal, unlike a heredoc launcher.
+    """
+    source = '''import os
+from pathlib import Path
+environment = dict(os.environ)
+pid = os.getppid()
+seen = set()
+while pid > 0 and pid not in seen:
+    seen.add(pid)
+    parent = Path('/proc') / str(pid)
+    values = dict(item.split(b'=', 1) for item in (parent / 'environ').read_bytes().split(b'\\0') if b'=' in item)
+    if b'KAGGLE_KERNEL_RUN_TYPE' in values:
+        environment.update({os.fsdecode(key): os.fsdecode(value) for key, value in values.items()})
+        break
+    pid = int(next(line.split(':', 1)[1] for line in (parent / 'status').read_text().splitlines() if line.startswith('PPid:')))
+else:
+    raise RuntimeError('Kaggle notebook parent environment unavailable')
+if Path('/opt/bin/nvidia-smi').is_file():
+    environment['PATH'] = '/opt/bin:' + environment.get('PATH', '/usr/bin:/bin')
+'''
+    source += f"os.execve('/bin/bash', ['bash', '-c', {command!r}], environment)\n"
+    encoded = base64.b64encode(source.encode('utf-8')).decode('ascii')
+    return 'python3 -c ' + shlex.quote(f'import base64;exec(base64.b64decode("{encoded}"))')
 
 
 def remote(state, command, *, wait=30, data=None, record=None):
     started = time.monotonic()
     result = subprocess.run([shutil.which("ssh") or "ssh", *ssh_options(state), "-T",
-                             state["address"], command], input=data, capture_output=True, timeout=wait)
+                             state["address"], notebook_environment_command(command)],
+                            input=data, capture_output=True, timeout=wait)
     elapsed = time.monotonic() - started
     if record:
         save(Path(state["root"]) / record, {"returncode": result.returncode, "elapsed_sec": elapsed,
@@ -262,7 +295,8 @@ def stop(state):
 
 def shell(state):
     command = "cd " + shlex.quote(state["remote_root"]) + " && exec bash --noprofile --norc"
-    result = subprocess.run([shutil.which("ssh") or "ssh", *ssh_options(state), "-q", "-tt", state["address"], command])
+    result = subprocess.run([shutil.which("ssh") or "ssh", *ssh_options(state), "-q", "-tt",
+                             state["address"], notebook_environment_command(command)])
     raise SystemExit(result.returncode)
 
 
@@ -283,9 +317,13 @@ def write_ssh_config(state):
     root = Path(state['root'])
     alias = 'kaggle-' + state['run_id'][:12]
     path = root / 'ssh_config'
+    shell_command = 'cd ' + shlex.quote(state['remote_root']) + ' && exec bash --noprofile --norc'
     config = [f'Host {alias}', f'    HostName {state["address"]}', '    User root',
               f'    IdentityFile "{(root / "id_ed25519").as_posix()}"',
               '    IdentitiesOnly yes', '    BatchMode yes', '    ConnectTimeout 12',
+              '    ServerAliveInterval 10', '    ServerAliveCountMax 2',
+              '    RequestTTY auto',
+              '    RemoteCommand ' + notebook_environment_command(shell_command),
               '    StrictHostKeyChecking accept-new',
               f'    UserKnownHostsFile "{(root / "known_hosts").as_posix()}"',
               f'    ProxyCommand "{Path(state["tailcat"]).as_posix()}" {state["address"]} 22']

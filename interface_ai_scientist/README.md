@@ -94,6 +94,16 @@ State lives in .runtime/ai-scientist-ssh/<session_id>/.
 the old experiment launcher. Connection descriptors expose local ssh_config
 paths and aliases without putting the tunnel address/key into MCP output.
 
+The launcher restores the Kaggle notebook environment from the Tailcat parent
+process inside the VM. Tailcat's default SSH command environment omitted CUDA
+library paths and Kaggle authentication, making torch report zero GPUs even
+when both T4 devices were allocated. Restoration keeps these values in process
+memory; no credential is copied from the local profile or written to outputs.
+Native ssh via the returned config applies this launcher as RemoteCommand.
+For a custom native command, use ssh -o RemoteCommand=none and handle the
+notebook environment explicitly, or use this interface's CLI ssh action.
+SSH keepalives detect an unreachable server after two missed 10-second probes.
+
 ```powershell
 ssh -F '<returned ssh_config>' '<returned ssh_alias>'
 scp -F '<returned ssh_config>' .\workload.py '<returned ssh_alias>:/kaggle/working/workload.py'
@@ -103,6 +113,10 @@ session.py prepares the bootstrap, submits through SDK and starts native SSH.
 bootstrap.py runs in Kaggle and owns the server until STOP/TTL.
 mcp_tools.py exposes one startup tool with built-in connection discovery.
 
-The real CPU experiment predates this refactor. No new notebook has been
-submitted for this revision; GPU/TPU bootstrap and hardware allocation have
+The CPU experiment predates the refactor. On 2026-10-07, a full MNIST CNN
+workflow confirmed two Tesla T4 GPUs, three epochs, test accuracy 98.78%,
+a public dataset upload directly from the persistent SSH terminal using
+Kaggle's environment credentials, and notebook COMPLETE after STOP.
+The environment was restored manually in that live terminal; the launcher
+fix was then checked locally without another notebook submission. TPU has
 not been verified on Kaggle.
