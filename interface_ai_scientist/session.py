@@ -5,6 +5,7 @@ the Kaggle notebook is private. No Codex credential goes to Kaggle.
 """
 
 import argparse
+from contextlib import contextmanager
 import base64
 from datetime import datetime, timezone
 import functools
@@ -31,6 +32,69 @@ DEFAULT_STATE = BASE / ".runtime/ai-scientist-ssh"
 WIN_URL = "https://github.com/tailscale/tailcat/releases/download/v0.7.0/tailcat_0.7.0_windows_amd64.zip"
 WIN_SHA256 = "f04cac07e3bf6c700b0b543df0d3315a3b312cd5a05ee76714e1cc848e9b2dff"
 ACCELERATORS = ('cpu', 'NvidiaTeslaT4', 'TpuV5E8', 'TpuV6E8')
+
+
+@contextmanager
+def request_lock(session_id):
+    """Serialize bootstrap admission and cancellation across MCP/CLI processes."""
+    if not re.fullmatch('[0-9a-f]{32}', session_id):
+        raise ValueError('Expected a UUID request ID')
+    locks = DEFAULT_STATE / 'locks'
+    locks.mkdir(parents=True, exist_ok=True)
+    with (locks / (session_id + '.lock')).open('a+b') as handle:
+        handle.write(b'0')
+        handle.flush()
+        handle.seek(0)
+        if os.name == 'nt':
+            import msvcrt
+            deadline = time.monotonic() + 180
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('Bootstrap operation still owns this session')
+                    time.sleep(.1)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def cancelled_descriptor(account, session_id, ttl_seconds=480):
+    key, metadata = account_store.resolve(account)
+    return {'session_id': session_id, 'account': key,
+            'notebook_ref': metadata['username'] + '/ai-scientist-ssh-' + session_id[:12],
+            'remote_directory': '/kaggle/working/ai-scientist/' + session_id,
+            'ttl_seconds': ttl_seconds, 'submission_status': 'NOT_SUBMITTED', 'ssh_status': 'NOT_STARTED'}
+
+
+def control(action, session_id, account=None):
+    """A cancelled request with no submit intent is proven never submitted."""
+    with request_lock(session_id):
+        root = DEFAULT_STATE / session_id
+        if action == 'stop':
+            root.mkdir(parents=True, exist_ok=True)
+            save(root / 'cancel-intent.json', {'session_id': session_id})
+        state_path = root / 'state.json'
+        if (root / 'cancel-intent.json').is_file() and not (root / 'submit-intent.json').exists():
+            selected = load(state_path)['account'] if state_path.exists() else account
+            receipt = cancelled_descriptor(selected, session_id)
+            return {**receipt, 'status': 'not_submitted', 'stopped': True}
+        state = state_for(session_id)
+    if action == 'stop':
+        stop(state)
+        return {'session_id': session_id, 'stop_requested': True}
+    return status(state)
 
 
 def accelerator_name(value):
@@ -83,7 +147,9 @@ def prepare(args):
         raise ValueError('Configure the selected account username before starting Kaggle SSH')
     account_store.read_token(key)
     config = {'kaggle_username': username}
-    run_id = uuid.uuid4().hex
+    run_id = getattr(args, 'request_id', None) or uuid.uuid4().hex
+    if not re.fullmatch('[0-9a-f]{32}', run_id):
+        raise ValueError('Expected a UUID request ID')
     root = args.state_root / run_id
     root.mkdir(parents=True)
     binary = tailcat(args.state_root)
@@ -167,6 +233,8 @@ def push(state):
     from kagglesdk.kernels.types.kernels_enums import KernelExecutionType
 
     root = Path(state["root"])
+    if (root / 'cancel-intent.json').exists():
+        raise RuntimeError('This bootstrap request was cancelled; do not submit it')
     intent_path = root / "submit-intent.json"
     if intent_path.exists():
         raise RuntimeError("This execution already has a submit intent; do not push it again")
@@ -300,6 +368,41 @@ def shell(state):
     raise SystemExit(result.returncode)
 
 
+def bridge(state):
+    """Keep one native SSH connection for the backend's terminal protocol."""
+    source = Path(__file__).with_name('terminal_remote.py').read_text(encoding='utf-8')
+    source += '\nserve(' + repr(state['remote_root']) + ')\n'
+    encoded = base64.b64encode(source.encode('utf-8')).decode('ascii')
+    command = 'python3 -u -c ' + shlex.quote('import base64;exec(base64.b64decode(' + repr(encoded) + '))')
+    result = subprocess.run([shutil.which('ssh') or 'ssh', *ssh_options(state), '-T',
+                             state['address'], notebook_environment_command(command)])
+    raise SystemExit(result.returncode)
+
+
+def status(state):
+    """Read bootstrap status by its unique slug without browser cookies."""
+    return notebook_status(state['account'], state['kernel_ref'], state['run_id'])
+
+
+def notebook_status(account, kernel_ref, session_id=None):
+    import requests
+    key, metadata = account_store.resolve(account)
+    owner, slug = kernel_ref.split('/', 1)
+    if owner != metadata.get('username') or not re.fullmatch('[a-zA-Z0-9_-]+', slug):
+        raise ValueError('Bootstrap owner mismatch')
+    response = requests.get('https://www.kaggle.com/api/v1/kernels/status',
+        params={'user_name': owner, 'kernel_slug': slug},
+        headers={'Authorization': 'Bearer ' + account_store.read_token(key)}, timeout=(10, 20))
+    response.raise_for_status()
+    payload = response.json()
+    current = str(payload.get('status', '')).lower()
+    if not current:
+        raise RuntimeError('Kaggle returned no bootstrap status')
+    return {'session_id': session_id, 'notebook_ref': kernel_ref,
+            'status': current, 'stopped': current in {'complete', 'completed', 'error', 'cancelled', 'canceled'},
+            'observed_at': datetime.now(timezone.utc).isoformat()}
+
+
 def network(state):
     result = subprocess.run([state["tailcat"], "ping", "--until-direct", "--timeout=10s", state["address"]],
                             capture_output=True, text=True, timeout=20)
@@ -348,7 +451,8 @@ def descriptor(state):
                                  f'--state "{Path(state["root"]) / "state.json"}"'}
 
 
-def state_for(session_id, state_root=DEFAULT_STATE):
+def state_for(session_id, state_root=None):
+    state_root = state_root or DEFAULT_STATE
     if not re.fullmatch('[0-9a-f]{32}', session_id):
         raise ValueError('Expected a Kaggle SSH session ID')
     state = load(state_root / session_id / 'state.json')
@@ -359,12 +463,13 @@ def state_for(session_id, state_root=DEFAULT_STATE):
 
 def main():
     parser = argparse.ArgumentParser(description='Kaggle SDK bootstrap and Tailcat SSH')
-    parser.add_argument('action', choices=('prepare', 'push', 'connect', 'ssh', 'shell', 'stop', 'network'))
+    parser.add_argument('action', choices=('prepare', 'push', 'connect', 'ssh', 'shell', 'bridge', 'status', 'inspect', 'stop', 'network'))
     parser.add_argument('--account')
     parser.add_argument('--config', type=Path)
     parser.add_argument('--state-root', type=Path, default=DEFAULT_STATE)
     parser.add_argument('--state', type=Path)
     parser.add_argument('--session')
+    parser.add_argument('--kernel-ref')
     parser.add_argument('--ttl', type=int, default=480)
     parser.add_argument('--accelerator', type=accelerator_name, choices=ACCELERATORS, default='cpu',
                         help='GPU/gpu/NvidiaT4 select T4 x2; TPU/tpu selects TPU v5e-8')
@@ -382,6 +487,12 @@ def main():
         state = prepare(args)
         print(json.dumps(descriptor(state), ensure_ascii=False))
         return
+    if args.action == 'inspect':
+        print(json.dumps(notebook_status(args.account, args.kernel_ref)))
+        return
+    if args.session and args.action in {'stop', 'status'}:
+        print(json.dumps(control(args.action, args.session, args.account)))
+        return
     state = state_for(args.session, args.state_root) if args.session else selected_state(args)
     if args.action == 'ssh':
         result, _ = remote(state, args.command, wait=60)
@@ -395,5 +506,8 @@ def main():
     if args.action == 'connect':
         readiness = connect(state, args.wait_seconds)
         print(json.dumps({**descriptor(state), **readiness}, ensure_ascii=False))
+        return
+    if args.action == 'status':
+        print(json.dumps(status(state)))
         return
     globals()[args.action](state)

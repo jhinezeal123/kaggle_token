@@ -62,6 +62,35 @@ for manual Kaggle operations.
 
 ## CLI
 
+### Backend Working integration
+
+`kaggle_ssh_start` also accepts a UUID `request_id`. AI Scientist uses its run ID
+and saves admission before calling MCP. Reusing the ID discovers the same saved
+bootstrap; it never submits that notebook again. Submission and cancellation are
+serialized across MCP/CLI processes. A cancellation recorded before submission
+prevents a later startup request from pushing that ID.
+
+The backend uses `python -m interface_ai_scientist bridge --session <id>` to keep
+one SSH transport and one persistent Bash process. `terminal_remote.py` exchanges
+JSON lines for commands, files and STOP; cwd and exports persist. It inherits the
+notebook environment through the existing launcher. The backend's local gateway
+lets Codex send commands without account tokens, SSH keys or Kaggle MCP tools.
+
+`status --session <id> --account <alias>` reads the notebook's current execution
+state using the selected token. Each bootstrap has a unique notebook slug and is
+submitted once, so this read refers to its run. A 404 or unreadable response is
+not evidence that Kaggle stopped. `inspect --account <alias> --kernel-ref <owner/slug>`
+provides the same read for old notebooks whose local SSH state does not exist.
+
+`stop --session <id> --account <alias>` records cancellation, then sends STOP over
+SSH if submitted. It does not claim the remote session has stopped until status
+confirms it. For a cancelled ID with no submission intent, status can prove that
+no notebook was submitted. Main Working commands use the existing bridge; restart
+or emergency stop may open a separate SSH connection.
+
+Local checks: `python -m pytest test_ai_scientist_ssh.py test_mvp0_mcp_tools.py -q`.
+They use fixtures and local Bash, with no Kaggle submission.
+
 Run in D:\Documents\kaggle_token:
 
 ```powershell
