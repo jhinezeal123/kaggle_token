@@ -113,3 +113,22 @@ def test_bash_timeout_kills_workload_and_does_not_replay(tmp_path, monkeypatch):
             terminal.execute({'id': 'fixture', 'command': 'echo replay', 'timeout': 1})
     finally:
         terminal.terminate()
+
+
+def test_manifest_optional_budget_above_old_training_limit_and_chunked_hash(tmp_path):
+    # File operations only; no shell, network, account or Kaggle session.
+    terminal = terminal_remote.Terminal.__new__(terminal_remote.Terminal)
+    terminal.root, terminal.command_count = tmp_path, 0
+    (tmp_path / 'source').mkdir()
+    (tmp_path / 'output').mkdir()
+    data = b'x' * 10_000_001
+    (tmp_path / 'output/model.bin').write_bytes(data)
+    for limit in (None, 20_000_000):
+        result = terminal.manifest(limit)
+        assert result['total_bytes'] == len(data)
+        assert result['files'][0]['sha256'] == __import__('hashlib').sha256(data).hexdigest()
+    with pytest.raises(ValueError, match='budget'):
+        terminal.manifest(100)
+    for limit in (0, True, '100'):
+        with pytest.raises(ValueError):
+            terminal.manifest(limit)

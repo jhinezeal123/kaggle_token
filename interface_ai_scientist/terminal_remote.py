@@ -124,8 +124,8 @@ class Terminal:
             raise ValueError('Linked or escaping file path')
         return path
 
-    def manifest(self, limit):
-        if type(limit) is not int or not 1 <= limit <= 10_000_000:
+    def manifest(self, limit=None):
+        if limit is not None and (type(limit) is not int or limit < 1):
             raise ValueError('Invalid output budget')
         files = []
         total = 0
@@ -139,9 +139,13 @@ class Terminal:
                 path = self.path(relative)
                 size = path.stat().st_size
                 total += size
-                if total > limit or len(files) >= 200:
+                if (limit is not None and total > limit) or len(files) >= 200:
                     raise ValueError('Run files exceed the approved output budget')
-                files.append({'path': relative, 'bytes': size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()})
+                digest = hashlib.sha256()
+                with path.open('rb') as content:
+                    for chunk in iter(lambda: content.read(1_000_000), b''):
+                        digest.update(chunk)
+                files.append({'path': relative, 'bytes': size, 'sha256': digest.hexdigest()})
         return {'files': files, 'command_count': self.command_count, 'total_bytes': total}
 
     def dispatch(self, request):
