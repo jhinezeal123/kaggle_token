@@ -1,7 +1,7 @@
 """Kaggle SSH bootstrap: SDK push through the account proxy, then SSH/SFTP.
 
-Runtime state and generated notebook contain ephemeral keys. Keep state under
-.workbench; the Kaggle notebook is private. No Codex credential goes to Kaggle.
+Runtime state and generated notebook contain ephemeral keys. Keep state private;
+the Kaggle notebook is private. No Codex credential goes to Kaggle.
 """
 
 import argparse
@@ -16,6 +16,7 @@ import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import time
 import urllib.request
 import urllib.parse
@@ -28,6 +29,17 @@ BASE = Path(__file__).resolve().parents[1]
 DEFAULT_STATE = BASE / ".runtime/ai-scientist-ssh"
 WIN_URL = "https://github.com/tailscale/tailcat/releases/download/v0.7.0/tailcat_0.7.0_windows_amd64.zip"
 WIN_SHA256 = "f04cac07e3bf6c700b0b543df0d3315a3b312cd5a05ee76714e1cc848e9b2dff"
+ACCELERATORS = ('cpu', 'NvidiaTeslaT4', 'TpuV5E8', 'TpuV6E8')
+
+
+def accelerator_name(value):
+    """Resolve friendly labels to current Kaggle machine_shape identifiers."""
+    aliases = {'gpu': 'NvidiaTeslaT4', 't4': 'NvidiaTeslaT4',
+               'nvidiat4': 'NvidiaTeslaT4', 'tpu': 'TpuV5E8'}
+    aliases.update({name.lower(): name for name in ACCELERATORS})
+    if not isinstance(value, str) or value.strip().lower() not in aliases:
+        raise ValueError('Choose accelerator: ' + ', '.join(ACCELERATORS))
+    return aliases[value.strip().lower()]
 
 
 def save(path, value):
@@ -58,6 +70,9 @@ def prepare(args):
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+    accelerator = accelerator_name(args.accelerator)
+    if type(args.ttl) is not int or args.ttl < 60:
+        raise ValueError('Choose a bootstrap TTL of at least 60 seconds')
     account = args.account
     if not account and args.config:
         account = load(args.config)['kaggle_account_alias']
@@ -107,13 +122,16 @@ def prepare(args):
     kernel_ref = config["kaggle_username"] + "/ai-scientist-ssh-" + run_id[:12]
     meta = {"id": kernel_ref, "title": kernel_ref.split("/", 1)[1],
             "code_file": "notebook.ipynb", "language": "python", "kernel_type": "notebook",
-            "is_private": True, "enable_gpu": args.accelerator == "gpu", "enable_tpu": False, "enable_internet": True,
+            "is_private": True, "machine_shape": '' if accelerator == 'cpu' else accelerator,
+            "enable_gpu": accelerator.startswith('Nvidia'), "enable_tpu": accelerator.startswith('Tpu'),
+            "enable_internet": True,
             "competition_sources": args.competition_sources,
             "dataset_sources": args.dataset_sources, "kernel_sources": []}
     save(bundle / "kernel-metadata.json", meta)
     state = {"run_id": run_id, "root": str(root), "account": key, "username": username,
              "tailcat": str(binary), "address": addresses[0], "kernel_ref": kernel_ref,
-             "remote_root": "/kaggle/working/ai-scientist/" + run_id, "ttl_seconds": args.ttl}
+             "remote_root": "/kaggle/working/ai-scientist/" + run_id, "ttl_seconds": args.ttl,
+             "accelerator": accelerator}
     save(root / "state.json", state)
     save(args.state_root / "latest.json", {"state": str(root / "state.json")})
     write_ssh_config(state)
@@ -156,7 +174,9 @@ def push(state):
     request = ApiSaveKernelRequest()
     for field, value in {"slug": meta["id"], "new_title": meta["title"], "text": source,
                          "language": "python", "kernel_type": "notebook", "is_private": True,
-                         "enable_gpu": meta["enable_gpu"], "enable_tpu": False, "enable_internet": True,
+                         "enable_gpu": meta["enable_gpu"], "enable_tpu": meta.get("enable_tpu", False),
+                         "machine_shape": meta.get("machine_shape", "NvidiaTeslaT4" if meta["enable_gpu"] else ""),
+                         "enable_internet": True,
                          "competition_data_sources": meta["competition_sources"],
                          "dataset_data_sources": meta["dataset_sources"],
                          "session_timeout_seconds": state["ttl_seconds"] + 90,
@@ -177,11 +197,11 @@ def push(state):
         if resolved_ref.split("/", 1)[0] != state["kernel_ref"].split("/", 1)[0]:
             raise RuntimeError("Kaggle response owner mismatch")
         state["kernel_ref"] = resolved_ref
+        state["submission_status"] = "SUBMITTED"
         save(root / "state.json", state)
         return result
     except Exception:
         # A lost response does not prove Kaggle rejected the request.
-        print("SDK push failed or response unresolved; saved intent prevents replay", flush=True)
         raise
 
 
@@ -205,20 +225,23 @@ def remote(state, command, *, wait=30, data=None, record=None):
     return result, elapsed
 
 
-def connect(state):
-    deadline = time.monotonic() + 240
-    print("Waiting for Kaggle bootstrap SSH (bounded to 240s)...", flush=True)
-    while time.monotonic() < deadline:
+def connect(state, wait_seconds=240):
+    if type(wait_seconds) is not int or wait_seconds < 1:
+        raise ValueError('SSH wait must be a positive number of seconds')
+    deadline = time.monotonic() + wait_seconds
+    while (remaining := deadline - time.monotonic()) > 0:
         try:
-            result, elapsed = remote(state, "python3 -c 'import json,os,platform; print(json.dumps({\"platform\":platform.system(),\"cwd\":os.getcwd(),\"uid\":os.getuid()}))'", record="connect.json")
+            result, elapsed = remote(state, "python3 -c 'import json,os,platform; print(json.dumps({\"platform\":platform.system(),\"cwd\":os.getcwd(),\"uid\":os.getuid()}))'",
+                                     wait=min(30, remaining), record="connect.json")
             if result.returncode == 0:
-                print(result.stdout.decode("utf-8", "replace").strip())
-                print(json.dumps({"ssh_connected": True, "command_elapsed_sec": elapsed}))
-                return
+                return {'ssh_status': 'READY', 'command_elapsed_sec': elapsed,
+                        'connection_checked_at': datetime.now(timezone.utc).isoformat()}
         except subprocess.TimeoutExpired:
             pass
-        time.sleep(3)
-    raise RuntimeError("SSH bootstrap unavailable; check exact Kaggle version, do not repush same execution")
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(3, remaining))
+    raise TimeoutError("SSH bootstrap not ready; reconnect to this session without submitting again")
 
 
 def copy(state, source, destination):
@@ -280,7 +303,11 @@ def descriptor(state):
             'shell_command': f'ssh -F "{config}" kaggle-{state["run_id"][:12]}',
             'remote_directory': state['remote_root'],
             'stop_command': 'touch ' + shlex.quote(state['remote_root'] + '/STOP'),
-            'ttl_seconds': state['ttl_seconds']}
+            'ttl_seconds': state['ttl_seconds'],
+            'requested_accelerator': state.get('accelerator', 'unknown'),
+            'reconnect_command': ('& ' if os.name == 'nt' else '') +
+                                 f'"{Path(sys.executable)}" -m interface_ai_scientist connect '
+                                 f'--state "{Path(state["root"]) / "state.json"}"'}
 
 
 def state_for(session_id, state_root=DEFAULT_STATE):
@@ -301,7 +328,9 @@ def main():
     parser.add_argument('--state', type=Path)
     parser.add_argument('--session')
     parser.add_argument('--ttl', type=int, default=480)
-    parser.add_argument('--accelerator', choices=('cpu', 'gpu'), default='cpu')
+    parser.add_argument('--accelerator', type=accelerator_name, choices=ACCELERATORS, default='cpu',
+                        help='GPU/gpu/NvidiaT4 select T4 x2; TPU/tpu selects TPU v5e-8')
+    parser.add_argument('--wait-seconds', type=int, default=240)
     parser.add_argument('--competition-source', dest='competition_sources', action='append', default=[])
     parser.add_argument('--dataset-source', dest='dataset_sources', action='append', default=[])
     parser.add_argument('--command', default='pwd')
@@ -309,6 +338,8 @@ def main():
     args.state_root = args.state_root.resolve()
     if args.ttl < 60:
         parser.error('Choose a bootstrap TTL of at least 60 seconds')
+    if args.wait_seconds < 1:
+        parser.error('SSH wait must be a positive number of seconds')
     if args.action == 'prepare':
         state = prepare(args)
         print(json.dumps(descriptor(state), ensure_ascii=False))
@@ -322,5 +353,9 @@ def main():
     if args.action == 'push':
         push(state)
         print(json.dumps(descriptor(load(Path(state['root']) / 'state.json')), ensure_ascii=False))
+        return
+    if args.action == 'connect':
+        readiness = connect(state, args.wait_seconds)
+        print(json.dumps({**descriptor(state), **readiness}, ensure_ascii=False))
         return
     globals()[args.action](state)

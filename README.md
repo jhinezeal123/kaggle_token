@@ -66,8 +66,11 @@ http://127.0.0.1:8765/. MCP and the new interface use the same proxy at port 80.
 
 | New MCP tool | Action |
 |---|---|
-| kaggle_ssh_start | Prepare and explicitly submit one private SSH bootstrap notebook for the selected account. |
-| kaggle_ssh_connection | Wait for the existing bootstrap and return a local SSH config path and terminal command. No submit. |
+| kaggle_ssh_start | Prepare and submit one private bootstrap, wait for SSH, and return a local SSH config and terminal command. With session_id, reconnect to the saved session without submitting. |
+
+Choose accelerator: cpu (default), NvidiaTeslaT4 (T4 x2), TpuV5E8 or TpuV6E8.
+GPU/gpu/NvidiaT4 are aliases for T4; TPU/tpu selects v5e-8.
+The former kaggle_ssh_connection tool is merged into kaggle_ssh_start.
 
 Keep one SSH terminal open while editing and running the workload. Read logs
 and transfer files over SSH/SFTP. Execute the returned stop_command in that

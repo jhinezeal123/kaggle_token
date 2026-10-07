@@ -7,6 +7,59 @@ private notebook contains only its tunnel server key and the SSH public key.
 Tailcat v0.7.0 archives are checked against SHA-256 hashes. Every new session
 uses --region=tok --embed-derp-map; a direct path can still replace the relay.
 
+## MCP
+
+Only kaggle_ssh_start is exposed for this interface. A normal call prepares and
+submits a new bootstrap, waits for SSH, then returns ssh_status=READY and a
+shell_command. Execute that command once and keep the terminal open.
+
+```json
+{
+  "account": "jhin_access_token.txt",
+  "accelerator": "NvidiaTeslaT4",
+  "ttl_seconds": 480,
+  "wait_seconds": 240,
+  "competition_sources": ["soil-grain-size-from-photos"]
+}
+```
+
+The old kaggle_ssh_connection tool is merged into start. To wait again after a
+slow boot or lost submit response, call kaggle_ssh_start with the same account
+and the returned session_id. That mode never submits; it uses the saved
+accelerator, TTL and data sources. It also works for an UNKNOWN submit outcome.
+SSH READY confirms access, but UNKNOWN still means no SDK acknowledgment was
+received. Confirm the notebook on Kaggle when its submit outcome matters.
+
+wait_seconds bounds SSH probing (default 240). A timeout returns PENDING;
+it does not cancel Kaggle or submit again. The MCP client request timeout must
+cover preparation, SDK upload and this wait. If the client itself times out,
+use the CLI connect command to select the saved latest session and avoid
+accidentally starting another notebook.
+
+## Accelerators and SDK
+
+| accelerator | Kaggle machine_shape | Legacy compatibility flags |
+|---|---|---|
+| cpu / CPU | Empty string | GPU=false, TPU=false |
+| NvidiaTeslaT4 / NvidiaT4 / gpu / t4 | NvidiaTeslaT4 (T4 x2) | GPU=true, TPU=false |
+| TpuV5E8 / TPU / tpu | TpuV5E8 (TPU v5e-8) | GPU=false, TPU=true |
+| TpuV6E8 | TpuV6E8 (TPU v6e-8) | GPU=false, TPU=true |
+
+The outgoing SDK request uses machine_shape and preserves matching legacy
+flags, following the official CLI implementation. requested_accelerator in the
+response describes the request; it is not a hardware allocation confirmation.
+Account eligibility, available capacity and Kaggle quota still apply.
+
+References: [official accelerator list](https://github.com/Kaggle/kaggle-cli/blob/main/docs/kernels.md#kaggle-kernels-push),
+[metadata format](https://github.com/Kaggle/kaggle-cli/blob/main/docs/kernels_metadata.md),
+[CLI SDK implementation](https://github.com/Kaggle/kaggle-cli/blob/main/src/kaggle/api/kaggle_api_extended.py).
+
+Use the SDK inside MCP: the official CLI also calls KaggleClient and
+ApiSaveKernelRequest/save_kernel. Direct integration avoids another process,
+stdout parsing and global credential configuration. This is a simplicity
+decision, not a measured network speed improvement. The CLI remains useful
+for manual Kaggle operations.
+
 ## CLI
 
 Run in D:\Documents\kaggle_token:
@@ -21,7 +74,9 @@ $kagglePython = 'D:\Documents\kaggle_token\.venv\Scripts\python.exe'
 
 prepare creates local state without submitting. push explicitly submits once.
 connect waits for the existing bootstrap. shell opens one persistent terminal.
-The default accelerator is CPU; prepare --accelerator gpu requests GPU.
+The default accelerator is CPU. prepare --accelerator NvidiaTeslaT4 requests
+T4 x2; --accelerator TPU requests v5e-8. Use TpuV6E8 for v6e-8.
+connect --wait-seconds 240 only waits for the saved bootstrap and never submits.
 
 The caller chooses TTL, which defaults to 480 seconds and controls the bootstrap
 lifetime. Kaggle may reject requests outside its account limits.
@@ -46,7 +101,8 @@ scp -F '<returned ssh_config>' .\workload.py '<returned ssh_alias>:/kaggle/worki
 
 session.py prepares the bootstrap, submits through SDK and starts native SSH.
 bootstrap.py runs in Kaggle and owns the server until STOP/TTL.
-mcp_tools.py exposes only startup and connection discovery.
+mcp_tools.py exposes one startup tool with built-in connection discovery.
 
 The real CPU experiment predates this refactor. No new notebook has been
-submitted for this revision; earlier evidence does not verify a new live run.
+submitted for this revision; GPU/TPU bootstrap and hardware allocation have
+not been verified on Kaggle.
