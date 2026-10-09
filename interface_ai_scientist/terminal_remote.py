@@ -65,6 +65,7 @@ class Terminal:
         if type(timeout) is not int or not 1 <= timeout <= 3600:
             raise ValueError('Invalid command timeout')
         marker = uuid.uuid4().hex.encode()
+        marker_prefix = b'\x1e' + marker + b':'
         pattern = re.compile(b'\x1e' + marker + rb':(-?\d+)\x1f\r?\n')
         script = "eval " + shlex.quote(command) + " </dev/null\n__working_status=$?\nprintf '\\036" + marker.decode() + ":%s\\037\\n' \"$__working_status\"\n"
         self.shell.stdin.write(script.encode())
@@ -106,9 +107,17 @@ class Terminal:
                 if match:
                     emit(pending[:match.start()], final=True)
                     return {'returncode': int(match.group(1)), 'timed_out': False, 'command_count': self.command_count}
-                if len(pending) > 256:
-                    emit(pending[:-128])
-                    pending = pending[-128:]
+                # Keep only a possible partial result marker. A fixed tail
+                # buffer delays short progress lines until the command exits.
+                start = pending.find(marker_prefix)
+                if start >= 0:
+                    emit(pending[:start])
+                    pending = pending[start:]
+                else:
+                    keep = next((size for size in range(min(len(pending), len(marker_prefix) - 1), 0, -1)
+                                 if pending.endswith(marker_prefix[:size])), 0)
+                    emit(pending[:-keep] if keep else pending)
+                    pending = pending[-keep:] if keep else b''
         except BaseException:
             self.terminate()
             raise
